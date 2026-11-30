@@ -7151,7 +7151,7 @@ export function SessionDetailContent({ id }: { id: string }) {
               onOpenDetails={() => setMobileDetailOpen(true)}
               onActiveThreadChange={setActiveThreadId}
               onAddThread={openAddThreadDialog}
-              onRenameSession={openMobileRenameDialog}
+              onRenameSession={canManageSession ? openMobileRenameDialog : undefined}
               onRevertThread={(tid) => revertThreadMutation.mutate(tid)}
               allowCloseTabs={!isCodeReviewSession}
               onArchiveThread={(tid) => archiveThreadMutation.mutate(tid)}
@@ -7207,18 +7207,20 @@ export function SessionDetailContent({ id }: { id: string }) {
                     <h1 className="truncate font-display text-base font-semibold tracking-[-0.025em] text-foreground">
                       {sessionTitle(session)}
                     </h1>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 shrink-0"
-                      aria-label="Edit session title"
-                      onClick={() => {
-                        setDraftTitle(currentTitle);
-                        setIsEditingTitle(true);
-                      }}
-                    >
-                      <Pencil className="h-4 w-4" />
-                    </Button>
+                    {canManageSession && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 shrink-0"
+                        aria-label="Edit session title"
+                        onClick={() => {
+                          setDraftTitle(currentTitle);
+                          setIsEditingTitle(true);
+                        }}
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </Button>
+                    )}
                   </>
                 )}
                 <StatusLabel

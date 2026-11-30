@@ -1471,7 +1471,6 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Get("/api/v1/sessions/{id}/changesets", sessionHandler.ListChangesets)
 				r.Get("/api/v1/sessions/{id}/changesets/split-status", sessionHandler.GetChangesetSplitStatus)
 				r.Get("/api/v1/sessions/{id}/diff", sessionHandler.GetDiff)
-				r.Patch("/api/v1/sessions/{id}", sessionHandler.Update)
 				r.Get("/api/v1/sessions/{id}/logs", sessionHandler.GetLogs)
 				r.Get("/api/v1/sessions/{id}/logs/stream", sessionHandler.StreamLogs)
 				r.Get("/api/v1/sessions/{id}/logs/{log_id}", sessionHandler.GetLogDetail)
@@ -1633,6 +1632,8 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Post("/api/v1/sessions/{id}/human-input-requests/{request_id}/answer", sessionHandler.AnswerHumanInputRequest)
 				r.Post("/api/v1/sessions/{id}/human-input-requests/{request_id}/cancel", sessionHandler.CancelHumanInputRequest)
 				r.Post("/api/v1/sessions/{id}/messages", sessionHandler.SendMessage)
+				// Renaming a session also syncs the linked GitHub PR title.
+				r.Patch("/api/v1/sessions/{id}", sessionHandler.Update)
 				r.Post("/api/v1/sessions/{id}/title/regenerate", sessionHandler.RegenerateTitle)
 				r.Post("/api/v1/sessions/{id}/end", sessionHandler.EndSession)
 				r.Post("/api/v1/sessions/{id}/retry", sessionHandler.RetrySession)
