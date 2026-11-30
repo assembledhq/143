@@ -825,6 +825,43 @@ func decodeSessionCursor(cursor string) (time.Time, uuid.UUID, error) {
 	return t, id, nil
 }
 
+type sessionScopeFilters struct {
+	repositoryID       uuid.UUID
+	triggeredByUserID  uuid.UUID
+	triggeredByUserIDs []uuid.UUID
+}
+
+func parseSessionScopeFilters(w http.ResponseWriter, r *http.Request) (sessionScopeFilters, bool) {
+	var filters sessionScopeFilters
+
+	if raw := r.URL.Query().Get("repository_id"); raw != "" {
+		repositoryID, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_REPOSITORY_ID", "invalid repository_id")
+			return sessionScopeFilters{}, false
+		}
+		filters.repositoryID = repositoryID
+	}
+
+	if _, ok := r.URL.Query()["triggered_by_user_ids"]; ok {
+		userIDs, err := parseUUIDList(r.URL.Query().Get("triggered_by_user_ids"))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_ids")
+			return sessionScopeFilters{}, false
+		}
+		filters.triggeredByUserIDs = userIDs
+	} else if raw := r.URL.Query().Get("triggered_by_user_id"); raw != "" {
+		userID, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_id")
+			return sessionScopeFilters{}, false
+		}
+		filters.triggeredByUserID = userID
+	}
+
+	return filters, true
+}
+
 func (h *SessionHandler) List(w http.ResponseWriter, r *http.Request) {
 	orgID := middleware.OrgIDFromContext(r.Context())
 
@@ -882,31 +919,13 @@ func (h *SessionHandler) List(w http.ResponseWriter, r *http.Request) {
 		filters.CreatedBefore = parsed
 	}
 
-	if repoIDStr := r.URL.Query().Get("repository_id"); repoIDStr != "" {
-		repoID, err := uuid.Parse(repoIDStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_REPOSITORY_ID", "invalid repository_id")
-			return
-		}
-		filters.RepositoryID = repoID
+	scope, ok := parseSessionScopeFilters(w, r)
+	if !ok {
+		return
 	}
-
-	if _, ok := r.URL.Query()["triggered_by_user_ids"]; ok {
-		userIDsStr := r.URL.Query().Get("triggered_by_user_ids")
-		userIDs, err := parseUUIDList(userIDsStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_ids")
-			return
-		}
-		filters.TriggeredByUserIDs = userIDs
-	} else if userIDStr := r.URL.Query().Get("triggered_by_user_id"); userIDStr != "" {
-		userID, err := uuid.Parse(userIDStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_id")
-			return
-		}
-		filters.TriggeredByUserID = userID
-	}
+	filters.RepositoryID = scope.repositoryID
+	filters.TriggeredByUserID = scope.triggeredByUserID
+	filters.TriggeredByUserIDs = scope.triggeredByUserIDs
 
 	runs, err := h.runStore.ListByOrg(r.Context(), orgID, filters)
 	if err != nil {
@@ -979,31 +998,13 @@ func (h *SessionHandler) Counts(w http.ResponseWriter, r *http.Request) {
 
 	filters := db.SessionCountsFilters{}
 
-	if repoIDStr := r.URL.Query().Get("repository_id"); repoIDStr != "" {
-		repoID, err := uuid.Parse(repoIDStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_REPOSITORY_ID", "invalid repository_id")
-			return
-		}
-		filters.RepositoryID = repoID
+	scope, ok := parseSessionScopeFilters(w, r)
+	if !ok {
+		return
 	}
-
-	if _, ok := r.URL.Query()["triggered_by_user_ids"]; ok {
-		userIDsStr := r.URL.Query().Get("triggered_by_user_ids")
-		userIDs, err := parseUUIDList(userIDsStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_ids")
-			return
-		}
-		filters.TriggeredByUserIDs = userIDs
-	} else if userIDStr := r.URL.Query().Get("triggered_by_user_id"); userIDStr != "" {
-		userID, err := uuid.Parse(userIDStr)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_USER_ID", "invalid triggered_by_user_id")
-			return
-		}
-		filters.TriggeredByUserID = userID
-	}
+	filters.RepositoryID = scope.repositoryID
+	filters.TriggeredByUserID = scope.triggeredByUserID
+	filters.TriggeredByUserIDs = scope.triggeredByUserIDs
 
 	counts, err := h.runStore.CountsByOrg(r.Context(), orgID, filters)
 	if err != nil {
