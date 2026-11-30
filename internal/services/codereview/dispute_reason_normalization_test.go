@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/assembledhq/143/internal/models"
+	ghservice "github.com/assembledhq/143/internal/services/github"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,6 @@ func TestDisputeTriageNormalizationPreservesPolicyGates(t *testing.T) {
 		reason                models.CodeReviewRiskReasonCode
 		association           string
 		nonAuthor             bool
-		lowConfidence         bool
 		reassessmentsDisabled bool
 		expected              models.CodeReviewDisputeRouting
 	}{
@@ -75,7 +75,6 @@ func TestDisputeTriageNormalizationPreservesPolicyGates(t *testing.T) {
 		{name: "untrusted filing cannot start reassessment", decision: models.CodeReviewDecisionBlocked, reason: models.CodeReviewRiskReasonBlockingFindings, association: "NONE", expected: models.CodeReviewDisputeRoutingPolicySignalOnly},
 		{name: "approval is monotonic", decision: models.CodeReviewDecisionApproved, reason: models.CodeReviewRiskReasonBlockingFindings, association: "MEMBER", expected: models.CodeReviewDisputeRoutingPolicySignalOnly},
 		{name: "trusted non-author cannot start reassessment", decision: models.CodeReviewDecisionBlocked, reason: models.CodeReviewRiskReasonBlockingFindings, association: "MEMBER", nonAuthor: true, expected: models.CodeReviewDisputeRoutingPolicySignalOnly},
-		{name: "low confidence cannot start reassessment", decision: models.CodeReviewDecisionBlocked, reason: models.CodeReviewRiskReasonBlockingFindings, association: "MEMBER", lowConfidence: true, expected: models.CodeReviewDisputeRoutingPolicySignalOnly},
 		{name: "disabled reassessments remain disabled", decision: models.CodeReviewDecisionBlocked, reason: models.CodeReviewRiskReasonBlockingFindings, association: "MEMBER", reassessmentsDisabled: true, expected: models.CodeReviewDisputeRoutingPolicySignalOnly},
 	}
 	for _, tt := range tests {
@@ -83,14 +82,10 @@ func TestDisputeTriageNormalizationPreservesPolicyGates(t *testing.T) {
 			t.Parallel()
 			orgID, disputeID := uuid.New(), uuid.New()
 			store := &captureDisputeStore{current: models.CodeReviewDispute{ID: disputeID, OrgID: orgID, SessionID: uuid.New(), Source: models.CodeReviewDisputeSourceGitHubComment, Decision: tt.decision, ContestedReasonCodes: []models.CodeReviewRiskReasonCode{tt.reason}, Body: "The evidence changed.", AuthorAssociation: tt.association, RepositoryVisibility: models.CodeReviewRepositoryVisibilityPublic, AuthorIsPRAuthor: !tt.nonAuthor, IntakeStatus: models.CodeReviewDisputeIntakePending, ReassessmentStatus: models.CodeReviewDisputeReassessmentNotRequested}}
-			confidence := .99
-			if tt.lowConfidence {
-				confidence = .5
-			}
 			raw, err := json.Marshal(models.CodeReviewDisputeTriageResult{
 				Direction: "reassess", ContestedReasonCodes: []models.CodeReviewRiskReasonCode{"blocking_findings_unresolved_in_review"},
 				DisputeKind: "new_evidence", AssertsNewInformation: true,
-				Routing: models.CodeReviewDisputeRoutingReassess, Confidence: confidence, Reply: "Check the evidence.",
+				Routing: models.CodeReviewDisputeRoutingReassess, Confidence: .99, Reply: "Check the evidence.",
 			})
 			require.NoError(t, err, "encode malformed direction and reason suggestions for each policy gate")
 			client := &disputeLLMStub{response: string(raw)}
@@ -99,6 +94,90 @@ func TestDisputeTriageNormalizationPreservesPolicyGates(t *testing.T) {
 			require.Equal(t, []models.CodeReviewRiskReasonCode{tt.reason}, store.triage.ContestedReasonCodes, "trusted stored filing reasons should remain the fallback")
 			require.Equal(t, tt.expected, store.triage.Routing, "normalization must preserve deterministic, trust, author, approval, confidence and configuration gates")
 			require.False(t, store.admitted, "protected routes must not reach reassessment admission")
+		})
+	}
+}
+
+func TestDisputeTriageAuthorReassessmentConfidence(t *testing.T) {
+	t.Parallel()
+
+	reassess, policy := models.CodeReviewDisputeRoutingReassess, models.CodeReviewDisputeRoutingPolicySignalOnly
+	tests := []struct {
+		name              string
+		modelRoute        models.CodeReviewDisputeRouting
+		confidence        any
+		reason            models.CodeReviewRiskReasonCode
+		newInfo           bool
+		demoted           bool
+		superseded        bool
+		wantRoute         models.CodeReviewDisputeRouting
+		wantAdmit         bool
+		wantClarification bool
+	}{
+		{name: "new evidence without a reason", modelRoute: reassess, confidence: .71, newInfo: true, wantRoute: reassess, wantAdmit: true},
+		{name: "contested finding without new information", modelRoute: reassess, confidence: .71, reason: models.CodeReviewRiskReasonBlockingFindings, wantRoute: reassess, wantAdmit: true},
+		{name: "thread alone", modelRoute: reassess, confidence: .71, wantRoute: policy},
+		{name: "invented reason", modelRoute: reassess, confidence: .71, reason: "invented", wantRoute: policy},
+		{name: "judgment absent from reviewed decision", modelRoute: reassess, confidence: .71, reason: models.CodeReviewRiskReasonSensitiveChange, wantRoute: policy},
+		{name: "check status alone", modelRoute: reassess, confidence: .71, reason: models.CodeReviewRiskReasonRequiredCheckFailing, wantRoute: policy},
+		{name: "new information about a file limit", modelRoute: reassess, confidence: .71, reason: models.CodeReviewRiskReasonFilesLimitExceeded, newInfo: true, wantRoute: policy},
+		{name: "admin demoted the author", modelRoute: reassess, confidence: .71, newInfo: true, demoted: true, wantRoute: policy},
+		{name: "later edit superseded this filing", modelRoute: reassess, confidence: .71, newInfo: true, superseded: true, wantRoute: reassess},
+		{name: "model selected policy feedback", modelRoute: policy, confidence: .71, newInfo: true, wantRoute: policy},
+		{name: "at the confidence floor", modelRoute: reassess, confidence: .72, wantRoute: reassess, wantAdmit: true},
+		{name: "explicit zero confidence with evidence", modelRoute: reassess, confidence: 0, newInfo: true, wantRoute: reassess, wantAdmit: true},
+		{name: "missing confidence with evidence", modelRoute: reassess, newInfo: true, wantRoute: policy, wantClarification: true},
+		{name: "null confidence with evidence", modelRoute: reassess, confidence: json.RawMessage("null"), newInfo: true, wantRoute: policy, wantClarification: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			threadRoot := int64(123)
+			dispute := models.CodeReviewDispute{
+				ID: uuid.New(), OrgID: uuid.New(), PullRequestID: uuid.New(), SessionID: uuid.New(),
+				Source: models.CodeReviewDisputeSourceGitHubComment, Decision: models.CodeReviewDecisionBlocked,
+				Body: "Please recheck the review.", GitHubThreadRootCommentID: &threadRoot,
+				RepositoryVisibility: models.CodeReviewRepositoryVisibilityPublic, AuthorAssociation: "MEMBER",
+				AuthorIsPRAuthor: true, ReviewedHeadSHA: "filed-head", IntakeStatus: models.CodeReviewDisputeIntakePending,
+				ReassessmentStatus: models.CodeReviewDisputeReassessmentNotRequested,
+			}
+			if tt.demoted {
+				trusted := false
+				dispute.TrustOverride = &trusted
+			}
+			if tt.superseded {
+				next := uuid.New()
+				dispute.SupersededByDisputeID = &next
+			}
+			classification := map[string]any{
+				"routing": tt.modelRoute, "asserts_new_information": tt.newInfo,
+				"dispute_kind": "recheck", "reply": "I considered your objection.",
+			}
+			if tt.confidence != nil {
+				classification["confidence"] = tt.confidence
+			}
+			if tt.reason != "" {
+				classification["contested_reason_codes"] = []models.CodeReviewRiskReasonCode{tt.reason}
+			}
+			raw, err := json.Marshal(classification)
+			require.NoError(t, err, "encode the classifier response")
+			store := &captureDisputeStore{current: dispute}
+			reviews := disputeReviewStoreStub{reasons: []models.CodeReviewRiskReasonCode{
+				models.CodeReviewRiskReasonBlockingFindings, models.CodeReviewRiskReasonRequiredCheckFailing, models.CodeReviewRiskReasonFilesLimitExceeded,
+			}}
+			service := NewDisputeService(store, reviews, disputePullRequestStoreStub{}, &disputeJobStoreStub{}, &disputeLLMStub{response: string(raw)}, "", zerolog.Nop())
+			service.SetPullRequestSnapshotter(disputePullRequestSnapshotterStub{snapshot: ghservice.CodeReviewPullRequestSnapshot{HeadSHA: "current-head"}})
+
+			require.NoError(t, service.Triage(context.Background(), dispute.OrgID, dispute.ID), "triage should apply the confidence policy")
+			require.Equal(t, tt.wantRoute, store.triage.Routing, "persist the final route")
+			require.Equal(t, tt.wantAdmit, store.admitted, "only eligible live filings reach admission")
+			if tt.wantClarification {
+				require.Contains(t, store.triage.Reply, "File explicitly in 143", "preserve the clarification reply for an absent score")
+			}
+			if tt.wantAdmit {
+				require.Equal(t, "current-head", store.admittedPayload.HeadSHA, "reassess GitHub's current PR revision")
+			}
 		})
 	}
 }
