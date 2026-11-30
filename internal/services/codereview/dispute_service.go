@@ -23,11 +23,7 @@ import (
 
 const (
 	codeReviewDisputeEvaluatorVersion = "phase1a-v1"
-	// codeReviewDisputeConfidenceFloor is the triage confidence below which an
-	// objection is recorded for a policy owner instead of spending review
-	// compute. Reassessment is the expensive branch, so the floor sits well
-	// above even odds rather than at 0.5.
-	codeReviewDisputeConfidenceFloor = 0.72
+	codeReviewDisputeConfidenceFloor  = 0.72
 	// codeReviewDisputeIntakeWindow is the rolling window the intake ceilings in
 	// DisputeConfig are measured over.
 	codeReviewDisputeIntakeWindow = 24 * time.Hour
@@ -638,9 +634,8 @@ func (s *DisputeService) Triage(ctx context.Context, orgID, disputeID uuid.UUID)
 			result.Reply = "An edited comment can't start another code review. Post a new reviewer mention to request one."
 		}
 	}
-	if result.Confidence < codeReviewDisputeConfidenceFloor && result.Routing == models.CodeReviewDisputeRoutingReassess {
-		result.Routing = models.CodeReviewDisputeRoutingPolicySignalOnly
-		result.Reply = "We weren't sure what part of the decision you were disputing. File explicitly in 143 to request reconsideration."
+	if result.Routing == models.CodeReviewDisputeRoutingReassess && !disputeReassessmentMeetsConfidence(dispute, result, trusted) {
+		result = unclearDisputeReassessment(result)
 	}
 	if result.Routing == models.CodeReviewDisputeRoutingReassess && (!trusted || !dispute.AuthorIsPRAuthor) {
 		result.Routing = models.CodeReviewDisputeRoutingPolicySignalOnly
@@ -799,9 +794,18 @@ func (s *DisputeService) triageResult(ctx context.Context, dispute models.CodeRe
 	if err != nil {
 		return models.CodeReviewDisputeTriageResult{}, fmt.Errorf("triage code review dispute: %w", err)
 	}
-	var result models.CodeReviewDisputeTriageResult
-	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &result); err != nil {
-		return result, fmt.Errorf("decode code review dispute triage: %w", err)
+	var response struct {
+		models.CodeReviewDisputeTriageResult
+		Confidence *float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &response); err != nil {
+		return models.CodeReviewDisputeTriageResult{}, fmt.Errorf("decode code review dispute triage: %w", err)
+	}
+	result := response.CodeReviewDisputeTriageResult
+	if response.Confidence != nil {
+		result.Confidence = *response.Confidence
+	} else if direction == models.CodeReviewDisputeDirectionShouldHaveApproved && result.Routing == models.CodeReviewDisputeRoutingReassess {
+		result = unclearDisputeReassessment(result)
 	}
 	// The stored decision determines direction even when the model emits a routing word.
 	result.Direction = direction
@@ -855,6 +859,35 @@ func directionForDecision(decision models.CodeReviewDecision) models.CodeReviewD
 		return models.CodeReviewDisputeDirectionShouldNotHaveApproved
 	}
 	return models.CodeReviewDisputeDirectionShouldHaveApproved
+}
+
+func unclearDisputeReassessment(result models.CodeReviewDisputeTriageResult) models.CodeReviewDisputeTriageResult {
+	result.Routing = models.CodeReviewDisputeRoutingPolicySignalOnly
+	result.Reply = "We weren't sure what part of the decision you were disputing. File explicitly in 143 to request reconsideration."
+	return result
+}
+
+func disputeReassessmentMeetsConfidence(dispute models.CodeReviewDispute, result models.CodeReviewDisputeTriageResult, trusted bool) bool {
+	if result.Confidence >= codeReviewDisputeConfidenceFloor {
+		return true
+	}
+	if dispute.Source != models.CodeReviewDisputeSourceGitHubComment || !dispute.AuthorIsPRAuthor || !trusted {
+		return false
+	}
+	if result.AssertsNewInformation {
+		return true
+	}
+	for _, code := range result.ContestedReasonCodes {
+		switch code {
+		case models.CodeReviewRiskReasonBlockingFindings, models.CodeReviewRiskReasonReviewerDisagreement,
+			models.CodeReviewRiskReasonUnresolvedUncertainty, models.CodeReviewRiskReasonScopeMismatch,
+			models.CodeReviewRiskReasonDescriptionFailed, models.CodeReviewRiskReasonArchitecture,
+			models.CodeReviewRiskReasonOwnership, models.CodeReviewRiskReasonOperationalRisk,
+			models.CodeReviewRiskReasonSensitiveChange, models.CodeReviewRiskReasonPolicyRequirement:
+			return true
+		}
+	}
+	return false
 }
 
 func onlyDeterministicReasons(codes []models.CodeReviewRiskReasonCode) bool {
