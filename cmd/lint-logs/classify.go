@@ -16,152 +16,95 @@ const (
 	categoryPhone         category = "a phone number"
 	categoryPostalAddress category = "a postal address"
 	categorySensitiveID   category = "a government, financial, or birth-date identifier"
-	categoryUserRecord    category = "a whole user record"
-	categoryHeaders       category = "full request headers"
 )
 
-var nameModifiers = set(
-	"first", "last", "given", "family", "middle", "sur", "nick", "display", "real", "legal", "preferred",
+var (
+	nameQualifiers = set(
+		"first", "last", "given", "family", "middle", "display", "real", "legal", "preferred",
+		"user", "author", "sender", "recipient", "customer", "person", "contact", "assignee",
+		"reviewer", "requester", "member", "committer", "creator", "invitee", "inviter",
+	)
+	handleQualifiers = set("user", "slack", "github", "twitter")
+	clientQualifiers = set("remote", "client", "visitor", "caller", "real")
+	postalQualifiers = set("street", "home", "mailing", "postal", "billing", "shipping", "residential")
 )
 
-var personRoles = set(
-	"user", "author", "sender", "recipient", "customer", "person", "contact", "assignee", "reviewer",
-	"requester", "member", "committer", "creator", "invitee", "inviter", "employee", "reporter",
-)
+// A rule matches the trailing words of a name. When qualifiers is set, the
+// word before them must be a qualifier, or absent if bare is true.
+type rule struct {
+	words      []string
+	qualifiers map[string]bool
+	bare       bool
+	category   category
+}
 
-var singleTokenPersonNames = set(
-	"firstname", "lastname", "fullname", "displayname", "realname", "givenname", "familyname",
-	"surname", "nickname",
-)
+var rules = []rule{
+	{words: []string{"email"}, category: categoryEmail},
+	{words: []string{"email", "address"}, category: categoryEmail},
+	{words: []string{"phone"}, category: categoryPhone},
+	{words: []string{"phone", "number"}, category: categoryPhone},
+	{words: []string{"mobile", "number"}, category: categoryPhone},
+	{words: []string{"name"}, qualifiers: nameQualifiers, category: categoryPersonName},
+	{words: []string{"surname"}, category: categoryPersonName},
+	{words: []string{"nickname"}, category: categoryPersonName},
+	{words: []string{"login"}, category: categoryAccountHandle},
+	{words: []string{"username"}, category: categoryAccountHandle},
+	{words: []string{"handle"}, qualifiers: handleQualifiers, category: categoryAccountHandle},
+	{words: []string{"user", "agent"}, category: categoryUserAgent},
+	{words: []string{"useragent"}, category: categoryUserAgent},
+	{words: []string{"ip"}, qualifiers: clientQualifiers, bare: true, category: categoryIPAddress},
+	{words: []string{"ip", "address"}, qualifiers: clientQualifiers, bare: true, category: categoryIPAddress},
+	{words: []string{"addr"}, qualifiers: clientQualifiers, category: categoryIPAddress},
+	{words: []string{"address"}, qualifiers: clientQualifiers, category: categoryIPAddress},
+	{words: []string{"forwarded", "for"}, category: categoryIPAddress},
+	{words: []string{"address"}, qualifiers: postalQualifiers, category: categoryPostalAddress},
+	{words: []string{"postal", "code"}, category: categoryPostalAddress},
+	{words: []string{"zip", "code"}, category: categoryPostalAddress},
+	{words: []string{"ssn"}, category: categorySensitiveID},
+	{words: []string{"passport"}, category: categorySensitiveID},
+	{words: []string{"dob"}, category: categorySensitiveID},
+	{words: []string{"birthdate"}, category: categorySensitiveID},
+	{words: []string{"date", "of", "birth"}, category: categorySensitiveID},
+	{words: []string{"card", "number"}, category: categorySensitiveID},
+}
 
-var handleQualifiers = set("user", "slack", "github", "twitter", "social", "member")
-
-var clientAddrQualifiers = set("remote", "client", "visitor", "caller", "origin", "requester", "source", "real")
-
-var addressQualifiers = set(
-	"street", "home", "mailing", "postal", "billing", "shipping", "physical", "residential",
-)
-
-var wholeUserRecords = set(
-	"user", "users", "member", "members", "invitee", "invitees", "profile", "profiles", "contact",
-	"contacts", "customer", "customers", "person", "people", "author", "sender", "recipient",
-	"requester", "assignee", "committer",
-)
-
-var clientIPHeaders = set(
-	"x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip", "x-client-ip",
-	"fastly-client-ip", "x-cluster-client-ip",
-)
-
-// classifyName reports which kind of personal data an identifier, field key,
-// or header name refers to. It looks at the head noun — the last word — so
-// "user_email" and "githubLogin" match while "email_domain", "login_method",
-// and "slack_user_id" (metadata about, or a reference to, the data) do not.
+// classifyName reports which kind of personal data an identifier or field key
+// names. It matches the trailing words, so "user_email" and "githubLogin" match
+// while "email_domain", "login_method", and "slack_user_id" (metadata about, or
+// a reference to, the data) do not.
 func classifyName(name string) (category, bool) {
-	lower := strings.ToLower(name)
-	if clientIPHeaders[lower] {
-		return categoryIPAddress, true
-	}
-	if lower == "user-agent" {
-		return categoryUserAgent, true
-	}
-
 	words := splitWords(name)
-	n := len(words)
-	if n == 0 {
-		return "", false
-	}
-	last := words[n-1]
-	prev := ""
-	if n > 1 {
-		prev = words[n-2]
-	}
-	prevPrev := ""
-	if n > 2 {
-		prevPrev = words[n-3]
-	}
-
-	switch {
-	case last == "email" || last == "emails" || last == "emailaddress" || last == "emailaddresses":
-		return categoryEmail, true
-	case prev == "email" && (last == "address" || last == "addresses" || last == "addr"):
-		return categoryEmail, true
-
-	case last == "phone" || last == "phones" || last == "telephone" || last == "msisdn" || last == "phonenumber":
-		return categoryPhone, true
-	case prev == "phone" && (last == "number" || last == "numbers"):
-		return categoryPhone, true
-	case prev == "mobile" && (last == "number" || last == "numbers"):
-		return categoryPhone, true
-
-	case singleTokenPersonNames[last]:
-		return categoryPersonName, true
-	case (last == "name" || last == "names") && (nameModifiers[prev] || personRoles[prev]):
-		return categoryPersonName, true
-	case (last == "name" || last == "names") && prev == "full" && personRoles[prevPrev]:
-		return categoryPersonName, true
-
-	case last == "login" || last == "logins" || last == "username" || last == "usernames" || last == "screenname":
-		return categoryAccountHandle, true
-	case prev == "screen" && last == "name":
-		return categoryAccountHandle, true
-	case (last == "handle" || last == "handles") && handleQualifiers[prev]:
-		return categoryAccountHandle, true
-
-	case last == "useragent" || (prev == "user" && last == "agent"):
-		return categoryUserAgent, true
-
-	case (last == "ip" || last == "ips" || last == "ipaddr" || last == "ipaddress") && (prev == "" || clientAddrQualifiers[prev]):
-		return categoryIPAddress, true
-	case prev == "ip" && (last == "address" || last == "addresses" || last == "addr") && (prevPrev == "" || clientAddrQualifiers[prevPrev]):
-		return categoryIPAddress, true
-	case clientAddrQualifiers[prev] && (last == "addr" || last == "address" || last == "ip" || last == "ips"):
-		return categoryIPAddress, true
-	case prev == "forwarded" && last == "for":
-		return categoryIPAddress, true
-
-	case addressQualifiers[prev] && (last == "address" || last == "addresses"):
-		return categoryPostalAddress, true
-	case last == "street" || last == "zipcode" || last == "postcode" || last == "postalcode":
-		return categoryPostalAddress, true
-	case (prev == "postal" || prev == "zip" || prev == "post") && last == "code":
-		return categoryPostalAddress, true
-
-	case last == "ssn" || last == "passport" || last == "dob" || last == "birthdate" || last == "birthday" || last == "iban":
-		return categorySensitiveID, true
-	case prevPrev == "social" && prev == "security" && last == "number":
-		return categorySensitiveID, true
-	case prevPrev == "date" && prev == "of" && last == "birth":
-		return categorySensitiveID, true
-	case prev == "national" && (last == "id" || last == "number"):
-		return categorySensitiveID, true
-	case (prev == "card" && last == "number") || (prev == "credit" && last == "card"):
-		return categorySensitiveID, true
+	for _, r := range rules {
+		if r.matches(words) {
+			return r.category, true
+		}
 	}
 	return "", false
 }
 
-// classifyRecord reports whether an identifier names a value that holds
-// personal data in several fields at once — a user, member, or invitee record,
-// or a request's header map (cookies, user agent, forwarded client IP) — and
-// therefore leaks when serialized whole.
-func classifyRecord(name string) (category, bool) {
-	words := splitWords(name)
-	if len(words) == 0 {
-		return "", false
+func (r rule) matches(words []string) bool {
+	n, k := len(words), len(r.words)
+	if n < k {
+		return false
 	}
-	switch last := words[len(words)-1]; {
-	case wholeUserRecords[last]:
-		return categoryUserRecord, true
-	case last == "header" || last == "headers":
-		return categoryHeaders, true
+	for i, want := range r.words {
+		got := words[n-k+i]
+		if got != want && (i < k-1 || got != want+"s") {
+			return false
+		}
 	}
-	return "", false
+	if r.qualifiers == nil {
+		return true
+	}
+	if n == k {
+		return r.bare
+	}
+	return r.qualifiers[words[n-k-1]]
 }
 
 // splitWords lowercases an identifier and splits it on underscores, dashes,
-// dots, spaces, and camelCase boundaries, keeping acronyms together:
-// "XForwardedFor" → [x forwarded for], "remoteIPAddr" → [remote ip addr].
+// dots, and camelCase boundaries, keeping acronyms together:
+// "remoteIPAddr" → [remote ip addr].
 func splitWords(name string) []string {
 	var words []string
 	for _, part := range strings.FieldsFunc(name, func(r rune) bool {
