@@ -21,8 +21,9 @@ func TestDeployWorkflowKeepsFleetInventoryAndDiagnosticsPrivate(t *testing.T) {
 	var parsed struct {
 		Env  map[string]string `yaml:"env"`
 		Jobs map[string]struct {
-			Env   map[string]string `yaml:"env"`
-			Steps []struct {
+			Env         map[string]string `yaml:"env"`
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
 				Name string            `yaml:"name"`
 				Run  string            `yaml:"run"`
 				Env  map[string]string `yaml:"env"`
@@ -30,11 +31,14 @@ func TestDeployWorkflowKeepsFleetInventoryAndDiagnosticsPrivate(t *testing.T) {
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(workflow, &parsed), "workflow should remain valid YAML")
+	require.Equal(t, map[string]string{"contents": "read", "packages": "read"}, parsed.Jobs["deploy"].Permissions, "deploy should use a job-scoped read-only package token")
 	require.NotContains(t, parsed.Env, "FLEET_HOSTS", "inventory must not become workflow-level environment metadata")
+	require.NotContains(t, parsed.Env, "DEPLOY_GHCR_TOKEN", "GHCR credentials should be available only to the deployment step")
 	var deployRun string
 	var deployEnv map[string]string
 	for _, job := range parsed.Jobs {
 		require.NotContains(t, job.Env, "FLEET_HOSTS", "inventory must not become job-level environment metadata")
+		require.NotContains(t, job.Env, "DEPLOY_GHCR_TOKEN", "GHCR credentials should not be inherited by unrelated steps")
 		for _, step := range job.Steps {
 			require.NotContains(t, step.Env, "FLEET_HOSTS", "inventory must not become static step environment metadata")
 			if strings.Contains(step.Run, "FLEET_HOSTS") {
@@ -43,16 +47,24 @@ func TestDeployWorkflowKeepsFleetInventoryAndDiagnosticsPrivate(t *testing.T) {
 			if step.Name == "Deploy fleet" {
 				require.Empty(t, deployRun, "workflow should have exactly one authoritative fleet invocation")
 				deployRun, deployEnv = step.Run, step.Env
+			} else {
+				require.NotContains(t, step.Env, "DEPLOY_GHCR_TOKEN", "unrelated steps should not receive deployment registry credentials")
 			}
 		}
 	}
 	require.NotEmpty(t, deployRun, "workflow should provide the fleet step to execute")
+	require.Equal(t, "1", deployEnv["DEPLOY_GHCR_REQUIRED"], "production Actions should require authenticated registry checks")
+	require.Equal(t, "${{ github.actor }}", deployEnv["DEPLOY_GHCR_USERNAME"], "GHCR should authenticate as the workflow actor")
+	require.Equal(t, "${{ github.token }}", deployEnv["DEPLOY_GHCR_TOKEN"], "fleet authentication should come from the workflow's job token")
 
 	const inventory = "app:synthetic-app.invalid,worker:synthetic-worker.invalid"
 	const rawSOPS = "synthetic-decrypt-diagnostic"
 	const rawFleetOut = "synthetic-fleet-stdout"
 	const rawFleetErr = "synthetic-fleet-stderr"
+	const ghcrUser = "synthetic-workflow-actor"
+	const ghcrToken = "synthetic-workflow-token"
 	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const validInventory = "FLEET_HOSTS=" + inventory + "\n"
 	tests := []struct {
 		name          string
 		decrypted     string
@@ -62,9 +74,14 @@ func TestDeployWorkflowKeepsFleetInventoryAndDiagnosticsPrivate(t *testing.T) {
 		wantError     bool
 		publicMessage string
 	}{
-		{name: "successful rollout", decrypted: "FLEET_HOSTS=" + inventory + "\n", sopsExit: "0", fleetExit: "0", wantFleet: true, publicMessage: "Fleet rollout and retirement checks completed."},
-		{name: "failed rollout", decrypted: "FLEET_HOSTS=" + inventory + "\n", sopsExit: "0", fleetExit: "31", wantFleet: true, wantError: true, publicMessage: "Fleet rollout incomplete"},
-		{name: "failed decryption with partial output", decrypted: "FLEET_HOSTS=" + inventory + "\n", sopsExit: "32", fleetExit: "0", wantError: true, publicMessage: "Fleet inventory unavailable"},
+		{name: "successful rollout", decrypted: validInventory, sopsExit: "0", fleetExit: "0", wantFleet: true, publicMessage: "Fleet rollout and retirement checks completed."},
+		{name: "unclassified rollout failure", decrypted: validInventory, sopsExit: "0", fleetExit: "31", wantFleet: true, wantError: true, publicMessage: "Fleet rollout incomplete"},
+		{name: "missing registry configuration", decrypted: validInventory, sopsExit: "0", fleetExit: "40", wantFleet: true, wantError: true, publicMessage: "::error::registry_configuration_invalid:"},
+		{name: "registry authentication denial", decrypted: validInventory, sopsExit: "0", fleetExit: "41", wantFleet: true, wantError: true, publicMessage: "::error::registry_auth_denied:"},
+		{name: "missing registry manifest", decrypted: validInventory, sopsExit: "0", fleetExit: "42", wantFleet: true, wantError: true, publicMessage: "::error::registry_manifest_missing:"},
+		{name: "registry check unavailable", decrypted: validInventory, sopsExit: "0", fleetExit: "43", wantFleet: true, wantError: true, publicMessage: "::error::registry_check_unavailable:"},
+		{name: "worker admission blocked", decrypted: validInventory, sopsExit: "0", fleetExit: "44", wantFleet: true, wantError: true, publicMessage: "::error::worker_admission_blocked:"},
+		{name: "failed decryption with partial output", decrypted: validInventory, sopsExit: "32", fleetExit: "0", wantError: true, publicMessage: "Fleet inventory unavailable"},
 		{name: "empty inventory", decrypted: "FLEET_HOSTS=\n", sopsExit: "0", fleetExit: "0", wantError: true, publicMessage: "Fleet inventory unavailable"},
 	}
 	for _, tt := range tests {
@@ -93,11 +110,13 @@ exit "$MOCK_SOPS_EXIT"
 `
 			fleet := `#!/usr/bin/env bash
 set -euo pipefail
+[ "$DEPLOY_GHCR_REQUIRED" = 1 ] && [ "$DEPLOY_GHCR_USERNAME" = synthetic-workflow-actor ] && [ "$DEPLOY_GHCR_TOKEN" = synthetic-workflow-token ] || exit 98
 printf '%s' "${FLEET_HOSTS:?}" > "$MOCK_FLEET_INVENTORY"
 printf '%s\n' "$@" > "$MOCK_FLEET_ARGS"
 printf '%s\n%s\n' "${WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB:?}" "${WORKER_BLUE_GREEN_PULL_INODE_BUDGET:?}" > "$MOCK_FLEET_BUDGETS"
 printf 'synthetic-fleet-stdout: %s\n' "$FLEET_HOSTS"
 printf 'synthetic-fleet-stderr: %s\n' "$FLEET_HOSTS" >&2
+printf 'synthetic-registry-error: %s\n' "$DEPLOY_GHCR_TOKEN" >&2
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   printf 'synthetic-fleet-summary: %s\n' "$FLEET_HOSTS" >> "$GITHUB_STEP_SUMMARY"
 fi
@@ -112,7 +131,7 @@ exit "$MOCK_FLEET_EXIT"
 			fleetBudgets := filepath.Join(directory, "fleet-budgets")
 			run := strings.ReplaceAll(deployRun, "${{ github.event.workflow_run.head_sha }}", sha)
 			require.NotContains(t, run, "${{", "fixture must resolve all Actions expressions before executing the real shell")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			command := exec.CommandContext(ctx, "bash", "-c", run)
 			command.Dir = directory
@@ -132,8 +151,9 @@ exit "$MOCK_FLEET_EXIT"
 				"MOCK_FLEET_BUDGETS=" + fleetBudgets,
 				"MOCK_FLEET_EXIT=" + tt.fleetExit,
 			}
+			expressions := strings.NewReplacer("${{ github.workspace }}", directory, "${{ github.actor }}", ghcrUser, "${{ github.token }}", ghcrToken)
 			for name, value := range deployEnv {
-				value = strings.ReplaceAll(value, "${{ github.workspace }}", directory)
+				value = expressions.Replace(value)
 				require.NotContains(t, value, "${{", "fixture must resolve all static step environment expressions")
 				command.Env = append(command.Env, name+"="+value)
 			}
@@ -144,8 +164,8 @@ exit "$MOCK_FLEET_EXIT"
 				require.NoError(t, err, "valid inventory and a completed fleet should pass the actual workflow step: %s", output)
 			}
 			require.Contains(t, string(output), tt.publicMessage, "public output should communicate only the bounded rollout result")
-			for _, sensitive := range []string{inventory, "synthetic-app.invalid", "synthetic-worker.invalid", rawSOPS, rawFleetOut, rawFleetErr, "synthetic-fleet-summary"} {
-				require.NotContains(t, string(output), sensitive, "workflow stdout/stderr must not disclose inventory or raw diagnostics")
+			for _, sensitive := range []string{inventory, "synthetic-app.invalid", "synthetic-worker.invalid", rawSOPS, rawFleetOut, rawFleetErr, "synthetic-fleet-summary", ghcrToken, "synthetic-registry-error"} {
+				require.NotContains(t, string(output), sensitive, "workflow stdout/stderr must not disclose inventory, credentials, or raw diagnostics")
 			}
 			for _, path := range []string{githubEnv, githubSummary} {
 				actual, readErr := os.ReadFile(path)
@@ -178,7 +198,7 @@ exit "$MOCK_FLEET_EXIT"
 			require.Equal(t, "16384\n1000000\n", string(actualFleetBudgets), "fleet must receive the configured disk and inode allowances on successful and failed rollouts")
 			fleetDiagnostic, readErr := os.ReadFile(filepath.Join(runner, "deploy-fleet.log"))
 			require.NoError(t, readErr, "raw fleet diagnostics should remain available only in the runner-local capture")
-			require.Equal(t, rawFleetOut+": "+inventory+"\n"+rawFleetErr+": "+inventory+"\n", string(fleetDiagnostic), "both fleet output streams must be privately captured on success and failure")
+			require.Equal(t, rawFleetOut+": "+inventory+"\n"+rawFleetErr+": "+inventory+"\nsynthetic-registry-error: "+ghcrToken+"\n", string(fleetDiagnostic), "both fleet output streams must be privately captured on success and failure")
 		})
 	}
 }

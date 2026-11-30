@@ -7,6 +7,9 @@ set -euo pipefail
 # Roles: app, worker, db, logging, redis
 # Provider-agnostic — just needs SSH access to the target.
 
+# Only the registry SSH wrapper sends the optional credential to the host.
+export -n DEPLOY_GHCR_USERNAME DEPLOY_GHCR_TOKEN
+
 ROLE="$1"
 HOST="$2"
 SSH_KEY="$3"
@@ -158,6 +161,26 @@ remote_env_assignment() {
   printf '%s=' "$key"
   remote_shell_quote "$value"
 }
+
+run_registry_ssh() (
+  set +x
+  if [ -z "${DEPLOY_GHCR_TOKEN:-}" ]; then
+    exec ssh "${SSH_OPTS[@]}" deploy@"$HOST" "$@"
+  fi
+  local username="${DEPLOY_GHCR_USERNAME:-}" token="$DEPLOY_GHCR_TOKEN" auth_script
+  export -n username token
+  unset DEPLOY_GHCR_USERNAME DEPLOY_GHCR_TOKEN
+  if ! [[ -n "$username" && "$username$token" != *[$'\r\n']* ]]; then
+    echo "ERROR: invalid registry credential." >&2
+    return 1
+  fi
+  auth_script="$(<"$SCRIPT_DIR/with-ghcr-auth.sh")"
+  {
+    printf '%s\n' "$username" "$token"
+    cat
+  } | ssh "${SSH_OPTS[@]}" deploy@"$HOST" \
+    "bash -c $(remote_shell_quote "$auth_script") bash $(remote_shell_quote "$*")"
+)
 
 # A host-side guardian owns the flock across every SSH/configuration phase,
 # not just the final rollover. Its exclusive durable intent survives launcher
@@ -925,8 +948,7 @@ if [ "$ROLE" = "worker" ]; then
   echo "Reconciling worker host invariants..."
   if [ -n "${STATIC_EGRESS_PUBLIC_IP:-}" ]; then
     static_egress_probe_image="${STATIC_EGRESS_PROBE_IMAGE:-ghcr.io/assembledhq/143-sandbox:$TAG}"
-    ssh "${SSH_OPTS[@]}" deploy@"$HOST" \
-      "docker pull \"$static_egress_probe_image\""
+    run_registry_ssh "docker pull \"$static_egress_probe_image\"" < /dev/null
   fi
   # Capture the reconcile output (while still streaming it live via tee) so we
   # can tell a sudoers refusal apart from a genuine reconcile error. PIPESTATUS
@@ -1111,7 +1133,7 @@ if [ "$ROLE" = worker ]; then
   worker_disk_preflight_function="$(declare -f worker_disk_capacity_observe worker_disk_capacity_json worker_host_disk_capacity_preflight)"
 fi
 
-ssh "${SSH_OPTS[@]}" deploy@"$HOST" \
+run_registry_ssh \
   "$(remote_env_assignment COMPOSE_FILE "$COMPOSE_FILE")" \
   "$(remote_env_assignment HEALTH_SERVICE "$HEALTH_SERVICE")" \
   "$(remote_env_assignment ROLE "$ROLE")" \

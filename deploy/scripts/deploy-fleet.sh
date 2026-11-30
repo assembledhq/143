@@ -144,6 +144,7 @@ else
   LOG_DIR="$(mktemp -d /tmp/deploy-fleet.XXXXXX)"
 fi
 APP_TARGETS=()
+REGISTRY_TARGETS=()
 POST_APP_HOSTS=()
 POST_APP_GROUP_FILES=()
 TARGET_COUNT=0
@@ -159,6 +160,9 @@ for entry in "${ENTRIES[@]}"; do
     echo "Skipping $ROLE@$IP (not in requested roles: $REQUESTED_ROLES)."
     continue
   fi
+  case "$ROLE" in
+    app|worker) REGISTRY_TARGETS+=("$ROLE:$IP") ;;
+  esac
   if [ "$ROLE" = "app" ]; then
     APP_TARGETS+=("$ROLE:$IP")
     TARGET_COUNT=$((TARGET_COUNT + 1))
@@ -271,6 +275,34 @@ export -f deploy_one
 export -f deploy_group
 export SCRIPT_DIR SSH_KEY TAG LOG_DIR
 
+# The reserved exit codes are consumed by the public Actions workflow. The
+# probe runs over SSH without logging in to Docker or writing to the host.
+if [ "${DEPLOY_GHCR_REQUIRED:-}" = 1 ] || [ -n "${DEPLOY_GHCR_TOKEN:-}" ]; then
+  if ! [[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || [ -z "${DEPLOY_GHCR_USERNAME:-}" ] || [ -z "${DEPLOY_GHCR_TOKEN:-}" ]; then
+    echo "ERROR: release preflight requires a full SHA and a registry credential." >&2
+    exit 40
+  fi
+  for target in "${REGISTRY_TARGETS[@]}"; do
+    role="${target%%:*}"
+    host="${target#*:}"
+    registry_log="$LOG_DIR/registry-$role-${host//[^A-Za-z0-9_.-]/_}.log"
+    registry_check=(bash "$SCRIPT_DIR/deploy-ghcr-check.sh" "$role" "$host" "$SSH_KEY" "$TAG")
+    registry_status=0
+    "${registry_check[@]}" >"$registry_log" 2>&1 || registry_status=$?
+    if [ "$registry_status" -eq 43 ]; then
+      sleep 1
+      registry_status=0
+      "${registry_check[@]}" >>"$registry_log" 2>&1 || registry_status=$?
+    fi
+    if [ "$registry_status" -eq 0 ]; then continue; fi
+    echo "ERROR: release manifest check failed; see private log $registry_log." >&2
+    case "$registry_status" in
+      40|41|42|43) exit "$registry_status" ;;
+      *) exit 43 ;;
+    esac
+  done
+fi
+
 # Reject predictable worker blockers before the app migration/deployment barrier.
 # This is advisory admission, not a capacity reservation; locked per-host gates
 # remain authoritative immediately before host mutation and image pulls.
@@ -282,6 +314,7 @@ if [ "${DEPLOY_MODE:-routine}" = routine ]; then
       admission_log="$LOG_DIR/worker-${worker_host//[^A-Za-z0-9_.-]/_}-admission.log"
       if ! bash "$SCRIPT_DIR/deploy-worker-admission.sh" "$worker_host" "$SSH_KEY" >"$admission_log" 2>&1; then
         echo "ERROR: worker admission failed; no fleet deployment was started. Inspect private admission logs." >&2
+        if [ "${DEPLOY_GHCR_REQUIRED:-}" = 1 ]; then exit 44; fi
         exit 1
       fi
     done < "$group_file"
