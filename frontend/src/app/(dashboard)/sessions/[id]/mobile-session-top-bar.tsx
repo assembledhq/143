@@ -46,7 +46,7 @@ interface MobileSessionTopBarProps {
   onOpenDetails: () => void;
   onActiveThreadChange: (threadId: string) => void;
   onAddThread: () => void;
-  onRenameSession: () => void;
+  onRenameSession?: () => void;
   onRevertThread: (threadId: string) => void;
   onArchiveThread: (threadId: string) => void;
   allowCloseTabs?: boolean;
@@ -229,24 +229,26 @@ export function MobileSessionTopBar({
               </div>
             </section>
 
-            <section aria-label="Session" className="border-t border-border px-4 py-4">
-              <p className="mb-3 text-sm font-medium text-foreground">Session</p>
-              <div className="space-y-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="h-11 w-full justify-start rounded-xl border border-border bg-background px-3"
-                  aria-label="Rename session"
-                  onClick={() => {
-                    onRenameSession();
-                    setActionsOpen(false);
-                  }}
-                >
-                  <Pencil className="mr-2 h-4 w-4" />
-                  Rename session
-                </Button>
-              </div>
-            </section>
+            {onRenameSession ? (
+              <section aria-label="Session" className="border-t border-border px-4 py-4">
+                <p className="mb-3 text-sm font-medium text-foreground">Session</p>
+                <div className="space-y-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-11 w-full justify-start rounded-xl border border-border bg-background px-3"
+                    aria-label="Rename session"
+                    onClick={() => {
+                      onRenameSession();
+                      setActionsOpen(false);
+                    }}
+                  >
+                    <Pencil className="mr-2 h-4 w-4" />
+                    Rename session
+                  </Button>
+                </div>
+              </section>
+            ) : null}
 
             {activeThread ? (
               <section aria-label="Active tab" className="border-t border-border px-4 py-4">

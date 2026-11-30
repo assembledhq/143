@@ -1209,6 +1209,26 @@ describe('SessionDetailPage overview and review loop', () => {
     });
   });
 
+  it('does not show the session title edit button for viewers', async () => {
+    server.use(
+      http.get('/api/v1/auth/me', () => {
+        return HttpResponse.json({
+          data: {
+            ...mockMembers[0],
+            role: 'viewer',
+          },
+        } satisfies SingleResponse<User>);
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id="session-abcdef12-3456-7890" />);
+    await screen.findAllByText('Fixed TypeError by adding null check');
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Edit session title' })).not.toBeInTheDocument();
+    });
+  });
+
   it('renders the session header title at the context-title size', async () => {
     renderWithProviders(<SessionDetailContent id="session-abcdef12-3456-7890" />);
 

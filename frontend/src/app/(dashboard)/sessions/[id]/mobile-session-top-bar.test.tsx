@@ -134,6 +134,34 @@ describe("MobileSessionTopBar", () => {
     expect(within(sessionSection).queryByRole("button", { name: "Add agent tab" })).not.toBeInTheDocument();
   });
 
+  it("omits the session rename section when renaming is not available", async () => {
+    const user = userEvent.setup();
+
+    renderWithProviders(
+      <MobileSessionTopBar
+        sessionTitle="Mobile session title"
+        detailButtonLabel="Open session details"
+        backTo="/sessions"
+        threads={[makeThread({ id: "thread-1", label: "Main tab" })]}
+        activeThreadId="thread-1"
+        viewedThreadIds={new Set(["thread-1"])}
+        onOpenDetails={vi.fn()}
+        onActiveThreadChange={vi.fn()}
+        onAddThread={vi.fn()}
+        onRevertThread={vi.fn()}
+        onArchiveThread={vi.fn()}
+        archivePendingThreadId={null}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Open session actions" }));
+
+    const actionsSheet = await screen.findByRole("dialog", { name: "Session actions" });
+    expect(within(actionsSheet).getByRole("region", { name: "Tabs" })).toBeInTheDocument();
+    expect(within(actionsSheet).queryByRole("region", { name: "Session" })).not.toBeInTheDocument();
+    expect(within(actionsSheet).queryByRole("button", { name: "Rename session" })).not.toBeInTheDocument();
+  });
+
   it("routes thread switching and the revert action through the session actions sheet", async () => {
     const user = userEvent.setup();
     const onActiveThreadChange = vi.fn();
