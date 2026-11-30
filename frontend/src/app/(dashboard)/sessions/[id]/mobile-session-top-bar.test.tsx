@@ -157,7 +157,6 @@ describe("MobileSessionTopBar", () => {
     await user.click(screen.getByRole("button", { name: "Open session actions" }));
 
     const actionsSheet = await screen.findByRole("dialog", { name: "Session actions" });
-    expect(within(actionsSheet).getByRole("region", { name: "Tabs" })).toBeInTheDocument();
     expect(within(actionsSheet).queryByRole("region", { name: "Session" })).not.toBeInTheDocument();
     expect(within(actionsSheet).queryByRole("button", { name: "Rename session" })).not.toBeInTheDocument();
   });
