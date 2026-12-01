@@ -2367,7 +2367,9 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       return 1
     fi
     WORKER_ROLLOUT_PHASE=candidate_health
-    if ! wait_container_healthy "$cid" 180 "$HEALTH_SERVICE"; then
+    # Worker startup can run three two-minute reconciliation passes before binding HTTP.
+    local startup_health_timeout=$((3 * 120 + 120))
+    if ! wait_container_healthy "$cid" "$startup_health_timeout" "$HEALTH_SERVICE"; then
       preserve_failed_worker_candidate "$node_id" "$cid" "health readiness"
       return 1
     fi

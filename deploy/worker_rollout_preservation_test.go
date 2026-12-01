@@ -38,6 +38,55 @@ func runWorkerShell(t *testing.T, source, body string) (string, error) {
 	return string(output), err
 }
 
+func TestWorkerColdStartWaitsForReconciliation(t *testing.T) {
+	t.Parallel()
+	script := workerRolloutScript(t)
+	functions := extractShellFunction(t, script, "start_worker_generation", "worker_container_state") +
+		extractShellFunction(t, script, "wait_container_healthy", "wait_vector_healthy")
+	for _, tt := range []struct {
+		name       string
+		readyAfter int
+		wantReady  bool
+	}{
+		{name: "healthy after startup reconciliation", readyAfter: 375, wantReady: true},
+		{name: "never becomes healthy", readyAfter: 3600},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			output, err := runWorkerShell(t, functions, fmt.Sprintf(`
+IMAGE_TAG=release
+COMPOSE_FILE=worker.yml
+HEALTH_SERVICE=worker
+elapsed=0
+sleep() { elapsed=$((elapsed + $1)); }
+worker_host_disk_capacity_preflight() { :; }
+record_worker_rollout_state() { :; }
+dump_diagnostics() { :; }
+preserve_failed_worker_candidate() { echo "preserved: $3"; }
+docker() {
+  case "$*" in
+    *" up -d "*) return 0 ;;
+    *" ps -q "*) echo candidate ;;
+    *"if .State.Health"*) echo yes ;;
+    *".State.Status"*) echo running ;;
+    *".State.Health.Status"*) if (( elapsed >= %d )); then echo healthy; else echo starting; fi ;;
+    *) return 1 ;;
+  esac
+}
+start_worker_generation node 8081 http://worker project
+`, tt.readyAfter))
+			if tt.wantReady {
+				require.NoError(t, err, output)
+				require.Contains(t, output, "Health check passed.")
+			} else {
+				require.Error(t, err)
+				require.Contains(t, output, "Health check timed out")
+				require.Contains(t, output, "preserved: health readiness")
+			}
+		})
+	}
+}
+
 func TestWorkerCandidateVerificationPreservesAllContainers(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
