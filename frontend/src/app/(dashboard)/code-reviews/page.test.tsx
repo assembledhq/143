@@ -1,5 +1,5 @@
 import { policyMerge, type PolicyPatch } from "@/lib/code-review-autosave";
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { act } from "react";
 import { notifyManager } from "@tanstack/react-query";
 import { useQueryState } from "nuqs";
@@ -11,7 +11,6 @@ import * as pollIntervals from "@/lib/poll-intervals";
 import { setActiveOrgId } from "@/lib/active-org";
 
 beforeEach(() => setActiveOrgId("org-1"));
-afterEach(() => setActiveOrgId(null));
 
 const toast = vi.hoisted(() => ({
   success: vi.fn(),
