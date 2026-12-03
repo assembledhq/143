@@ -421,9 +421,9 @@ role="$1"
 ip="$2"
 state="${FAKE_DEPLOY_STATE:?}"
 mkdir -p "$state"
-while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.01; done
+# Each host writes its own marker, so no lock is needed. A shared lock
+# directory here flaked in CI when its rmdir reported ENOENT.
 touch "$state/$role-$ip.started"
-rmdir "$state/lock"
 deadline=$((SECONDS + 5))
 while [ "$(find "$state" -name '*.started' | wc -l | tr -d ' ')" -lt 2 ]; do
   if [ "$SECONDS" -ge "$deadline" ]; then
