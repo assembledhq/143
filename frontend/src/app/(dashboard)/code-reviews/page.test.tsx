@@ -1049,6 +1049,9 @@ it("restores a repository draft after workspace navigation and clears it on an a
   const base = repositoryPolicyFixture(repo.id);
   const write = vi.fn();
   server.use(
+    http.get("/api/v1/repositories/repo-1", ({ request }) => HttpResponse.json({
+      data: { ...repo, org_id: request.headers.get("X-Active-Org-ID") },
+    })),
     http.get("/api/v1/code-review-policies", ({ request }) => HttpResponse.json({
       data: { ...policy, org_id: request.headers.get("X-Active-Org-ID"), capabilities: { repository_policy_writes: true } },
     })),
