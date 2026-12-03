@@ -36,6 +36,7 @@ func TestCodeReviewHandler_GetPolicyReturnsPromptFields(t *testing.T) {
 	require.NoError(t, err, "pgxmock should initialize")
 	defer mock.Close()
 	expectCodeReviewResolvedPolicy(t, mock, orgID, config)
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	handler := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/code-review-policies", nil)
 	req = req.WithContext(middleware.WithOrgID(req.Context(), orgID))
@@ -46,6 +47,7 @@ func TestCodeReviewHandler_GetPolicyReturnsPromptFields(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code, "policy GET should succeed")
 	var response models.SingleResponse[models.CodeReviewResolvedPolicy]
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response), "policy GET response should be valid JSON")
+	require.Equal(t, &orgID, response.Data.OrgID, "policy GET should identify the authenticated organization")
 	require.Equal(t, config.ReviewInstructions, response.Data.Config.ReviewInstructions, "policy GET should return review instructions")
 	require.Equal(t, config.AutomatedApprovalPolicy, response.Data.Config.AutomatedApprovalPolicy, "policy GET should return automated approval policy")
 }
@@ -364,7 +366,6 @@ func TestCodeReviewHandler_PutPolicyRetainsEachOmittedPromptIndependently(t *tes
 			mock, err := pgxmock.NewPool()
 			require.NoError(t, err, "pgxmock should initialize")
 			defer mock.Close()
-			expectCodeReviewResolvedPolicy(t, mock, orgID, current)
 			description, risk, roster := marshalCodeReviewPolicyPartsForHandlerTest(t, requested)
 			mock.ExpectBegin()
 			mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))

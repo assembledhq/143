@@ -78,8 +78,9 @@ func (s *internalMetaToolSource) ListTools() []Tool {
 			"include_raw_output": {Type: "boolean", Description: "Include each reviewer agent's raw output (truncated)", Default: false},
 			"include_prompts":    {Type: "boolean", Description: "Include the rendered reviewer prompts (truncated)", Default: false},
 		}, Required: []string{"session_id"}}},
-		Tool{Name: "code_review_history_policy", Description: "Get the org's code review policy: the active version by default, or a specific historical version via policy_id (from a review's policy_id field). Compare the policy that governed past reviews against their outcomes to judge whether the policy is correct.", InputSchema: ToolSchema{Type: "object", Properties: map[string]SchemaProperty{
-			"policy_id": {Type: "string", Description: "Policy version UUID; omit for the active policy"},
+		Tool{Name: "code_review_history_policy", Description: "Read the organization policy and its edit version by default. Use scope=session_repository to read the session repository’s effective policy, or policy_id to read an accessible historical version. Use the default organization read for organization updates.", InputSchema: ToolSchema{Type: "object", Properties: map[string]SchemaProperty{
+			"policy_id": {Type: "string", Description: "Historical policy version UUID, mutually exclusive with scope"},
+			"scope":     {Type: "string", Enum: []string{"session_repository"}, Description: "Use session_repository to read the session repository’s policy, mutually exclusive with policy_id"},
 		}}},
 		Tool{Name: "code_review_history_update_policy", Description: "Apply a versioned update to the org's code review policy. Supplied config keys merge onto the active policy; omitted fields keep their current values. Requires the code_review_policy_management write capability (default off; request it with `143-tools capability request`). Pass the active policy version you read — the call fails with the current version if someone changed the policy in between. Every update is a new audited version humans can inspect and roll back.", InputSchema: ToolSchema{Type: "object", Properties: map[string]SchemaProperty{
 			"config":           {Type: "string", Description: "JSON object of policy fields to change, same shape as the policy tool's config output (e.g. '{\"review_instructions\":\"...\"}')"},
@@ -185,15 +186,24 @@ func (s *internalMetaToolSource) CallTool(ctx context.Context, name string, args
 		return s.do(ctx, http.MethodGet, "/api/v1/internal/code-reviews/"+url.PathEscape(in.SessionID), q, nil)
 	case "code_review_history_policy":
 		var in struct {
-			PolicyID string `json:"policy_id"`
+			PolicyID *string `json:"policy_id"`
+			Scope    *string `json:"scope"`
 		}
 		if len(args) > 0 {
 			if err := json.Unmarshal(args, &in); err != nil {
 				return ErrorResult("INVALID_ARGUMENTS: invalid JSON")
 			}
 		}
-		if policyID := strings.TrimSpace(in.PolicyID); policyID != "" {
-			return s.do(ctx, http.MethodGet, "/api/v1/internal/code-reviews/policies/"+url.PathEscape(policyID), nil, nil)
+		if in.Scope != nil {
+			if strings.TrimSpace(*in.Scope) != "session_repository" || in.PolicyID != nil {
+				return ErrorResult("INVALID_ARGUMENTS: scope must be session_repository and cannot be combined with policy_id")
+			}
+			return s.do(ctx, http.MethodGet, "/api/v1/internal/code-reviews/repository-policy", nil, nil)
+		}
+		if in.PolicyID != nil {
+			if policyID := strings.TrimSpace(*in.PolicyID); policyID != "" {
+				return s.do(ctx, http.MethodGet, "/api/v1/internal/code-reviews/policies/"+url.PathEscape(policyID), nil, nil)
+			}
 		}
 		return s.do(ctx, http.MethodGet, "/api/v1/internal/code-reviews/policy", nil, nil)
 	case "code_review_history_update_policy":

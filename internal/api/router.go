@@ -472,6 +472,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 	codeReviewExportHandler := handlers.NewCodeReviewExportHandler(codereviewsvc.NewHistoricalExportService(db.NewCodeReviewExportStore(pool)))
 	codeReviewHandler.SetContinuationCapabilities(cfg.CodeReviewAssessmentsEnabled, cfg.CodeReviewRechecksEnabled)
 	codeReviewHandler.SetReviewHistoryCapability(cfg.CodeReviewHistoryEnabled)
+	codeReviewHandler.SetRepositoryPolicyWritesCapability(cfg.CodeReviewRepositoryPolicyWritesEnabled)
 	codeReviewHandler.SetAssessments(db.NewCodeReviewAssessmentStore(pool), db.NewCodeReviewRecheckStore(pool), pullRequestStore)
 	codeReviewHandler.SetRetryService(codeReviewSvc)
 	if prService != nil {
@@ -1103,6 +1104,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 		visualEvidence := codereviewsvc.NewVisualEvidenceService(prService, codeReviewStore, repoStore, automationActionTokens, uploadStore, logger)
 		codeReviewSubmitter := codereviewsvc.NewGitHubSubmitter(
 			automationActionTokens,
+			codereviewsvc.WithGitHubSubmitterAppSlug(cfg.GitHubAppSlug),
 			codereviewsvc.WithGitHubSubmitterHTTPClient(githubtelemetry.NewControlledHTTPClient(15*time.Second, logger, githubRateLimitController, "code_review")),
 		)
 		inputCapture := codereviewsvc.NewAssessmentInputCaptureService(codeReviewStore, pullRequestStore, repoStore, orgStore, prService, visualEvidence, codeReviewSubmitter)
@@ -1200,6 +1202,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 		internalAgentPreviewHandler := handlers.NewInternalAgentPreviewHandler(previewHandler, sessionStore, cfg.SessionSecret, logger)
 		internalSessionHistoryHandler := handlers.NewInternalSessionHistoryHandler(sessionHistoryStore, sessionStore, sessionMessageStore, cfg.SessionSecret)
 		internalCodeReviewHandler := handlers.NewInternalCodeReviewHandler(codeReviewStore, sessionStore, cfg.SessionSecret)
+		internalCodeReviewHandler.SetPolicyCapabilities(codeReviewHandler.PolicyCapabilities)
 		internalCodeReviewHandler.SetAuditEmitter(auditEmitter)
 		internalCodeReviewHistoryHandler := handlers.NewInternalCodeReviewHistoryHandler(db.NewCodeReviewHistoryStore(pool), sessionStore, cfg.SessionSecret)
 		internalChangesetHandler := handlers.NewInternalChangesetHandler(sessionStore, sessionHandler, cfg.SessionSecret)
@@ -1263,6 +1266,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 			r.Get("/session-history/{session_id}/threads/{thread_id}/messages", toolGate.Require("session-history:messages", internalSessionHistoryHandler.Messages))
 			r.Get("/code-reviews", toolGate.Require("code-review-history:list", internalCodeReviewHandler.List))
 			r.Get("/code-reviews/policy", toolGate.Require("code-review-history:policy", internalCodeReviewHandler.Policy))
+			r.Get("/code-reviews/repository-policy", toolGate.Require("code-review-history:policy", internalCodeReviewHandler.RepositoryPolicy))
 			r.Put("/code-reviews/policy", toolGate.Require("code-review-history:update_policy", internalCodeReviewHandler.UpdatePolicy))
 			r.Get("/code-reviews/policies/{policy_id}", toolGate.Require("code-review-history:policy", internalCodeReviewHandler.PolicyByID))
 			r.Get("/code-reviews/{session_id}", toolGate.Require("code-review-history:get", internalCodeReviewHandler.Get))
@@ -1816,6 +1820,8 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 			})
 
 			// Admin-only routes
+			mountRepositoryReviewPolicyRoutes(r, codeReviewHandler)
+
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.OrgContext)
 				r.Use(middleware.RequireRole("admin"))
@@ -1828,6 +1834,8 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Post("/api/v1/code-review-policies/versions/{policy_id}/restore", codeReviewHandler.RestorePolicyVersion)
 				r.Put("/api/v1/code-review-policies", codeReviewHandler.PutPolicy)
 				r.Patch("/api/v1/code-review-policies", codeReviewHandler.PatchPolicy)
+				r.Patch("/api/v1/organizations/{org_id}/code-review-policy", codeReviewHandler.PatchPolicy)
+
 				r.Post("/api/v1/code-review-github-trigger/setup", codeReviewHandler.SetupGitHubTrigger)
 				r.Delete("/api/v1/code-review-github-trigger", codeReviewHandler.DeleteGitHubTrigger)
 				r.Post("/api/v1/code-reviews/bulk-retry", codeReviewHandler.BulkRetry)
@@ -2146,4 +2154,17 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func mountRepositoryReviewPolicyRoutes(r chi.Router, h *handlers.CodeReviewHandler) {
+	const path = "/api/v1/repositories/{repository_id}/code-review-policy"
+	r.With(middleware.OrgContext, middleware.RequireRole("admin", "builder", "member", "viewer")).Get(path, h.GetRepositoryPolicy)
+	admin := r.With(middleware.OrgContext, middleware.RequireRole("admin"))
+	admin.Patch(path, h.PatchRepositoryPolicy)
+	admin.Post(path+"/reset", h.ResetRepositoryPolicy)
+	admin.Post(path+"/reset/preview", h.PreviewRepositoryPolicyReset)
+	admin.Get(path+"/versions", h.ListRepositoryPolicyVersions)
+	admin.Get(path+"/compare", h.CompareRepositoryPolicyVersions)
+	admin.Post(path+"/versions/{policy_id}/restore", h.RestoreRepositoryPolicyVersion)
+	admin.Post(path+"/versions/{policy_id}/restore/preview", h.PreviewRepositoryPolicyRestore)
 }

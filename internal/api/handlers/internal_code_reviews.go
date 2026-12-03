@@ -32,10 +32,11 @@ const internalCodeReviewTextLimit = 16 * 1024
 // prior review decisions, findings, and the governing policy versions to judge
 // whether the review policy behaves as intended and to propose adjustments.
 type InternalCodeReviewHandler struct {
-	store         *db.CodeReviewStore
-	sessions      internalSessionGetter
-	signingSecret string
-	audit         *db.AuditEmitter
+	store              *db.CodeReviewStore
+	sessions           internalSessionGetter
+	signingSecret      string
+	audit              *db.AuditEmitter
+	policyCapabilities func() map[string]bool
 }
 
 func NewInternalCodeReviewHandler(store *db.CodeReviewStore, sessions internalSessionGetter, signingSecret string) *InternalCodeReviewHandler {
@@ -43,6 +44,10 @@ func NewInternalCodeReviewHandler(store *db.CodeReviewStore, sessions internalSe
 }
 
 func (h *InternalCodeReviewHandler) SetAuditEmitter(audit *db.AuditEmitter) { h.audit = audit }
+
+func (h *InternalCodeReviewHandler) SetPolicyCapabilities(capabilities func() map[string]bool) {
+	h.policyCapabilities = capabilities
+}
 
 // internalCodeReviewSummary is the compact list row returned to agents. It
 // intentionally omits the final review body and output keys to keep list
@@ -353,12 +358,39 @@ func (h *InternalCodeReviewHandler) Policy(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
 	resolved, err := h.store.ResolvePolicy(r.Context(), claims.OrgID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load code review policy", err)
 		return
 	}
+	if h.policyCapabilities != nil {
+		resolved.Capabilities = h.policyCapabilities()
+	}
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewResolvedPolicy]{Data: resolved})
+}
+
+func (h *InternalCodeReviewHandler) RepositoryPolicy(w http.ResponseWriter, r *http.Request) {
+	claims, ok := h.authorizePolicyRead(w, r)
+	if !ok {
+		return
+	}
+	if claims.RepoID == uuid.Nil {
+		writeError(w, r, http.StatusForbidden, "REPOSITORY_REQUIRED", "a repository-bound session is required")
+		return
+	}
+	state, err := h.store.GetRepositoryReviewPolicy(r.Context(), claims.OrgID, claims.RepoID)
+	if err != nil {
+		writeRepositoryPolicyError(w, r, err)
+		return
+	}
+	capabilities := map[string]bool{"repository_policy_writes": false}
+	if h.policyCapabilities != nil {
+		capabilities = h.policyCapabilities()
+	}
+	writeRepositoryPolicy(w, state, capabilities)
 }
 
 // UpdatePolicy saves a new version of the org's code review policy on behalf
@@ -375,6 +407,7 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
+		organizationPolicyScopeHints
 		Config          json.RawMessage `json:"config"`
 		ExpectedVersion *int            `json:"expected_version"`
 		Reason          string          `json:"reason"`
@@ -383,9 +416,15 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body", err)
 		return
 	}
+	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
+		return
+	}
 	var supplied map[string]json.RawMessage
 	if len(req.Config) == 0 || json.Unmarshal(req.Config, &supplied) != nil || len(supplied) == 0 {
 		writeError(w, r, http.StatusBadRequest, "INVALID_CONFIG", "config must be a JSON object with at least one policy field")
+		return
+	}
+	if rejectRepositoryPolicyConfigScope(w, r, supplied) {
 		return
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion < 0 {
@@ -432,6 +471,9 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 				map[string]int{"current_version": currentVersion}, err)
 			return
 		}
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err) {
+			return
+		}
 		var validationErr *models.CodeReviewPolicyValidationError
 		if errors.As(err, &validationErr) {
 			writeErrorWithDetails(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", "invalid code review policy", map[string]string{"field": validationErr.Field}, err)
@@ -450,7 +492,10 @@ func (h *InternalCodeReviewHandler) emitPolicyAudit(r *http.Request, claims *aut
 	}
 	resourceID := record.ID.String()
 	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{
+		"scope":                           "organization",
 		"source":                          "agent_tool",
+		"changed_keys":                    record.ChangedKeys,
+		"repository_versions":             record.PropagatedRepositoryVersions,
 		"tool_name":                       "code_review_history_update_policy",
 		"session_id":                      claims.SessionID.String(),
 		"reason":                          reason,
@@ -489,6 +534,10 @@ func (h *InternalCodeReviewHandler) PolicyByID(w http.ResponseWriter, r *http.Re
 			return
 		}
 		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load code review policy", err)
+		return
+	}
+	if record.RepositoryID != nil && *record.RepositoryID != claims.RepoID {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "code review policy not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewPolicyRecord]{Data: record})

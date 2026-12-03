@@ -48,7 +48,7 @@ func TestInternalMetaToolSourceCodeReviewHistoryUpdatePolicyRoutes(t *testing.T)
 	t.Parallel()
 
 	var gotMethod, gotPath, gotBody, gotContentType string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	source := newInternalMetaHTTPTestSource(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotContentType = r.Header.Get("Content-Type")
@@ -57,9 +57,6 @@ func TestInternalMetaToolSourceCodeReviewHistoryUpdatePolicyRoutes(t *testing.T)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"version":8}}`))
 	}))
-	defer server.Close()
-
-	source := NewInternalMetaToolSource(staticToolSource{}, "token", server.URL)
 	result := source.CallTool(context.Background(), "code_review_history_update_policy", json.RawMessage(
 		`{"config":"{\"automated_approval_policy\":\"Approve docs-only changes.\"}","expected_version":7,"reason":"docs-only PRs were blocked"}`,
 	))
@@ -138,6 +135,13 @@ func TestInternalMetaToolSourceCodeReviewHistoryRoutes(t *testing.T) {
 			expectedQuery: map[string]string{},
 		},
 		{
+			name:          "policy with session_repository reads the repository scope",
+			tool:          "code_review_history_policy",
+			args:          `{"scope":"session_repository"}`,
+			expectedPath:  "/api/v1/internal/code-reviews/repository-policy",
+			expectedQuery: map[string]string{},
+		},
+		{
 			name:          "policy with id fetches a historical version",
 			tool:          "code_review_history_policy",
 			args:          `{"policy_id":"5c2f9a51-40cb-45f7-8f0d-6bc47d4e2a11"}`,
@@ -151,16 +155,13 @@ func TestInternalMetaToolSourceCodeReviewHistoryRoutes(t *testing.T) {
 
 			var gotPath, gotAuth string
 			var gotQuery map[string][]string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			source := newInternalMetaHTTPTestSource(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gotPath = r.URL.Path
 				gotQuery = r.URL.Query()
 				gotAuth = r.Header.Get("Authorization")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[]}`))
 			}))
-			defer server.Close()
-
-			source := NewInternalMetaToolSource(staticToolSource{}, "token", server.URL)
 			result := source.CallTool(context.Background(), tt.tool, json.RawMessage(tt.args))
 
 			require.False(t, result.IsError, "tool call should proxy to the internal API without error")
@@ -186,4 +187,42 @@ func TestInternalMetaToolSourceCodeReviewHistoryGetArgumentErrors(t *testing.T) 
 	malformed := source.CallTool(context.Background(), "code_review_history_get", json.RawMessage(`{not json`))
 	require.True(t, malformed.IsError, "get with malformed JSON should fail before hitting the API")
 	require.Contains(t, malformed.Content[0].Text, "invalid JSON", "malformed input should be reported as invalid JSON, not a missing field")
+}
+
+func TestInternalMetaToolSourceCodeReviewHistoryPolicyScopeArguments(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		args string
+	}{
+		{name: "unknown scope", args: `{"scope":"other_repository"}`},
+		{name: "scope and policy id", args: `{"scope":"session_repository","policy_id":"5c2f9a51-40cb-45f7-8f0d-6bc47d4e2a11"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			source := NewInternalMetaToolSource(staticToolSource{}, "token", "https://example.invalid")
+			result := source.CallTool(context.Background(), "code_review_history_policy", json.RawMessage(tt.args))
+			require.True(t, result.IsError, "malformed policy scope should be rejected before requesting the API")
+			require.Contains(t, result.Content[0].Text, "INVALID_ARGUMENTS", "scope errors should identify invalid tool arguments")
+		})
+	}
+}
+
+type internalMetaTestTransport struct {
+	handler http.Handler
+}
+
+func (t internalMetaTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	t.handler.ServeHTTP(recorder, req)
+	return recorder.Result(), nil
+}
+
+func newInternalMetaHTTPTestSource(handler http.Handler) *internalMetaToolSource {
+	return &internalMetaToolSource{
+		base: staticToolSource{}, token: "token", apiURL: "https://example.invalid",
+		client: &http.Client{Transport: internalMetaTestTransport{handler: handler}},
+	}
 }
