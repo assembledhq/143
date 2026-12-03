@@ -87,7 +87,7 @@ case "$1" in
 esac
 `
 
-const fakeIp6tablesScript = `#!/usr/bin/env bash
+const fakeIP6tablesScript = `#!/usr/bin/env bash
 set -euo pipefail
 ` + fakeNetfilterLib + `
 echo "ip6tables $*" >> "$FAKE_LOG"
@@ -168,7 +168,7 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 	for name, body := range map[string]string{
 		"docker":               fakeDockerScript,
 		"iptables":             fakeIptablesScript,
-		"ip6tables":            fakeIp6tablesScript,
+		"ip6tables":            fakeIP6tablesScript,
 		"iptables-restore":     fakeIptablesRestoreScript,
 		"sysctl":               fakeSysctlScript,
 		"modprobe":             fakeLogOnlyScript,
