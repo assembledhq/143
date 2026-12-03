@@ -34,6 +34,9 @@ type GitHubSubmitter struct {
 	client  *http.Client
 	baseURL string
 	appID   int64
+	appSlug string
+
+	reviewAppIdentities reviewAppIdentityCache
 }
 
 type GitHubSubmitterOption func(*GitHubSubmitter)
@@ -42,6 +45,10 @@ func WithGitHubSubmitterBaseURL(baseURL string) GitHubSubmitterOption {
 	return func(s *GitHubSubmitter) {
 		s.baseURL = strings.TrimRight(baseURL, "/")
 	}
+}
+
+func WithGitHubSubmitterAppSlug(slug string) GitHubSubmitterOption {
+	return func(s *GitHubSubmitter) { s.appSlug = strings.TrimSpace(slug) }
 }
 
 func WithGitHubSubmitterHTTPClient(client *http.Client) GitHubSubmitterOption {
@@ -89,11 +96,14 @@ type SubmitReviewRequest struct {
 	OutputKey                 string
 	PreviousOutputKey         string
 	ExistingReviewID          int64
+	ExpectedReviewID          int64 `json:",omitempty"` // Stored receipt ID, including standalone publications.
+	HistoricalOutcome         bool  `json:"-"`          // Read-only receipt probe with no staged local verdict.
 	ExistingReviewURL         string
 	Decision                  SubmitReviewDecision
 	PreviousDecision          SubmitReviewDecision
 	PreviousDecidedAt         time.Time
 	PreviousBody              string
+	PreviousPublishedBody     string `json:"-"` // Previous visible summary, including provider-rendered history, for rollback.
 	Body                      string
 	Comments                  []SubmitReviewComment
 }
@@ -106,14 +116,17 @@ type SubmitReviewComment struct {
 }
 
 type SubmitReviewResult struct {
-	SubmittedCommitSHA string  `json:"submitted_commit_sha,omitempty"`
-	ReviewState        string  `json:"review_state,omitempty"`
-	FormalApprovalID   *int64  `json:"formal_approval_id,omitempty"`
-	FormalApprovalURL  *string `json:"formal_approval_url,omitempty"`
-	ID                 int64
-	URL                string
-	Body               string
-	Comments           []SubmitReviewPostedComment
+	ProviderBody            string  `json:"-"` // Exact body of an existing review read from GitHub.
+	SummaryRestored         bool    `json:"-"`
+	SubmittedCommitSHA      string  `json:"submitted_commit_sha,omitempty"`
+	ReviewState             string  `json:"review_state,omitempty"`
+	FormalApprovalID        *int64  `json:"formal_approval_id,omitempty"`
+	FormalApprovalURL       *string `json:"formal_approval_url,omitempty"`
+	FormalApprovalCommitSHA string  `json:"-"`
+	ID                      int64
+	URL                     string
+	Body                    string
+	Comments                []SubmitReviewPostedComment
 }
 
 type SubmitReviewPostedComment struct {
@@ -263,18 +276,13 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 	if err != nil {
 		return fmt.Errorf("get installation token: %w", err)
 	}
-	if !req.RemoveProgressComment {
-		// A new result may already have reached GitHub while its durable
-		// assessment is still settling. Never restore an older publication
-		// over a body whose marker has advanced.
-		var existing githubReviewListItem
-		path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber, req.ReviewID)
-		if _, err := s.getGitHubJSONPage(ctx, token, path, &existing); err != nil {
-			return fmt.Errorf("read previous GitHub review summary: %w", err)
-		}
-		if !strings.Contains(existing.Body, codeReviewOutputMarker(req.OutputKey)) {
-			return nil
-		}
+	existing, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ReviewID)
+	if err != nil {
+		return err
+	}
+	// While the next review is running, another result may already own the body.
+	if !req.RemoveProgressComment && !hasCodeReviewOutputMarker(existing.Body, codeReviewOutputMarker(req.OutputKey)) {
+		return nil
 	}
 	_, err = s.updateReviewSummary(
 		ctx,
@@ -303,35 +311,37 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 
 func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, error) {
 	if s == nil || s.tokens == nil {
-		return SubmitReviewResult{}, fmt.Errorf("github submitter is not configured")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("github submitter is not configured"))
 	}
 	owner, repo, ok := strings.Cut(req.Repository, "/")
 	if !ok || owner == "" || repo == "" {
-		return SubmitReviewResult{}, fmt.Errorf("repository must be owner/name")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("repository must be owner/name"))
 	}
 	if req.PullNumber <= 0 {
-		return SubmitReviewResult{}, fmt.Errorf("pull number is required")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("pull number is required"))
 	}
 	if req.InstallationID <= 0 {
-		return SubmitReviewResult{}, fmt.Errorf("installation id is required")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("installation id is required"))
 	}
 	if strings.TrimSpace(req.HeadSHA) == "" {
-		return SubmitReviewResult{}, fmt.Errorf("head SHA is required")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("head SHA is required"))
 	}
 	if strings.TrimSpace(req.OutputKey) == "" {
-		return SubmitReviewResult{}, fmt.Errorf("output key is required")
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("output key is required"))
 	}
 	if err := req.Decision.validate(); err != nil {
-		return SubmitReviewResult{}, err
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
+	}
+	if req.ExpectedReviewID != 0 && req.ExistingReviewID != 0 && req.ExpectedReviewID != req.ExistingReviewID {
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(errors.New("stored GitHub receipt differs from the rolling review ID"))
 	}
 	ctx = withGitHubInstallationTelemetry(ctx, req.InstallationID)
 	token, err := s.tokens.GetInstallationToken(ctx, req.InstallationID)
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("get installation token: %w", err)
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("get installation token: %w", err))
 	}
-	visibleReviewBody := strings.TrimSpace(req.Body)
+	visibleReviewBody := req.VisibleBody()
 	if req.ExistingReviewID > 0 {
-		visibleReviewBody = withCodeReviewHistory(visibleReviewBody, req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
 		reviewBody := withCodeReviewOutputMarker(visibleReviewBody, req.OutputKey)
 		result, err := s.updateExistingReview(ctx, token, owner, repo, req, reviewBody)
 		result.Body = visibleReviewBody
@@ -340,12 +350,12 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	// The formal review carries the final result. The status-comment job
 	// confirms that body before removing the temporary progress comment.
 	reviewBody := withCodeReviewOutputMarker(visibleReviewBody, req.OutputKey)
-	existing, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey)
+	existing, found, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey, req.ExpectedReviewID)
 	if err != nil {
-		return SubmitReviewResult{}, err
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 	}
 	if found {
-		if req.RequirePublicationReceipt && (existing.ID == 0 || !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || (req.Decision == SubmitReviewDecisionApproved && !strings.EqualFold(existing.ReviewState, "APPROVED"))) {
+		if !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || (req.Decision == SubmitReviewDecisionApproved && !strings.EqualFold(existing.ReviewState, "APPROVED")) {
 			return SubmitReviewResult{}, errors.New("existing review does not confirm the assessment commit and decision")
 		}
 		if req.RequirePublicationReceipt && req.Decision == SubmitReviewDecisionApproved {
@@ -353,6 +363,9 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 		}
 		existing.Body = visibleReviewBody
 		return existing, nil
+	}
+	if req.ExpectedReviewID != 0 {
+		return SubmitReviewResult{}, errors.New("GitHub has not confirmed the recorded review")
 	}
 	payload := map[string]any{
 		"commit_id": req.HeadSHA,
@@ -366,7 +379,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 		if submitReviewHasCommentDedupeKeys(req.Comments) {
 			existingComments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
 			if err != nil {
-				return SubmitReviewResult{}, err
+				return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 			}
 			existingByMarker = codeReviewCommentsByMarker(existingComments)
 		}
@@ -460,9 +473,12 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 }
 
 func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, reviewBody string) (SubmitReviewResult, error) {
+	if _, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID); err != nil {
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
+	}
 	comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
 	if err != nil {
-		return SubmitReviewResult{}, reviewPublicationRejection(err)
+		return SubmitReviewResult{}, reviewPublicationNotAttempted(reviewPublicationRejection(err))
 	}
 	existingByMarker := codeReviewCommentsByMarker(comments)
 	posted := make([]SubmitReviewPostedComment, 0, len(req.Comments))
@@ -510,7 +526,13 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 
 	result, err := s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, reviewBody)
 	if err != nil {
-		return SubmitReviewResult{}, reviewPublicationRejection(err)
+		err = reviewPublicationRejection(err)
+		if req.Decision == SubmitReviewDecisionApproved {
+			// An ambiguous summary PUT may have landed, but it cannot have
+			// triggered the separate formal approval in this attempt.
+			err = fmt.Errorf("%w: %w", ErrReviewFormalApprovalNotAttempted, err)
+		}
+		return SubmitReviewResult{}, err
 	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		approval, approvalErr := s.ensureFormalApprovalReceipt(ctx, token, owner, repo, req)
@@ -537,12 +559,12 @@ func (s *GitHubSubmitter) ensureFormalApproval(ctx context.Context, token, owner
 func (s *GitHubSubmitter) ensureFormalApprovalReceipt(ctx context.Context, token, owner, repo string, req SubmitReviewRequest) (SubmitReviewResult, error) {
 	approvalOutputKey := strings.TrimSpace(req.OutputKey) + ":formal-approval"
 	if strings.TrimSpace(req.OutputKey) != "" {
-		existing, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, approvalOutputKey)
+		existing, found, err := s.findExistingReview(ctx, token, owner, repo, req, approvalOutputKey, 0)
 		if err != nil {
-			return SubmitReviewResult{}, err
+			return SubmitReviewResult{}, fmt.Errorf("%w: %w", ErrReviewFormalApprovalNotAttempted, err)
 		}
 		if found {
-			if req.RequirePublicationReceipt && (existing.ID == 0 || !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || !strings.EqualFold(existing.ReviewState, "APPROVED")) {
+			if !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || !strings.EqualFold(existing.ReviewState, "APPROVED") {
 				return SubmitReviewResult{}, errors.New("existing formal approval does not confirm the assessment commit")
 			}
 			return existing, nil
@@ -554,12 +576,12 @@ func (s *GitHubSubmitter) ensureFormalApprovalReceipt(ctx context.Context, token
 		"event":     githubReviewEvent(SubmitReviewDecisionApproved),
 	})
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("marshal formal approval payload: %w", err)
+		return SubmitReviewResult{}, fmt.Errorf("%w: marshal formal approval payload: %w", ErrReviewFormalApprovalNotAttempted, err)
 	}
 	reviewURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", s.baseURL, url.PathEscape(owner), url.PathEscape(repo), req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(githubtelemetry.WithJSONResponseObservation(ctx), http.MethodPost, reviewURL, bytes.NewReader(payload))
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("create formal approval request: %w", err)
+		return SubmitReviewResult{}, fmt.Errorf("%w: create formal approval request: %w", ErrReviewFormalApprovalNotAttempted, err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
@@ -619,8 +641,8 @@ func (s *GitHubSubmitter) updateReviewSummary(ctx context.Context, token, owner,
 	if err := decodeGitHubJSONResponse(ctx, httpReq, resp, &decoded); err != nil {
 		return SubmitReviewResult{}, fmt.Errorf("decode GitHub review summary update: %w", err)
 	}
-	if decoded.ID == 0 {
-		decoded.ID = reviewID
+	if decoded.ID != reviewID {
+		return SubmitReviewResult{}, errors.New("GitHub updated a different review than the requested summary")
 	}
 	return SubmitReviewResult{ID: decoded.ID, URL: decoded.HTMLURL}, nil
 }
@@ -720,12 +742,52 @@ func (s *GitHubSubmitter) listReviewComments(ctx context.Context, token, owner, 
 	return comments, nil
 }
 
+type githubReviewAuthor struct {
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
 type githubReviewListItem struct {
-	CommitID string `json:"commit_id"`
-	State    string `json:"state"`
-	ID       int64  `json:"id"`
-	HTMLURL  string `json:"html_url"`
-	Body     string `json:"body"`
+	User     githubReviewAuthor `json:"user"`
+	App      githubAppIdentity  `json:"performed_via_github_app"`
+	CommitID string             `json:"commit_id"`
+	State    string             `json:"state"`
+	ID       int64              `json:"id"`
+	HTMLURL  string             `json:"html_url"`
+	Body     string             `json:"body"`
+}
+
+// GitHub review responses always identify the user. Some responses also
+// identify the App. A review made by a human using an App token is still human.
+func (s *GitHubSubmitter) ownsReview(ctx context.Context, installationID int64, review githubReviewListItem) (bool, error) {
+	if !strings.EqualFold(review.User.Type, "Bot") {
+		return false, nil
+	}
+	slug := s.appSlug
+	if review.App.ID == 0 && slug == "" {
+		verified, err := s.verifiedReviewAppSlug(ctx, installationID)
+		if err != nil {
+			return false, err
+		}
+		slug = verified
+	}
+	return models.IsAutomationReviewFromApp(s.appID, slug, review.App.ID, review.User.Login, review.User.Type), nil
+}
+
+func (s *GitHubSubmitter) readOwnedReview(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int, reviewID int64) (githubReviewListItem, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), pullNumber, reviewID)
+	var review githubReviewListItem
+	if _, err := s.getGitHubJSONPage(ctx, token, path, &review); err != nil {
+		return review, fmt.Errorf("read GitHub review summary: %w", err)
+	}
+	owned, err := s.ownsReview(ctx, installationID, review)
+	if err != nil {
+		return review, err
+	}
+	if review.ID != reviewID || !owned {
+		return review, errors.New("GitHub review summary does not match its recorded ID and App")
+	}
+	return review, nil
 }
 
 type githubReviewCommentItem struct {
@@ -854,9 +916,9 @@ func githubStatusCode(err error, statusCode int) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == statusCode
 }
 
-func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, repo string, pullNumber int, outputKey string) (SubmitReviewResult, bool, error) {
+func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, outputKey string, expectedID int64) (SubmitReviewResult, bool, error) {
 	marker := codeReviewOutputMarker(outputKey)
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=100", url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=100", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber)
 	for path != "" {
 		var reviews []githubReviewListItem
 		nextPath, err := s.getGitHubJSONPage(ctx, token, path, &reviews)
@@ -864,11 +926,18 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 			return SubmitReviewResult{}, false, fmt.Errorf("list GitHub pull request reviews: %w", err)
 		}
 		for _, review := range reviews {
-			if review.ID == 0 || !strings.Contains(review.Body, marker) {
+			if review.ID <= 0 || expectedID != 0 && review.ID != expectedID || !hasCodeReviewOutputMarker(review.Body, marker) {
 				continue
 			}
-			result := SubmitReviewResult{ID: review.ID, URL: review.HTMLURL, SubmittedCommitSHA: review.CommitID, ReviewState: review.State}
-			comments, err := s.listReviewComments(ctx, token, owner, repo, pullNumber, review.ID)
+			owned, err := s.ownsReview(ctx, req.InstallationID, review)
+			if err != nil {
+				return SubmitReviewResult{}, false, err
+			}
+			if !owned {
+				continue
+			}
+			result := SubmitReviewResult{ID: review.ID, URL: review.HTMLURL, SubmittedCommitSHA: review.CommitID, ReviewState: review.State, ProviderBody: review.Body}
+			comments, err := s.listReviewComments(ctx, token, owner, repo, req.PullNumber, review.ID)
 			if err != nil {
 				return SubmitReviewResult{}, false, err
 			}
@@ -1383,13 +1452,20 @@ func withCodeReviewOutputMarker(body, outputKey string) string {
 	}
 	marker := codeReviewOutputMarker(outputKey)
 	body = strings.TrimSpace(body)
-	if strings.Contains(body, marker) {
+	if hasCodeReviewOutputMarker(body, marker) {
 		return body
 	}
 	if body == "" {
 		return marker
 	}
 	return body + "\n\n" + marker
+}
+
+// The publisher puts the marker on the final line. A quoted marker elsewhere
+// in a different App-authored review is ordinary review content.
+func hasCodeReviewOutputMarker(body, marker string) bool {
+	body = strings.TrimSpace(body)
+	return body == marker || strings.HasSuffix(body, "\n"+marker)
 }
 
 func withCodeReviewFindingMarker(body, markerKey string) string {
