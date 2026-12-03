@@ -213,7 +213,8 @@ After an outage that failed many reviews (for example, a network or capacity out
 
 | Field | Meaning |
 | --- | --- |
-| `created_after`, `created_before` | Required RFC 3339 bounds on the failed attempt's creation time; at most 31 days. End the window when the outage ended, so reviews that fail again after a retry are not picked up. |
+| `org_id` | Required. The organization being recovered; it must match the request's active organization on every page, or the call is refused with `ORG_MISMATCH` before anything is selected. |
+| `created_after`, `created_before` | Required RFC 3339 bounds on the failed attempt's creation time; at most 31 days, and the end cannot be in the future. End the window when the outage ended, so reviews that fail again after a retry are not picked up. |
 | `status_codes` | Optional failure codes, such as `reviewer_failed` or `worker_failed`. |
 | `reason_contains` | Optional case-insensitive substring of the failure reason or status message. |
 | `trigger_source` | Optional, such as `auto_policy` or `team_reviewer`. |
@@ -221,22 +222,21 @@ After an outage that failed many reviews (for example, a network or capacity out
 | `execute` | `false` (default) is a dry run that writes nothing. |
 | `cursor` | The previous response's `next_cursor`. |
 
-Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, or `pull_request_closed`. The skip reason is predicted from 143's pull request mirror; the retry itself refreshes from GitHub and decides. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
+Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, or `pull_request_closed`. `head_changed` and `pull_request_closed` are predicted from 143's pull request mirror, so an execute page still attempts those rows and lets the retry refresh from GitHub and decide. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
 
-Each call handles one page. Retries run one at a time, and the page stops starting new ones after about 8 seconds, so the response comes back within the API's write timeout. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
+Each call handles one page. Retries run one at a time. The page stops starting new ones after about 8 seconds and cancels unfinished work at 12 seconds, so the response comes back within the API's write timeout. A cancelled row stays on the next page. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
 
-From the browser console on the 143 app, signed in as an org admin of the affected org:
+From the browser console on the 143 app, signed in as an org admin of the affected org. The request goes through the app's same-origin `/api` proxy, so no CORS setup is needed. Set `ORG` once and keep it for the dry run, the execute run, and any resume:
 
 ```js
-const API = ''; // the API origin, if it differs from the app's
-const body = { created_after: '2026-01-01T00:00:00Z', created_before: '2026-01-01T12:00:00Z', execute: false };
+const ORG = '00000000-0000-0000-0000-000000000000'; // the organization to recover
+const body = { org_id: ORG, created_after: '2026-01-01T00:00:00Z', created_before: '2026-01-01T12:00:00Z', execute: false };
 let cursor = null; // set to a saved next_cursor to resume
 const csrf = decodeURIComponent((document.cookie.split('; ').find((c) => c.startsWith('csrf_token=')) ?? '').slice(11));
-const org = sessionStorage.getItem('active_org_id');
 for (;;) {
-  const res = await fetch(`${API}/api/v1/code-reviews/bulk-retry`, {
+  const res = await fetch('/api/v1/code-reviews/bulk-retry', {
     method: 'POST', credentials: 'include', body: JSON.stringify({ ...body, cursor }),
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, ...(org ? { 'X-Active-Org-ID': org } : {}) },
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'X-Active-Org-ID': ORG },
   });
   if (!res.ok) { console.error(res.status, await res.text(), 'resume cursor:', cursor); break; }
   const { data } = await res.json();

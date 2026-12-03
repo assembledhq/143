@@ -24,10 +24,15 @@ const (
 	codeReviewBulkRetryMaxWindow      = 31 * 24 * time.Hour
 	codeReviewBulkRetryMaxReasonChars = 200
 	codeReviewBulkRetryMaxBodyBytes   = 16 << 10
-	// The API server's WriteTimeout is 15s. Stop starting new retries well
-	// before it so the page, including the last in-flight retry, still answers.
+	// The API server's WriteTimeout is 15s. New retries stop starting after
+	// the budget, and the hard limit cancels selection and any in-flight retry
+	// so the page, its outcomes, and its resume cursor still reach the caller.
+	// A cancelled item stays unsettled; if its replacement already committed,
+	// the next page reports the source as superseded.
 	codeReviewBulkRetryTimeBudget = 8 * time.Second
+	codeReviewBulkRetryHardLimit  = 12 * time.Second
 	codeReviewBulkRetryDelay      = 250 * time.Millisecond
+	codeReviewBulkRetryAuditLimit = 5 * time.Second
 )
 
 type codeReviewBulkRetryService interface {
@@ -39,6 +44,10 @@ func (h *CodeReviewHandler) SetBulkRetryService(service codeReviewBulkRetryServi
 }
 
 type codeReviewBulkRetryRequest struct {
+	// OrgID pins the organization the operator previewed. It must match the
+	// request's resolved org on every page, so a session that falls back to a
+	// different org can never select or retry that org's reviews.
+	OrgID          *uuid.UUID `json:"org_id"`
 	CreatedAfter   *time.Time `json:"created_after"`
 	CreatedBefore  *time.Time `json:"created_before"`
 	StatusCodes    []string   `json:"status_codes"`
@@ -83,17 +92,29 @@ func (h *CodeReviewHandler) BulkRetry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid bulk retry body", err)
 		return
 	}
-	filter, err := parseCodeReviewBulkRetryFilter(req)
+	orgID := middleware.OrgIDFromContext(r.Context())
+	if req.OrgID == nil || *req.OrgID == uuid.Nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_BULK_RETRY_FILTER", "org_id is required")
+		return
+	}
+	if *req.OrgID != orgID {
+		writeError(w, r, http.StatusConflict, "ORG_MISMATCH", "org_id does not match the active organization for this request")
+		return
+	}
+	filter, err := parseCodeReviewBulkRetryFilter(req, time.Now())
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_BULK_RETRY_FILTER", err.Error())
 		return
 	}
 
-	result, err := h.bulkRetryService.BulkRetryReviews(r.Context(), codereviewsvc.BulkRetryInput{
-		OrgID:    middleware.OrgIDFromContext(r.Context()),
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(r.Context(), started.Add(codeReviewBulkRetryHardLimit))
+	defer cancel()
+	result, err := h.bulkRetryService.BulkRetryReviews(ctx, codereviewsvc.BulkRetryInput{
+		OrgID:    orgID,
 		Filter:   filter,
 		Execute:  req.Execute,
-		Deadline: time.Now().Add(codeReviewBulkRetryTimeBudget),
+		Deadline: started.Add(codeReviewBulkRetryTimeBudget),
 		Delay:    codeReviewBulkRetryDelay,
 	})
 	if err != nil {
@@ -115,6 +136,12 @@ func (h *CodeReviewHandler) BulkRetry(w http.ResponseWriter, r *http.Request) {
 		response.NextCursor = &cursor
 	}
 	logger := zerolog.Ctx(r.Context())
+	// Replacements already committed; record them even if the caller
+	// disconnected or the page hit its hard limit. The request keeps its actor
+	// and organization; only cancellation is detached.
+	auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(r.Context()), codeReviewBulkRetryAuditLimit)
+	defer cancelAudit()
+	auditRequest := r.WithContext(auditCtx)
 	for _, item := range result.Items {
 		switch item.Outcome {
 		case codereviewsvc.BulkRetryOutcomeEligible:
@@ -138,7 +165,7 @@ func (h *CodeReviewHandler) BulkRetry(w http.ResponseWriter, r *http.Request) {
 		if item.Outcome != codereviewsvc.BulkRetryOutcomeStarted {
 			dispatchStatus = "dispatch_failed"
 		}
-		h.emitRetryAuditWithDetails(r, *item.Retry, dispatchStatus, map[string]any{"bulk": true})
+		h.emitRetryAuditWithDetails(auditRequest, *item.Retry, dispatchStatus, map[string]any{"bulk": true})
 	}
 	if result.RetryAfter != nil {
 		seconds := int64((*result.RetryAfter + time.Second - 1) / time.Second)
@@ -150,12 +177,17 @@ func (h *CodeReviewHandler) BulkRetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, models.SingleResponse[codeReviewBulkRetryResponse]{Data: response})
 }
 
-func parseCodeReviewBulkRetryFilter(req codeReviewBulkRetryRequest) (models.CodeReviewRetryCandidateFilter, error) {
+func parseCodeReviewBulkRetryFilter(req codeReviewBulkRetryRequest, now time.Time) (models.CodeReviewRetryCandidateFilter, error) {
 	if req.CreatedAfter == nil || req.CreatedBefore == nil {
 		return models.CodeReviewRetryCandidateFilter{}, errors.New("created_after and created_before are required")
 	}
 	if !req.CreatedBefore.After(*req.CreatedAfter) {
 		return models.CodeReviewRetryCandidateFilter{}, errors.New("created_before must be after created_after")
+	}
+	// A future end would let replacements created by this recovery fall
+	// inside the window and be retried again if they fail.
+	if req.CreatedBefore.After(now) {
+		return models.CodeReviewRetryCandidateFilter{}, errors.New("created_before must not be in the future")
 	}
 	if req.CreatedBefore.Sub(*req.CreatedAfter) > codeReviewBulkRetryMaxWindow {
 		return models.CodeReviewRetryCandidateFilter{}, errors.New("the selection window must be 31 days or shorter")

@@ -164,6 +164,33 @@ func TestRunBulkRetry(t *testing.T) {
 			},
 		},
 		{
+			name: "execute lets live state decide mirror-only skips",
+			build: func(orgID uuid.UUID) ([]models.CodeReviewRetryCandidate, map[uuid.UUID]retryCall, BulkRetryInput) {
+				otherHead := "other-head"
+				candidates := []models.CodeReviewRetryCandidate{
+					newRetryCandidate(orgID, base, func(c *models.CodeReviewRetryCandidate) { c.PullRequestStatus = models.PullRequestStatusClosed }),
+					newRetryCandidate(orgID, base.Add(time.Minute), func(c *models.CodeReviewRetryCandidate) { c.CurrentHeadSHA = &otherHead }),
+					newRetryCandidate(orgID, base.Add(2*time.Minute), func(c *models.CodeReviewRetryCandidate) { c.HasNewerAttempt = true }),
+					newRetryCandidate(orgID, base.Add(3*time.Minute), func(c *models.CodeReviewRetryCandidate) { c.PullRequestApproved = true }),
+				}
+				responses := map[uuid.UUID]retryCall{
+					candidates[1].SessionID: {err: &RetryReviewConflictError{Code: RetryReviewConflictHeadChanged, Message: "head changed"}},
+				}
+				return candidates, responses, BulkRetryInput{OrgID: orgID, Execute: true, Filter: models.CodeReviewRetryCandidateFilter{Limit: 10}, Deadline: future}
+			},
+			expected: func(candidates []models.CodeReviewRetryCandidate, _ BulkRetryInput) (BulkRetryResult, int) {
+				items := make([]BulkRetryItem, len(candidates))
+				for i := range candidates {
+					items[i] = newBulkRetryItem(candidates[i])
+				}
+				items[0].Outcome = BulkRetryOutcomeStarted
+				items[1].Outcome, items[1].ConflictCode = BulkRetryOutcomeConflict, RetryReviewConflictHeadChanged
+				items[2].Outcome, items[2].SkipReason = BulkRetryOutcomeSkipped, RetryReviewConflictNewerAttempt
+				items[3].Outcome, items[3].SkipReason = BulkRetryOutcomeSkipped, RetryReviewConflictCompleted
+				return BulkRetryResult{Items: items, Done: true}, 2
+			},
+		},
+		{
 			name: "capacity conflict stops the page before the unsettled attempt",
 			build: func(orgID uuid.UUID) ([]models.CodeReviewRetryCandidate, map[uuid.UUID]retryCall, BulkRetryInput) {
 				candidates := []models.CodeReviewRetryCandidate{

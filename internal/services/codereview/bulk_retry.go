@@ -31,8 +31,10 @@ const (
 	// BulkRetryOutcomeEligible is a dry-run prediction that the retry service
 	// would accept the attempt.
 	BulkRetryOutcomeEligible BulkRetryOutcome = "eligible"
-	// BulkRetryOutcomeSkipped means the mirror predicts a rejection; no retry
-	// was attempted. SkipReason carries the predicted conflict code.
+	// BulkRetryOutcomeSkipped means the retry service would reject the
+	// attempt; no retry was attempted. SkipReason carries the conflict code.
+	// Execution skips only on the review's own state (superseded, not
+	// retryable, newer attempt, approval); pull request state is checked live.
 	BulkRetryOutcomeSkipped BulkRetryOutcome = "skipped"
 	// BulkRetryOutcomeStarted means a replacement attempt was queued.
 	BulkRetryOutcomeStarted BulkRetryOutcome = "started"
@@ -156,6 +158,11 @@ func runBulkRetry(ctx context.Context, store RetryCandidateStore, retry bulkRetr
 	for i, candidate := range candidates {
 		item := newBulkRetryItem(candidate)
 		item.SkipReason = predictRetrySkip(candidate)
+		if input.Execute && mirrorOnlyRetrySkip(item.SkipReason) {
+			// The mirror can lag a reopen or push. Execution lets RetryReview
+			// refresh the pull request and decide these from live state.
+			item.SkipReason = ""
+		}
 		switch {
 		case item.SkipReason != "":
 			item.Outcome = BulkRetryOutcomeSkipped
@@ -278,6 +285,12 @@ func predictRetrySkip(candidate models.CodeReviewRetryCandidate) RetryReviewConf
 		return RetryReviewConflictHeadChanged
 	}
 	return ""
+}
+
+// mirrorOnlyRetrySkip reports skip reasons predicted from the pull request
+// mirror rather than from the review's own durable state.
+func mirrorOnlyRetrySkip(code RetryReviewConflictCode) bool {
+	return code == RetryReviewConflictPRClosed || code == RetryReviewConflictHeadChanged
 }
 
 func newBulkRetryItem(candidate models.CodeReviewRetryCandidate) BulkRetryItem {

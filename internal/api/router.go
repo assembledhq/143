@@ -474,7 +474,11 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 	codeReviewHandler.SetReviewHistoryCapability(cfg.CodeReviewHistoryEnabled)
 	codeReviewHandler.SetAssessments(db.NewCodeReviewAssessmentStore(pool), db.NewCodeReviewRecheckStore(pool), pullRequestStore)
 	codeReviewHandler.SetRetryService(codeReviewSvc)
-	codeReviewHandler.SetBulkRetryService(codeReviewSvc)
+	if prService != nil {
+		// Bulk retry needs the candidate store and retry dependencies, which
+		// are wired only with GitHub integration; otherwise the handler 503s.
+		codeReviewHandler.SetBulkRetryService(codeReviewSvc)
+	}
 	codeReviewHandler.SetAuditEmitter(auditEmitter)
 	codeReviewHandler.SetPolicyHistoryService(codereviewsvc.NewPolicyHistoryService(codeReviewStore, auditLogStore, logger))
 	codeReviewHandler.SetGitHubTriggerSetupService(codeReviewTriggerSetupSvc)

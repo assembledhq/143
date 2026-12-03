@@ -12,28 +12,47 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pashagolub/pgxmock/v4"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/assembledhq/143/internal/api/middleware"
+	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
 )
 
 type codeReviewBulkRetryServiceStub struct {
-	calls  int
-	input  codereviewsvc.BulkRetryInput
-	result codereviewsvc.BulkRetryResult
-	err    error
+	calls       int
+	input       codereviewsvc.BulkRetryInput
+	ctxDeadline time.Time
+	result      codereviewsvc.BulkRetryResult
+	err         error
 }
 
-func (s *codeReviewBulkRetryServiceStub) BulkRetryReviews(_ context.Context, input codereviewsvc.BulkRetryInput) (codereviewsvc.BulkRetryResult, error) {
+func (s *codeReviewBulkRetryServiceStub) BulkRetryReviews(ctx context.Context, input codereviewsvc.BulkRetryInput) (codereviewsvc.BulkRetryResult, error) {
 	s.calls++
 	s.input = input
+	s.ctxDeadline, _ = ctx.Deadline()
 	return s.result, s.err
 }
 
+// newBulkRetryRequest pins org_id to the request's org, as the documented
+// client does, then delegates to newRawBulkRetryRequest.
 func newBulkRetryRequest(t *testing.T, orgID, userID uuid.UUID, body string) *http.Request {
+	t.Helper()
+	require.True(t, strings.HasPrefix(body, "{"), "bulk retry test bodies should be JSON objects")
+	pinned := `{"org_id":"` + orgID.String() + `"`
+	if rest := strings.TrimPrefix(body, "{"); rest != "}" {
+		pinned += "," + rest
+	} else {
+		pinned += "}"
+	}
+	return newRawBulkRetryRequest(t, orgID, userID, pinned)
+}
+
+func newRawBulkRetryRequest(t *testing.T, orgID, userID uuid.UUID, body string) *http.Request {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/code-reviews/bulk-retry", strings.NewReader(body))
 	ctx := middleware.WithOrgID(req.Context(), orgID)
@@ -59,7 +78,8 @@ func TestCodeReviewHandler_BulkRetryRejectsInvalidRequests(t *testing.T) {
 		{name: "rejects malformed cursors", body: `{"created_after":"2026-01-01T00:00:00Z","created_before":"2026-01-02T00:00:00Z","cursor":"!!"}`, expectedBody: "cursor is invalid"},
 		{name: "rejects cursors without a uuid", body: `{"created_after":"2026-01-01T00:00:00Z","created_before":"2026-01-02T00:00:00Z","cursor":"` + encodeCursor(time.Now(), "not-a-uuid") + `"}`, expectedBody: "cursor is invalid"},
 		{name: "rejects long reason filters", body: `{"created_after":"2026-01-01T00:00:00Z","created_before":"2026-01-02T00:00:00Z","reason_contains":"` + strings.Repeat("x", 201) + `"}`, expectedBody: "200 characters or fewer"},
-		{name: "rejects unknown fields", body: `{"org_id":"` + uuid.NewString() + `"}`, expectedBody: "INVALID_BODY"},
+		{name: "rejects unknown fields", body: `{"surprise":true}`, expectedBody: "INVALID_BODY"},
+		{name: "rejects a window ending in the future", body: `{"created_after":"2026-01-01T00:00:00Z","created_before":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`, expectedBody: "must not be in the future"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,6 +95,43 @@ func TestCodeReviewHandler_BulkRetryRejectsInvalidRequests(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, rr.Code, "invalid bulk retry requests should be rejected")
 			require.Contains(t, rr.Body.String(), tt.expectedBody, "rejection should explain the invalid field")
 			require.Equal(t, 0, service.calls, "invalid requests should not select or retry reviews")
+		})
+	}
+}
+
+func TestCodeReviewHandler_BulkRetryPinsTheOrganization(t *testing.T) {
+	t.Parallel()
+
+	window := `"created_after":"2026-01-01T00:00:00Z","created_before":"2026-01-02T00:00:00Z","execute":true`
+	tests := []struct {
+		name         string
+		body         func(activeOrgID uuid.UUID) string
+		expectedCode int
+		expectedBody string
+	}{
+		{name: "requires the intended org", body: func(uuid.UUID) string { return `{` + window + `}` }, expectedCode: http.StatusBadRequest, expectedBody: "org_id is required"},
+		{name: "rejects a nil org", body: func(uuid.UUID) string { return `{"org_id":"` + uuid.Nil.String() + `",` + window + `}` }, expectedCode: http.StatusBadRequest, expectedBody: "org_id is required"},
+		{
+			name:         "rejects a session that resolved to a different org",
+			body:         func(uuid.UUID) string { return `{"org_id":"` + uuid.NewString() + `",` + window + `}` },
+			expectedCode: http.StatusConflict, expectedBody: "ORG_MISMATCH",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			activeOrgID := uuid.New()
+			service := &codeReviewBulkRetryServiceStub{}
+			handler := NewCodeReviewHandler(nil, nil)
+			handler.SetBulkRetryService(service)
+			rr := httptest.NewRecorder()
+
+			handler.BulkRetry(rr, newRawBulkRetryRequest(t, activeOrgID, uuid.New(), tt.body(activeOrgID)))
+
+			require.Equal(t, tt.expectedCode, rr.Code, "bulk retry should refuse to act on an org the operator did not pin")
+			require.Contains(t, rr.Body.String(), tt.expectedBody, "the refusal should name the org problem")
+			require.Equal(t, 0, service.calls, "an unpinned or mismatched org must not select or retry reviews")
 		})
 	}
 }
@@ -149,7 +206,9 @@ func TestCodeReviewHandler_BulkRetryDryRunPassesFilters(t *testing.T) {
 	require.Equal(t, orgID, service.input.OrgID, "bulk retry should be scoped to the caller's org")
 	require.False(t, service.input.Execute, "bulk retry should default to a dry run")
 	require.Equal(t, codeReviewBulkRetryDelay, service.input.Delay, "bulk retry should pace retries")
-	require.WithinDuration(t, before.Add(codeReviewBulkRetryTimeBudget), service.input.Deadline, 2*time.Second, "bulk retry should bound the page inside the write timeout")
+	require.WithinDuration(t, before.Add(codeReviewBulkRetryTimeBudget), service.input.Deadline, 2*time.Second, "bulk retry should stop starting retries well inside the write timeout")
+	require.WithinDuration(t, before.Add(codeReviewBulkRetryHardLimit), service.ctxDeadline, 2*time.Second, "bulk retry should cancel in-flight work before the write timeout")
+	require.Less(t, codeReviewBulkRetryHardLimit, 15*time.Second, "the hard limit should leave time to write the response")
 
 	var response models.SingleResponse[codeReviewBulkRetryResponse]
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response), "response should decode")
@@ -254,4 +313,43 @@ func TestCodeReviewHandler_BulkRetryExecuteAuditsEachReplacement(t *testing.T) {
 	require.Equal(t, codereviewsvc.BulkRetryStopRateLimited, response.Data.StopReason, "response should explain why the page stopped")
 	require.False(t, response.Data.Done, "a stopped page should not report done")
 	require.Nil(t, response.Data.NextCursor, "a page that settled nothing should resume from the start")
+}
+
+func TestCodeReviewHandler_BulkRetryAuditsAfterClientCancellation(t *testing.T) {
+	t.Parallel()
+
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err, "pgxmock should initialize")
+	defer mock.Close()
+	orgID := uuid.New()
+	started := codereviewsvc.BulkRetryItem{SessionID: uuid.New(), Outcome: codereviewsvc.BulkRetryOutcomeStarted}
+	started.Retry = &codereviewsvc.RetryReviewResult{PreviousSessionID: started.SessionID, SessionID: uuid.New(), MetadataID: uuid.New()}
+	handler := NewCodeReviewHandler(nil, nil)
+	handler.SetBulkRetryService(&codeReviewBulkRetryServiceStub{result: codereviewsvc.BulkRetryResult{Items: []codereviewsvc.BulkRetryItem{started}, Done: true}})
+	cancelledInserts := &cancellationRecordingDB{DBTX: mock}
+	handler.SetAuditEmitter(db.NewAuditEmitter(db.NewAuditLogStore(cancelledInserts), zerolog.Nop()))
+	expectBulkRetryAuditInsert(mock, orgID, started.SessionID, started.Retry.SessionID, "queued")
+	req := newBulkRetryRequest(t, orgID, uuid.New(), `{"created_after":"2026-01-01T00:00:00Z","created_before":"2026-01-02T00:00:00Z","execute":true}`)
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	rr := httptest.NewRecorder()
+
+	handler.BulkRetry(rr, req.WithContext(ctx))
+
+	require.NoError(t, mock.ExpectationsWereMet(), "a committed replacement should be audited even after the caller disconnects")
+	require.Equal(t, 0, cancelledInserts.cancelled, "audit inserts should not run on the caller's cancelled context")
+}
+
+// cancellationRecordingDB counts queries issued on an already-cancelled
+// context; pgxmock itself ignores cancellation.
+type cancellationRecordingDB struct {
+	db.DBTX
+	cancelled int
+}
+
+func (d *cancellationRecordingDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if ctx.Err() != nil {
+		d.cancelled++
+	}
+	return d.DBTX.QueryRow(ctx, sql, args...)
 }
