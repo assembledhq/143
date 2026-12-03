@@ -61,12 +61,26 @@
 # sandbox-netpolicy.sh next to this script, netfilter-persistent (optional,
 # for reboot survival).
 #
-# Usage: sudo deploy/scripts/sandbox-firewall.sh [network-name]
+# Usage: sudo deploy/scripts/sandbox-firewall.sh [--boot] [network-name]
 #        Default network: 143-sandbox.
 #        SANDBOX_DNS_IP overrides the resolver address (default: .2 of a /24).
+#
+# --boot: re-apply the static rules (egress drops, isolation chain, IPv6 drop,
+# br_netfilter) without Docker, from the subnet, resolver and bridge name that
+# the last successful normal run saved, and empty the ALLOW chain. The
+# 143-sandbox-isolation-boot unit runs this before docker.service starts (and
+# Docker requires it), so after a reboot default-deny is enforced before the
+# worker or any sandbox can start, whether or not netfilter-persistent
+# restored anything. The allow-list stays empty until sandbox-netpolicy.sh
+# rebuilds it from live containers.
 
 set -euo pipefail
 
+BOOT=0
+if [ "${1:-}" = "--boot" ]; then
+  BOOT=1
+  shift
+fi
 NETWORK="${1:-143-sandbox}"
 NETWORK_TAG="${NETWORK//[^A-Za-z0-9_.-]/-}"
 COMMENT_TAG="143-sandbox-egress-${NETWORK_TAG}"
@@ -75,6 +89,8 @@ NETPOLICY_SCRIPT="${NETPOLICY_SCRIPT:-$SCRIPT_DIR/sandbox-netpolicy.sh}"
 BR_NETFILTER_SYSCTL_DIR="${BR_NETFILTER_SYSCTL_DIR:-/proc/sys/net/bridge}"
 MODULES_LOAD_FILE="${MODULES_LOAD_FILE:-/etc/modules-load.d/143-br-netfilter.conf}"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/90-143-bridge-netfilter.conf}"
+FIREWALL_STATE_DIR="${FIREWALL_STATE_DIR:-/etc/143/sandbox-firewall}"
+STATE_FILE="$FIREWALL_STATE_DIR/${NETWORK_TAG}.env"
 BLOCKED_DESTS=(
   "169.254.0.0/16"   # cloud metadata (all major providers)
   "100.64.0.0/10"    # Tailscale/CGNAT
@@ -92,45 +108,70 @@ sandbox_chain_base() {
 ISOLATION_CHAIN="$(sandbox_chain_base "$NETWORK")"
 ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
 
-for bin in docker iptables iptables-restore ip6tables modprobe sysctl; do
+REQUIRED_BINS=(iptables iptables-restore ip6tables modprobe sysctl)
+if [ "$BOOT" -eq 0 ]; then
+  REQUIRED_BINS+=(docker)
+fi
+for bin in "${REQUIRED_BINS[@]}"; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "ERROR: $bin not installed" >&2
     exit 1
   fi
 done
 
-if [ ! -x "$NETPOLICY_SCRIPT" ]; then
-  echo "ERROR: $NETPOLICY_SCRIPT is missing or not executable; it must populate the bridge allow-list before isolation is enabled." >&2
-  exit 1
-fi
+# state_value KEY: read KEY=VALUE from the saved state without sourcing it.
+state_value() {
+  awk -F= -v key="$1" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$STATE_FILE"
+}
 
-# Read the actual subnet Docker assigned to the sandbox network. If the
-# network doesn't exist yet, bail — the caller (deploy/provision) must
-# create it first.
-SUBNET=$(docker network inspect "$NETWORK" \
-  -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
-
-if [ -z "$SUBNET" ]; then
-  echo "ERROR: docker network '$NETWORK' not found or has no subnet. Create it first." >&2
-  exit 1
-fi
-
-# sandbox-dns sits at the first host address after the gateway on every
-# sandbox bridge (docker-compose.worker.yml pins it there).
-if [ -n "${SANDBOX_DNS_IP:-}" ]; then
-  DNS_IP="$SANDBOX_DNS_IP"
-elif [[ "$SUBNET" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.0/24$ ]]; then
-  DNS_IP="${BASH_REMATCH[1]}.2"
+if [ "$BOOT" -eq 1 ]; then
+  if [ ! -r "$STATE_FILE" ]; then
+    echo "ERROR: $STATE_FILE is missing; run sandbox-firewall.sh $NETWORK with Docker up first." >&2
+    exit 1
+  fi
+  SUBNET="$(state_value SUBNET)"
+  DNS_IP="$(state_value DNS_IP)"
+  BRIDGE_IF="$(state_value BRIDGE_IF)"
+  if ! [[ "$SUBNET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] \
+    || ! [[ "$DNS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || ! [[ "$BRIDGE_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
+    echo "ERROR: $STATE_FILE is malformed; run sandbox-firewall.sh $NETWORK with Docker up to rewrite it." >&2
+    exit 1
+  fi
 else
-  echo "ERROR: cannot derive the sandbox-dns address for $NETWORK ($SUBNET); set SANDBOX_DNS_IP." >&2
-  exit 1
-fi
+  if [ ! -x "$NETPOLICY_SCRIPT" ]; then
+    echo "ERROR: $NETPOLICY_SCRIPT is missing or not executable; it must populate the bridge allow-list before isolation is enabled." >&2
+    exit 1
+  fi
 
-NETWORK_ID=$(docker network inspect "$NETWORK" -f '{{.Id}}')
-BRIDGE_IF=$(docker network inspect "$NETWORK" \
-  -f '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)
-if [ -z "$BRIDGE_IF" ] || [ "$BRIDGE_IF" = "<no value>" ]; then
-  BRIDGE_IF="br-${NETWORK_ID:0:12}"
+  # Read the actual subnet Docker assigned to the sandbox network. If the
+  # network doesn't exist yet, bail — the caller (deploy/provision) must
+  # create it first.
+  SUBNET=$(docker network inspect "$NETWORK" \
+    -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
+
+  if [ -z "$SUBNET" ]; then
+    echo "ERROR: docker network '$NETWORK' not found or has no subnet. Create it first." >&2
+    exit 1
+  fi
+
+  # sandbox-dns sits at the first host address after the gateway on every
+  # sandbox bridge (docker-compose.worker.yml pins it there).
+  if [ -n "${SANDBOX_DNS_IP:-}" ]; then
+    DNS_IP="$SANDBOX_DNS_IP"
+  elif [[ "$SUBNET" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.0/24$ ]]; then
+    DNS_IP="${BASH_REMATCH[1]}.2"
+  else
+    echo "ERROR: cannot derive the sandbox-dns address for $NETWORK ($SUBNET); set SANDBOX_DNS_IP." >&2
+    exit 1
+  fi
+
+  NETWORK_ID=$(docker network inspect "$NETWORK" -f '{{.Id}}')
+  BRIDGE_IF=$(docker network inspect "$NETWORK" \
+    -f '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)
+  if [ -z "$BRIDGE_IF" ] || [ "$BRIDGE_IF" = "<no value>" ]; then
+    BRIDGE_IF="br-${NETWORK_ID:0:12}"
+  fi
 fi
 
 # Print the rules in CHAIN (from `iptables -S` style output on stdin) whose
@@ -149,13 +190,16 @@ rules_with_tag() {
 # the host is pre-Docker-17.06 or had it flushed.
 iptables -N DOCKER-USER 2>/dev/null || true
 
-# The ALLOW chain belongs to sandbox-netpolicy.sh. Create it if missing but
-# never flush it here: it holds the live per-session pairs.
+# The ALLOW chain belongs to sandbox-netpolicy.sh. Create it if missing.
+# Outside boot mode never flush it here: it holds the live per-session pairs,
+# and is populated for the containers already on the bridge before the
+# isolation chain can drop anything. At boot it is emptied instead (below):
+# entries saved for the previous boot's addresses must not apply to whatever
+# gets those addresses now.
 iptables -N "$ALLOW_CHAIN" 2>/dev/null || true
-
-# Populate the allow-list for the containers already on the bridge before the
-# isolation chain can drop anything.
-"$NETPOLICY_SCRIPT" sync "$NETWORK"
+if [ "$BOOT" -eq 0 ]; then
+  "$NETPOLICY_SCRIPT" sync "$NETWORK"
+fi
 
 # Drop IPv6 between ports of this bridge first, so an ip6tables failure
 # aborts before any IPv4 rule changes. Replace any previous copy of the rule
@@ -184,6 +228,9 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
 # which would otherwise drop it because the bridge subnet is itself private.
 {
   echo "*filter"
+  if [ "$BOOT" -eq 1 ]; then
+    echo ":$ALLOW_CHAIN - [0:0]"
+  fi
   echo ":$ISOLATION_CHAIN - [0:0]"
   echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
@@ -223,9 +270,16 @@ net.bridge.bridge-nf-call-iptables = 1
 net.bridge.bridge-nf-call-ip6tables = 1
 SYSCTL
 
-# Persist across reboots if iptables-persistent is installed.
-if command -v netfilter-persistent >/dev/null 2>&1; then
-  netfilter-persistent save >/dev/null
+if [ "$BOOT" -eq 0 ]; then
+  # Record what boot mode needs to rebuild these rules before Docker starts.
+  mkdir -p "$FIREWALL_STATE_DIR"
+  printf 'SUBNET=%s\nDNS_IP=%s\nBRIDGE_IF=%s\n' "$SUBNET" "$DNS_IP" "$BRIDGE_IF" > "$STATE_FILE.tmp"
+  mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+
+  # Persist across reboots if iptables-persistent is installed.
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null
+  fi
 fi
 
 echo "Applied sandbox isolation and egress rules ($NETWORK, $SUBNET, dns $DNS_IP):"

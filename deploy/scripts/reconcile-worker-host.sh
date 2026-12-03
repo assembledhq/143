@@ -379,27 +379,32 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 UNIT
-# At boot, empty the allow-lists that netfilter-persistent restored before
-# Docker starts any container: saved entries name the previous boot's
-# addresses. Default-deny holds until the watcher above rebuilds them.
-cat > /etc/systemd/system/143-sandbox-netpolicy-reset.service <<UNIT
+# At boot, enforce default-deny before Docker starts any container: re-apply
+# the static rules from state saved by the runs above, with empty allow-lists
+# (saved entries name the previous boot's addresses). docker.service requires
+# this unit, so the worker can't start and admit sandbox jobs on an open
+# bridge if it fails; the watcher above rebuilds the allow-lists once Docker
+# is up. RemainAfterExit keeps it from re-running on later Docker restarts.
+# Deploys only enable it: starting it now would empty the live allow-lists.
+cat > /etc/systemd/system/143-sandbox-isolation-boot.service <<UNIT
 [Unit]
-Description=143 empty sandbox bridge allow-lists before Docker starts
+Description=143 sandbox bridge default-deny before Docker starts
 DefaultDependencies=no
-After=local-fs.target netfilter-persistent.service
+After=local-fs.target systemd-modules-load.service netfilter-persistent.service
 Before=docker.service network-pre.target
 Wants=network-pre.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh reset $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
+ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $SANDBOX_NETWORK
+ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $STATIC_EGRESS_NETWORK
 
 [Install]
-WantedBy=multi-user.target
+RequiredBy=docker.service
 UNIT
 systemctl daemon-reload
-systemctl enable 143-sandbox-netpolicy-reset.service >/dev/null
+systemctl enable 143-sandbox-isolation-boot.service >/dev/null
 systemctl enable 143-sandbox-netpolicy.service >/dev/null
 systemctl restart 143-sandbox-netpolicy.service
 

@@ -45,8 +45,6 @@
 #   sandbox-netpolicy.sh render <network>      print the chain (debugging)
 # Default networks: 143-sandbox 143-sandbox-static-egress.
 #
-#   sandbox-netpolicy.sh reset [network...]    empty the allow-lists (boot,
-#                                              before Docker starts containers)
 # Installed as the 143-sandbox-netpolicy systemd service by
 # reconcile-worker-host.sh; sandbox-firewall.sh also runs `sync` before it
 # enables isolation.
@@ -281,20 +279,6 @@ watch_networks() {
   done
 }
 
-# Empty the allow-lists. Run at boot after netfilter-persistent restores the
-# saved rules and before Docker starts containers, so allow entries saved for
-# a previous boot's addresses never apply to whatever gets those addresses
-# now. The watcher rebuilds them from live state once it starts.
-reset_networks() {
-  local network chain
-  for network in "$@"; do
-    chain="$(sandbox_chain_base "$network")-A"
-    if iptables -S "$chain" >/dev/null 2>&1; then
-      iptables -F "$chain"
-    fi
-  done
-}
-
 main() {
   local cmd="${1:-}"
   [ "$#" -gt 0 ] && shift
@@ -312,11 +296,8 @@ main() {
     render)
       render_chain "${networks[0]}"
       ;;
-    reset)
-      reset_networks "${networks[@]}"
-      ;;
     *)
-      echo "Usage: $0 {sync|watch|render|reset} [network...]" >&2
+      echo "Usage: $0 {sync|watch|render} [network...]" >&2
       exit 64
       ;;
   esac

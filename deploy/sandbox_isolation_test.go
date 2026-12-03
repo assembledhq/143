@@ -193,6 +193,7 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 		"MODULES_LOAD_FILE="+filepath.Join(root, "etc", "modules-load.d", "143-br-netfilter.conf"),
 		"SYSCTL_FILE="+filepath.Join(root, "etc", "sysctl.d", "90-143-bridge-netfilter.conf"),
 		"NETPOLICY_STATE_DIR="+filepath.Join(root, "run"),
+		"FIREWALL_STATE_DIR="+filepath.Join(root, "etc", "143", "sandbox-firewall"),
 	)
 	return f
 }
@@ -615,20 +616,62 @@ func TestSandboxNetpolicyLeavesChainWhenDockerUnreadable(t *testing.T) {
 	require.NoError(t, err, "a missing network should be skipped, not fail the whole sync: %s", out)
 }
 
-func TestSandboxNetpolicyResetEmptiesAllowLists(t *testing.T) {
+// TestSandboxFirewallBootModeEnforcesIsolationWithoutDocker simulates a
+// reboot where netfilter-persistent restored nothing: boot mode must rebuild
+// default-deny for both bridges from saved state, with empty allow-lists,
+// before Docker (and so the worker and any sandbox) is running.
+func TestSandboxFirewallBootModeEnforcesIsolationWithoutDocker(t *testing.T) {
 	t.Parallel()
 
 	f := newSandboxNetFixture(t)
-	sandboxAllow := sandboxChainBase(t, sandboxNet) + "-A"
-	staticAllow := sandboxChainBase(t, staticEgressNet) + "-A"
-	f.setChain("v4", sandboxAllow, trustedRules("172.30.0.3")...)
-	f.setChain("v4", staticAllow, trustedRules("172.31.0.3")...)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"worker1": "172.30.0.3"})
+	f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, map[string]string{"worker1": "172.31.0.3"})
+	f.addContainer(fakeContainer{id: "worker1", name: "143-worker-1", composeService: "worker"})
+	for _, network := range []string{sandboxNet, staticEgressNet} {
+		out, err := f.run("sandbox-firewall.sh", nil, network)
+		require.NoError(t, err, "normal run should save boot state for %s: %s", network, out)
+	}
+	sandboxChain := sandboxChainBase(t, sandboxNet)
+	staticChain := sandboxChainBase(t, staticEgressNet)
+	afterDeploy := map[string][]string{}
+	for _, chain := range []string{"DOCKER-USER", sandboxChain, staticChain} {
+		afterDeploy[chain] = f.chain("v4", chain)
+	}
+	afterDeployV6 := f.chain("v6", "FORWARD")
 
-	out, err := f.run("sandbox-netpolicy.sh", nil, "reset", sandboxNet, staticEgressNet, "never-created")
-	require.NoError(t, err, "reset should succeed even for a network whose chain does not exist yet: %s", out)
-	require.Empty(t, f.chain("v4", sandboxAllow), "boot reset should drop allow entries saved for the previous boot's addresses")
-	require.Empty(t, f.chain("v4", staticAllow), "boot reset should cover the static-egress bridge too")
-	require.Equal(t, -1, indexOfCall(f.calls(), "docker"), "boot reset runs before Docker and must not depend on it")
+	// Reboot: kernel rules and sysctls are gone, Docker is not running, and a
+	// stale allow-list was restored from an old save.
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "nf")), "test should clear fake netfilter state")
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "proc-bridge")), "test should clear fake bridge sysctls")
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "docker")), "Docker is not running at boot")
+	f.setChain("v4", sandboxChain+"-A", trustedRules("172.30.0.3")...)
+	require.NoError(t, os.Remove(f.logPath), "test should reset the call log")
+
+	for _, network := range []string{sandboxNet, staticEgressNet} {
+		out, err := f.run("sandbox-firewall.sh", nil, "--boot", network)
+		require.NoError(t, err, "boot mode should rebuild %s isolation without Docker: %s", network, out)
+	}
+	for chain, rules := range afterDeploy {
+		require.Equal(t, rules, f.chain("v4", chain), "boot mode should rebuild %s exactly as the last deploy left it", chain)
+	}
+	require.ElementsMatch(t, afterDeployV6, f.chain("v6", "FORWARD"), "boot mode should restore the IPv6 drops")
+	require.Empty(t, f.chain("v4", sandboxChain+"-A"), "boot mode should empty allow-lists saved for the previous boot's addresses")
+	require.Empty(t, f.chain("v4", staticChain+"-A"), "boot mode should leave the static-egress allow-list empty")
+	data, err := os.ReadFile(filepath.Join(f.root, "proc-bridge", "bridge-nf-call-iptables"))
+	require.NoError(t, err, "boot mode should enable bridge netfilter")
+	require.Equal(t, "1", strings.TrimSpace(string(data)), "bridged traffic must traverse iptables before Docker starts")
+
+	calls := f.calls()
+	require.Equal(t, -1, indexOfCall(calls, "docker"), "boot mode must not need Docker")
+	require.Equal(t, -1, indexOfCall(calls, "netfilter-persistent"), "boot mode must not save the emptied allow-lists")
+
+	t.Run("no saved state", func(t *testing.T) {
+		t.Parallel()
+		fresh := newSandboxNetFixture(t)
+		out, err := fresh.run("sandbox-firewall.sh", nil, "--boot", sandboxNet)
+		require.Error(t, err, "boot mode must fail, keeping Docker from starting, when it can't enforce isolation")
+		require.Contains(t, out, "is missing; run sandbox-firewall.sh", "failure should say how to create the boot state")
+	})
 }
 
 func TestSandboxIsolationChainNamesAgree(t *testing.T) {
@@ -722,12 +765,15 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 	require.Contains(t, reconcile, "Restart=always", "the watcher should restart if the Docker event stream drops")
 	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK", "the service should rebuild sandbox bridge isolation on every start so a reboot can't leave the bridge open")
 	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK", "the service should rebuild static-egress bridge isolation on every start")
-	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh reset $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK", "a boot unit should empty restored allow-lists before Docker starts containers")
-	require.Contains(t, reconcile, "Before=docker.service network-pre.target", "the allow-list reset must run before Docker starts containers")
-	require.Contains(t, reconcile, "After=local-fs.target netfilter-persistent.service", "the allow-list reset must run after the saved rules are restored")
-	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy-reset.service", "the allow-list reset should be enabled for boot")
-	require.NotContains(t, reconcile, "systemctl start 143-sandbox-netpolicy-reset.service", "deploys must not empty live allow-lists")
-	require.NotContains(t, reconcile, "systemctl restart 143-sandbox-netpolicy-reset.service", "deploys must not empty live allow-lists")
+	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $SANDBOX_NETWORK", "a boot unit should enforce sandbox bridge isolation before Docker starts")
+	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $STATIC_EGRESS_NETWORK", "a boot unit should enforce static-egress bridge isolation before Docker starts")
+	require.Contains(t, reconcile, "Before=docker.service network-pre.target", "boot isolation must be in place before Docker starts the worker or any sandbox")
+	require.Contains(t, reconcile, "RequiredBy=docker.service", "Docker must not start, and the worker must not admit sandbox jobs, if boot isolation fails")
+	require.Contains(t, reconcile, "After=local-fs.target systemd-modules-load.service netfilter-persistent.service", "boot isolation must run after any saved rules are restored so it has the final say")
+	require.Contains(t, reconcile, "RemainAfterExit=yes", "boot isolation should not re-run and empty allow-lists on later Docker restarts")
+	require.Contains(t, reconcile, "systemctl enable 143-sandbox-isolation-boot.service", "boot isolation should be enabled")
+	require.NotContains(t, reconcile, "systemctl start 143-sandbox-isolation-boot.service", "deploys must not empty live allow-lists")
+	require.NotContains(t, reconcile, "systemctl restart 143-sandbox-isolation-boot.service", "deploys must not empty live allow-lists")
 	require.Contains(t, reconcile, "StartLimitIntervalSec=0", "a failing firewall rebuild should keep retrying instead of giving up with the bridges open")
 	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy.service", "the watcher should start on boot")
 	require.Contains(t, reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]`, "reconciler should fail loudly if the allow-list script is missing")
