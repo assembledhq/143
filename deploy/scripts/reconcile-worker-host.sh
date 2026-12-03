@@ -357,14 +357,21 @@ fi
 
 # Keep the allow-lists current as sandboxes, preview infrastructure and
 # worker generations come and go. Restarting picks up a changed script.
+# ExecStartPre re-applies the full firewall (egress drops, isolation chains,
+# br_netfilter) on every start, so isolation comes back after a reboot even if
+# netfilter-persistent is missing or restored stale rules; a failure there
+# keeps retrying instead of leaving the bridges open.
 cat > /etc/systemd/system/143-sandbox-netpolicy.service <<UNIT
 [Unit]
-Description=143 sandbox bridge allow-list (worker and per-session preview access)
+Description=143 sandbox bridge isolation and allow-list (worker and per-session preview access)
 Wants=docker.service
-After=docker.service
+After=docker.service network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK
+ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK
 ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
 Restart=always
 RestartSec=2

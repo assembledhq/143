@@ -16,8 +16,16 @@
 #     label names that sandbox, or when both carry the same session id.
 #
 # Nothing else is allowed, so one session's sandbox cannot reach another
-# session's sandbox or preview infrastructure. Replies to allowed connections
-# are handled by the conntrack rule in sandbox-firewall.sh.
+# session's sandbox or preview infrastructure.
+#
+# Each allowed flow becomes two rules: a forward rule for the initiator and a
+# reply-only (conntrack ESTABLISHED/RELATED) reverse rule. sandbox-firewall.sh
+# has no blanket ESTABLISHED accept, so removing an entry cuts off its open
+# connections too. Every rule matches the sending container's MAC address as
+# well as its IP: Docker gives each endpoint a fresh MAC, so an address that
+# is recycled to another container before the next sync does not inherit the
+# old container's access. Sandboxes run with CapDrop=ALL and preview
+# infrastructure without NET_RAW, so neither can forge a MAC.
 #
 # Each sync reads the network membership and labels from Docker, renders the
 # full chain and replaces it in one iptables-restore transaction. If Docker
@@ -86,13 +94,15 @@ render_chain() {
   allow_chain="$(sandbox_chain_base "$network")-A"
 
   if ! members="$(docker network inspect "$network" \
-      -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}}{{"\n"}}{{end}}' 2>/dev/null)"; then
+      -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}} {{$c.MacAddress}}{{"\n"}}{{end}}' 2>/dev/null)"; then
     if ! docker network inspect "$network" >/dev/null 2>&1; then
       return 2
     fi
     return 1
   fi
-  members="$(printf '%s\n' "$members" | awk 'NF == 2')"
+  # An endpoint without a MAC can't be bound to an identity; leaving it out
+  # fails closed for that container.
+  members="$(printf '%s\n' "$members" | awk 'NF == 3')"
 
   attrs=""
   if [ -n "$members" ]; then
@@ -116,10 +126,17 @@ render_chain() {
     function valid_ip(ip) {
       return ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
     }
+    function valid_mac(mac,    h) {
+      h = "[0-9a-fA-F][0-9a-fA-F]"
+      return mac ~ ("^" h ":" h ":" h ":" h ":" h ":" h "$")
+    }
     $1 == "M" {
       ip = $3
       sub(/\/.*/, "", ip)
-      if (valid_ip(ip)) member_ip[$2] = ip
+      if (valid_ip(ip) && valid_mac($4)) {
+        member_ip[$2] = ip
+        member_mac[$2] = $4
+      }
       next
     }
     /^A\|/ {
@@ -149,15 +166,22 @@ render_chain() {
       if (infra_session[i] != "" && infra_session[i] == sandbox_session[s]) return 1
       return 0
     }
-    END {
-      for (id in trusted) {
-        printf "-A %s -s %s/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT\n", chain, member_ip[id]
+    function allow(src, dst, tag,    dst_match) {
+      dst_match = dst == "" ? "" : sprintf(" -d %s/32", member_ip[dst])
+      # Initiator: any state, from the exact endpoint.
+      printf "-A %s -s %s/32%s -m mac --mac-source %s -m comment --comment %s -j ACCEPT\n", chain, member_ip[src], dst_match, member_mac[src], tag
+      # Replies only, back to that endpoint.
+      if (dst == "") {
+        printf "-A %s -d %s/32 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment %s -j ACCEPT\n", chain, member_ip[src], tag
+      } else {
+        printf "-A %s -s %s/32 -d %s/32 -m mac --mac-source %s -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment %s -j ACCEPT\n", chain, member_ip[dst], member_ip[src], member_mac[dst], tag
       }
+    }
+    END {
+      for (id in trusted) allow(id, "", "143-netpolicy-trusted")
       for (i in infra) {
         for (s in sandbox) {
-          if (owns(i, s)) {
-            printf "-A %s -s %s/32 -d %s/32 -m comment --comment 143-netpolicy-preview -j ACCEPT\n", chain, member_ip[s], member_ip[i]
-          }
+          if (owns(i, s)) allow(s, i, "143-netpolicy-preview")
         }
       }
     }

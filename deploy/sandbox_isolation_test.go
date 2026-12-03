@@ -1,6 +1,8 @@
 package deploy_test
 
 import (
+	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,7 +206,11 @@ func (f *sandboxNetFixture) addNetwork(name, subnet, id string, members map[stri
 	f.write(filepath.Join("docker", "networks", name, "id"), id+"\n")
 	var b strings.Builder
 	for cid, ip := range members {
-		b.WriteString(cid + " " + ip + "/24\n")
+		mac := macFor(ip)
+		if strings.HasPrefix(cid, "nomac") {
+			mac = "" // endpoint without a MAC address
+		}
+		b.WriteString(strings.TrimSpace(cid+" "+ip+"/24 "+mac) + "\n")
 	}
 	f.write(filepath.Join("docker", "networks", name, "members"), b.String())
 }
@@ -310,12 +316,46 @@ func expectedDockerUserRules(network, subnet, chain string) []string {
 	return rules
 }
 
+// macFor gives each fake endpoint a stable MAC derived from its address, the
+// way older Docker releases did.
+func macFor(ip string) string {
+	addr := netip.MustParseAddr(ip).As4()
+	return fmt.Sprintf("02:42:%02x:%02x:%02x:%02x", addr[0], addr[1], addr[2], addr[3])
+}
+
+// trustedRules is the allow-list entry for a control-plane source: it may open
+// connections to anything, and only replies may come back to it.
+func trustedRules(ip string) []string {
+	return []string{
+		"-s " + ip + "/32 -m mac --mac-source " + macFor(ip) + " -m comment --comment 143-netpolicy-trusted -j ACCEPT",
+		"-d " + ip + "/32 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment 143-netpolicy-trusted -j ACCEPT",
+	}
+}
+
+// pairRules is the allow-list entry for sandbox -> its own preview
+// infrastructure, plus replies from that infrastructure container.
+func pairRules(sandboxIP, infraIP string) []string {
+	return []string{
+		"-s " + sandboxIP + "/32 -d " + infraIP + "/32 -m mac --mac-source " + macFor(sandboxIP) + " -m comment --comment 143-netpolicy-preview -j ACCEPT",
+		"-s " + infraIP + "/32 -d " + sandboxIP + "/32 -m mac --mac-source " + macFor(infraIP) + " -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment 143-netpolicy-preview -j ACCEPT",
+	}
+}
+
+func concatRules(groups ...[]string) []string {
+	var out []string
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
 func expectedIsolationChain(network, dnsIP, allowChain string) []string {
 	tag := "143-sandbox-egress-" + network
 	return []string{
-		"-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
 		"-d " + dnsIP + "/32 -p udp -m udp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
 		"-d " + dnsIP + "/32 -p tcp -m tcp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
+		"-s " + dnsIP + "/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
+		"-s " + dnsIP + "/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
 		"-m comment --comment " + tag + " -j " + allowChain,
 		"-m comment --comment " + tag + " -j DROP",
 	}
@@ -379,11 +419,14 @@ func TestSandboxFirewallEnforcesIntraBridgeIsolation(t *testing.T) {
 		require.Equal(t, expectedIsolationChain(sandboxNet, "172.30.0.2", sandboxChain+"-A"), f.chain("v4", sandboxChain), "run %d: sandbox bridge isolation chain should allow replies and DNS, consult the allow-list, then drop", run)
 		require.Equal(t, expectedIsolationChain(staticEgressNet, "172.31.0.2", staticChain+"-A"), f.chain("v4", staticChain), "run %d: static-egress isolation chain should use that bridge's DNS address", run)
 
-		require.ElementsMatch(t, []string{
-			"-s 172.30.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT",
-			"-s 172.30.0.10/32 -d 172.30.0.11/32 -m comment --comment 143-netpolicy-preview -j ACCEPT",
-		}, f.chain("v4", sandboxChain+"-A"), "run %d: allow-list should hold the worker and the sandbox's own preview database only", run)
-		require.Equal(t, []string{"-s 172.31.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT"}, f.chain("v4", staticChain+"-A"), "run %d: static-egress allow-list should only trust the worker", run)
+		require.ElementsMatch(t, concatRules(trustedRules("172.30.0.3"), pairRules("172.30.0.10", "172.30.0.11")),
+			f.chain("v4", sandboxChain+"-A"), "run %d: allow-list should hold the worker and the sandbox's own preview database only", run)
+		require.ElementsMatch(t, trustedRules("172.31.0.3"), f.chain("v4", staticChain+"-A"), "run %d: static-egress allow-list should only trust the worker", run)
+		for _, rule := range f.chain("v4", sandboxChain) {
+			if strings.Contains(rule, "ESTABLISHED") {
+				require.Contains(t, rule, "--sport 53", "run %d: the only reply rule outside the allow-list should be DNS replies, so removing an allow entry cuts off its open connections", run)
+			}
+		}
 
 		require.ElementsMatch(t, []string{
 			"-i br-aaaaaaaaaaaa -o br-aaaaaaaaaaaa -m comment --comment " + sandboxTag + " -j DROP",
@@ -468,7 +511,8 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 		prepared: "172.30.0.30", "dbPrepared": "172.30.0.31",
 		"legacySbx": "172.30.0.40", "dbLegacy": "172.30.0.41",
 		"unlabelledSbx": "172.30.0.50", "unlabelledInfra": "172.30.0.51",
-		"gone": "172.30.0.60",
+		"gone":     "172.30.0.60",
+		"nomacSbx": "172.30.0.70", "dbNoMac": "172.30.0.71",
 	})
 	f.addContainer(fakeContainer{id: "workerBlue", name: "143-worker-1", composeService: "worker"})
 	f.addContainer(fakeContainer{id: "workerGreen", name: "143-green-worker-1", composeService: "worker"})
@@ -487,6 +531,10 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 	f.addContainer(fakeContainer{id: "unlabelledSbx", name: "sbx-u", sandbox: true})
 	f.addContainer(fakeContainer{id: "unlabelledInfra", name: "preview-db-u", infra: true})
 	// "gone" exited between network inspect and docker inspect.
+	// An endpoint Docker reports without a MAC can't be bound to an identity,
+	// so it gets no access (fail closed).
+	f.addContainer(fakeContainer{id: "nomacSbx", name: "sbx-n", sandbox: true, sandboxSession: "session-n"})
+	f.addContainer(fakeContainer{id: "dbNoMac", name: "preview-db-n", infra: true, infraSession: "session-n", infraSandbox: "nomacSbx"})
 
 	out, err := f.run("sandbox-netpolicy.sh", nil, "render", sandboxNet)
 	require.NoError(t, err, "render should succeed: %s", out)
@@ -498,19 +546,15 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 			rules = append(rules, strings.TrimPrefix(line, "-A "+chain+" "))
 		}
 	}
-	trusted := func(ip string) string { return "-s " + ip + "/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT" }
-	pair := func(src, dst string) string {
-		return "-s " + src + "/32 -d " + dst + "/32 -m comment --comment 143-netpolicy-preview -j ACCEPT"
-	}
-	require.ElementsMatch(t, []string{
-		trusted("172.30.0.3"),
-		trusted("172.30.0.4"),
-		pair("172.30.0.10", "172.30.0.11"), // label names the sandbox
-		pair("172.30.0.10", "172.30.0.12"), // same session, no sandbox label
-		pair("172.30.0.20", "172.30.0.21"),
-		pair("172.30.0.30", "172.30.0.31"), // prepared sandbox, short-ID label
-		pair("172.30.0.40", "172.30.0.41"), // legacy sandbox labels
-	}, rules, "allow-list should contain only the worker generations and each sandbox's own preview infrastructure")
+	require.ElementsMatch(t, concatRules(
+		trustedRules("172.30.0.3"),
+		trustedRules("172.30.0.4"),
+		pairRules("172.30.0.10", "172.30.0.11"), // label names the sandbox
+		pairRules("172.30.0.10", "172.30.0.12"), // same session, no sandbox label
+		pairRules("172.30.0.20", "172.30.0.21"),
+		pairRules("172.30.0.30", "172.30.0.31"), // prepared sandbox, short-ID label
+		pairRules("172.30.0.40", "172.30.0.41"), // legacy sandbox labels
+	), rules, "allow-list should contain only the worker generations and each sandbox's own preview infrastructure, bound to each sender's MAC")
 	require.True(t, strings.HasPrefix(out, "*filter\n:"+chain+" - [0:0]\n"), "render should replace the whole chain atomically")
 	require.True(t, strings.HasSuffix(strings.TrimSpace(out), "COMMIT"), "render should end the transaction")
 }
@@ -612,6 +656,9 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 	require.Less(t, staticFwIdx, serviceIdx, "the allow-list watcher should start once isolation is in place")
 	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK", "the watcher should cover both bridges")
 	require.Contains(t, reconcile, "Restart=always", "the watcher should restart if the Docker event stream drops")
+	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK", "the service should rebuild sandbox bridge isolation on every start so a reboot can't leave the bridge open")
+	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK", "the service should rebuild static-egress bridge isolation on every start")
+	require.Contains(t, reconcile, "StartLimitIntervalSec=0", "a failing firewall rebuild should keep retrying instead of giving up with the bridges open")
 	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy.service", "the watcher should start on boot")
 	require.Contains(t, reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]`, "reconciler should fail loudly if the allow-list script is missing")
 

@@ -13,12 +13,19 @@
 #    Every sandbox, every session's preview infrastructure, sandbox-dns and
 #    the worker share one bridge, so without this any sandbox could open
 #    connections to another session's sandbox or preview database. Allowed:
-#      - replies to allowed connections (conntrack ESTABLISHED/RELATED);
-#      - any container -> sandbox-dns on UDP/TCP 53;
+#      - any container -> sandbox-dns on UDP/TCP 53, and its replies;
 #      - the per-session pairs and trusted control-plane sources that
 #        sandbox-netpolicy.sh keeps in the network's ALLOW chain (worker ->
-#        sandboxes, sandbox -> its own session's preview infrastructure).
+#        sandboxes, sandbox -> its own session's preview infrastructure),
+#        and replies on connections those sources opened.
 #    Everything else on the bridge is dropped.
+#
+#    There is deliberately no blanket "accept ESTABLISHED" rule. Every packet,
+#    including replies, must match a current allow entry, so a connection
+#    stops working as soon as its entry is removed (an address recycled to
+#    another session, a sandbox destroyed), and a cross-session connection
+#    that was open before this policy took effect is cut off rather than
+#    picked up mid-stream by conntrack as ESTABLISHED.
 #
 # Why rules here instead of Docker's enable_icc=false: Docker cannot change
 # options on an existing network, so ICC would need every bridge recreated
@@ -178,9 +185,10 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
 {
   echo "*filter"
   echo ":$ISOLATION_CHAIN - [0:0]"
-  echo "-A $ISOLATION_CHAIN -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-A $ISOLATION_CHAIN -s $DNS_IP/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-A $ISOLATION_CHAIN -s $DNS_IP/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-A $ISOLATION_CHAIN -m comment --comment $COMMENT_TAG -j $ALLOW_CHAIN"
   echo "-A $ISOLATION_CHAIN -m comment --comment $COMMENT_TAG -j DROP"
   if [ -n "$OLD_DOCKER_USER_RULES" ]; then
