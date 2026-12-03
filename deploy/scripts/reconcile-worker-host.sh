@@ -379,7 +379,27 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 UNIT
+# At boot, empty the allow-lists that netfilter-persistent restored before
+# Docker starts any container: saved entries name the previous boot's
+# addresses. Default-deny holds until the watcher above rebuilds them.
+cat > /etc/systemd/system/143-sandbox-netpolicy-reset.service <<UNIT
+[Unit]
+Description=143 empty sandbox bridge allow-lists before Docker starts
+DefaultDependencies=no
+After=local-fs.target netfilter-persistent.service
+Before=docker.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh reset $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 systemctl daemon-reload
+systemctl enable 143-sandbox-netpolicy-reset.service >/dev/null
 systemctl enable 143-sandbox-netpolicy.service >/dev/null
 systemctl restart 143-sandbox-netpolicy.service
 

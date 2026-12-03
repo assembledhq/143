@@ -80,6 +80,7 @@ chains="$FAKE_NF/v4"
 mkdir -p "$chains"
 case "$1" in
   -N) if [ -e "$chains/$2" ]; then exit 1; fi; : > "$chains/$2" ;;
+  -F) [ -e "$chains/$2" ] || exit 1; : > "$chains/$2" ;;
   -S)
     [ -e "$chains/$2" ] || exit 1
     echo "-N $2"
@@ -159,7 +160,10 @@ type sandboxNetFixture struct {
 
 type fakeContainer struct {
 	id, name, composeService, sandboxSession, infraSession, infraSandbox string
-	sandbox, legacySandbox, infra                                        bool
+	// org is the sandbox's or infrastructure's organization label; purpose is
+	// the sandbox purpose; previewID is the infrastructure's preview id.
+	org, purpose, previewID       string
+	sandbox, legacySandbox, infra bool
 }
 
 func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
@@ -239,6 +243,18 @@ func (f *sandboxNetFixture) addContainer(c fakeContainer) {
 		c.id, "/" + c.name, label(c.composeService), label(managed), label(typ), label(legacy),
 		label(c.sandboxSession), label(""), label(infraManaged), label(c.infraSession), label(c.infraSandbox),
 	}
+	sandboxOrg, sandboxOrgLegacy, infraOrg := "", "", ""
+	switch {
+	case c.infra:
+		infraOrg = c.org
+	case c.legacySandbox:
+		sandboxOrgLegacy = c.org
+	default:
+		sandboxOrg = c.org
+	}
+	fields = append(fields,
+		label(sandboxOrg), label(sandboxOrgLegacy), label(c.purpose), label(""), label(infraOrg), label(c.previewID),
+	)
 	f.write(filepath.Join("docker", "containers", c.id), strings.Join(fields, "|")+"\n")
 }
 
@@ -301,6 +317,7 @@ func sandboxChainBase(t *testing.T, network string) string {
 }
 
 const (
+	nilUUID         = "00000000-0000-0000-0000-000000000000"
 	sandboxNet      = "143-sandbox"
 	staticEgressNet = "143-sandbox-static-egress"
 	sandboxNetID    = "aaaaaaaaaaaa1111111111111111111111111111111111111111111111111111"
@@ -328,7 +345,7 @@ func macFor(ip string) string {
 func trustedRules(ip string) []string {
 	return []string{
 		"-s " + ip + "/32 -m mac --mac-source " + macFor(ip) + " -m comment --comment 143-netpolicy-trusted -j ACCEPT",
-		"-d " + ip + "/32 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment 143-netpolicy-trusted -j ACCEPT",
+		"-d " + ip + "/32 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment 143-netpolicy-trusted -j ACCEPT",
 	}
 }
 
@@ -337,7 +354,7 @@ func trustedRules(ip string) []string {
 func pairRules(sandboxIP, infraIP string) []string {
 	return []string{
 		"-s " + sandboxIP + "/32 -d " + infraIP + "/32 -m mac --mac-source " + macFor(sandboxIP) + " -m comment --comment 143-netpolicy-preview -j ACCEPT",
-		"-s " + infraIP + "/32 -d " + sandboxIP + "/32 -m mac --mac-source " + macFor(infraIP) + " -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment 143-netpolicy-preview -j ACCEPT",
+		"-s " + infraIP + "/32 -d " + sandboxIP + "/32 -m mac --mac-source " + macFor(infraIP) + " -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment 143-netpolicy-preview -j ACCEPT",
 	}
 }
 
@@ -354,8 +371,8 @@ func expectedIsolationChain(network, dnsIP, allowChain string) []string {
 	return []string{
 		"-d " + dnsIP + "/32 -p udp -m udp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
 		"-d " + dnsIP + "/32 -p tcp -m tcp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
-		"-s " + dnsIP + "/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
-		"-s " + dnsIP + "/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
+		"-s " + dnsIP + "/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment " + tag + " -j ACCEPT",
+		"-s " + dnsIP + "/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment " + tag + " -j ACCEPT",
 		"-m comment --comment " + tag + " -j " + allowChain,
 		"-m comment --comment " + tag + " -j DROP",
 	}
@@ -513,20 +530,38 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 		"unlabelledSbx": "172.30.0.50", "unlabelledInfra": "172.30.0.51",
 		"gone":     "172.30.0.60",
 		"nomacSbx": "172.30.0.70", "dbNoMac": "172.30.0.71",
+		"singleNodeAPI": "172.30.0.5",
+		"branchSbx":     "172.30.0.80", "branchDB": "172.30.0.81", "otherBranchDB": "172.30.0.82", "nilSessionSbx": "172.30.0.83",
+		"crossOrgSbx": "172.30.0.90", "crossOrgDB": "172.30.0.91", "mislabelledDB": "172.30.0.92",
 	})
 	f.addContainer(fakeContainer{id: "workerBlue", name: "143-worker-1", composeService: "worker"})
 	f.addContainer(fakeContainer{id: "workerGreen", name: "143-green-worker-1", composeService: "worker"})
 	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
-	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "session-a"})
-	f.addContainer(fakeContainer{id: "dbA", name: "preview-db-a", infra: true, infraSession: "session-a", infraSandbox: "sbxA"})
-	f.addContainer(fakeContainer{id: "redisA", name: "preview-redis-a", infra: true, infraSession: "session-a"})
+	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "session-a", org: "org-1"})
+	f.addContainer(fakeContainer{id: "dbA", name: "preview-db-a", infra: true, infraSession: "session-a", infraSandbox: "sbxA", org: "org-1"})
+	f.addContainer(fakeContainer{id: "redisA", name: "preview-redis-a", infra: true, infraSession: "session-a", org: "org-1"})
 	f.addContainer(fakeContainer{id: "sbxB", name: "sbx-b", sandbox: true, sandboxSession: "session-b"})
 	f.addContainer(fakeContainer{id: "dbB", name: "preview-db-b", infra: true, infraSession: "session-b", infraSandbox: "sbxB"})
 	// A prepared sandbox without a session label, referenced by short ID.
 	f.addContainer(fakeContainer{id: prepared, name: "sbx-prepared", sandbox: true})
 	f.addContainer(fakeContainer{id: "dbPrepared", name: "preview-db-p", infra: true, infraSession: "session-p", infraSandbox: prepared[:12]})
-	f.addContainer(fakeContainer{id: "legacySbx", name: "sbx-legacy", legacySandbox: true, sandboxSession: "session-l"})
-	f.addContainer(fakeContainer{id: "dbLegacy", name: "preview-db-l", infra: true, infraSession: "session-l"})
+	f.addContainer(fakeContainer{id: "legacySbx", name: "sbx-legacy", legacySandbox: true, sandboxSession: "session-l", org: "org-1"})
+	f.addContainer(fakeContainer{id: "dbLegacy", name: "preview-db-l", infra: true, infraSession: "session-l", org: "org-1"})
+	// Single-node: the api service (MODE=all) runs the preview provider.
+	f.addContainer(fakeContainer{id: "singleNodeAPI", name: "143-api-1", composeService: "api"})
+	// Branch preview created before the sandbox-id label: the sandbox's session
+	// label is the preview id, and its infrastructure has the nil session.
+	f.addContainer(fakeContainer{id: "branchSbx", name: "sbx-branch", sandbox: true, sandboxSession: "preview-1", purpose: "branch_preview", org: "org-1"})
+	f.addContainer(fakeContainer{id: "branchDB", name: "preview-db-br", infra: true, infraSession: nilUUID, previewID: "preview-1", org: "org-1"})
+	// Another org's branch preview, also with the nil session: must not pair
+	// with anything above, nor with a sandbox whose session is the nil UUID.
+	f.addContainer(fakeContainer{id: "otherBranchDB", name: "preview-db-ob", infra: true, infraSession: nilUUID, previewID: "preview-2", org: "org-2"})
+	f.addContainer(fakeContainer{id: "nilSessionSbx", name: "sbx-nil", sandbox: true, sandboxSession: nilUUID, org: "org-2"})
+	// Same session id in a different org (legacy infrastructure): no pair.
+	f.addContainer(fakeContainer{id: "crossOrgSbx", name: "sbx-xo", sandbox: true, sandboxSession: "session-x", org: "org-1"})
+	f.addContainer(fakeContainer{id: "crossOrgDB", name: "preview-db-xo", infra: true, infraSession: "session-x", org: "org-2"})
+	// A sandbox-id label pointing at a sandbox in another org: no pair.
+	f.addContainer(fakeContainer{id: "mislabelledDB", name: "preview-db-ml", infra: true, infraSession: "session-m", infraSandbox: "crossOrgSbx", org: "org-2"})
 	// Neither side has a session: "<no value>" must not count as a match.
 	f.addContainer(fakeContainer{id: "unlabelledSbx", name: "sbx-u", sandbox: true})
 	f.addContainer(fakeContainer{id: "unlabelledInfra", name: "preview-db-u", infra: true})
@@ -549,6 +584,8 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 	require.ElementsMatch(t, concatRules(
 		trustedRules("172.30.0.3"),
 		trustedRules("172.30.0.4"),
+		trustedRules("172.30.0.5"),              // single-node api service
+		pairRules("172.30.0.80", "172.30.0.81"), // legacy branch preview via preview id
 		pairRules("172.30.0.10", "172.30.0.11"), // label names the sandbox
 		pairRules("172.30.0.10", "172.30.0.12"), // same session, no sandbox label
 		pairRules("172.30.0.20", "172.30.0.21"),
@@ -578,6 +615,22 @@ func TestSandboxNetpolicyLeavesChainWhenDockerUnreadable(t *testing.T) {
 	require.NoError(t, err, "a missing network should be skipped, not fail the whole sync: %s", out)
 }
 
+func TestSandboxNetpolicyResetEmptiesAllowLists(t *testing.T) {
+	t.Parallel()
+
+	f := newSandboxNetFixture(t)
+	sandboxAllow := sandboxChainBase(t, sandboxNet) + "-A"
+	staticAllow := sandboxChainBase(t, staticEgressNet) + "-A"
+	f.setChain("v4", sandboxAllow, trustedRules("172.30.0.3")...)
+	f.setChain("v4", staticAllow, trustedRules("172.31.0.3")...)
+
+	out, err := f.run("sandbox-netpolicy.sh", nil, "reset", sandboxNet, staticEgressNet, "never-created")
+	require.NoError(t, err, "reset should succeed even for a network whose chain does not exist yet: %s", out)
+	require.Empty(t, f.chain("v4", sandboxAllow), "boot reset should drop allow entries saved for the previous boot's addresses")
+	require.Empty(t, f.chain("v4", staticAllow), "boot reset should cover the static-egress bridge too")
+	require.Equal(t, -1, indexOfCall(f.calls(), "docker"), "boot reset runs before Docker and must not depend on it")
+}
+
 func TestSandboxIsolationChainNamesAgree(t *testing.T) {
 	t.Parallel()
 
@@ -601,6 +654,11 @@ func TestSandboxNetpolicyLabelKeysMatchGo(t *testing.T) {
 	previewCleanup, err := os.ReadFile("../internal/services/preview/providers/docker_preview_cleanup.go")
 	require.NoError(t, err, "test should read the preview infrastructure labels")
 
+	startRunner, err := os.ReadFile("../internal/services/preview/start_runner.go")
+	require.NoError(t, err, "test should read the branch preview start runner")
+	require.Contains(t, string(startRunner), `sandboxCfg.Purpose = "branch_preview"`, "sandbox-netpolicy.sh pairs legacy branch-preview infrastructure by this sandbox purpose")
+	require.Contains(t, string(netpolicy), `sandbox_purpose[s] == "branch_preview"`, "sandbox-netpolicy.sh should match the branch-preview purpose the start runner sets")
+
 	for _, tc := range []struct {
 		shellVar, goSource, goDecl string
 		goFile                     []byte
@@ -613,6 +671,12 @@ func TestSandboxNetpolicyLabelKeysMatchGo(t *testing.T) {
 		{"LABEL_INFRA_MANAGED", "docker_preview_cleanup.go", `PreviewInfrastructureManagedLabel = "com.143.preview.infrastructure"`, previewCleanup},
 		{"LABEL_INFRA_SESSION", "docker_preview_cleanup.go", `infrastructureSessionLabel         = "com.143.preview.session-id"`, previewCleanup},
 		{"LABEL_INFRA_SANDBOX", "docker_preview_cleanup.go", `infrastructureSandboxLabel = "com.143.preview.sandbox-id"`, previewCleanup},
+		{"LABEL_INFRA_ORG", "docker_preview_cleanup.go", `infrastructureOrgLabel = "com.143.preview.org-id"`, previewCleanup},
+		{"LABEL_INFRA_PREVIEW", "docker_preview_cleanup.go", `infrastructurePreviewLabel = "com.143.preview.preview-id"`, previewCleanup},
+		{"LABEL_SANDBOX_ORG", "docker.go", `SandboxLabelOrgID = "com.assembledhq.143.org_id"`, sandboxProvider},
+		{"LABEL_SANDBOX_ORG_LEGACY", "docker.go", `sandboxLabelLegacyOrgID = "143.org_id"`, sandboxProvider},
+		{"LABEL_SANDBOX_PURPOSE", "docker.go", `SandboxLabelPurpose = "com.assembledhq.143.purpose"`, sandboxProvider},
+		{"LABEL_SANDBOX_PURPOSE_LEGACY", "docker.go", `sandboxLabelLegacyPurpose = "143.purpose"`, sandboxProvider},
 	} {
 		name, value, _ := strings.Cut(tc.goDecl, "=")
 		value = strings.TrimSpace(value)
@@ -658,6 +722,12 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 	require.Contains(t, reconcile, "Restart=always", "the watcher should restart if the Docker event stream drops")
 	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK", "the service should rebuild sandbox bridge isolation on every start so a reboot can't leave the bridge open")
 	require.Contains(t, reconcile, "ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK", "the service should rebuild static-egress bridge isolation on every start")
+	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh reset $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK", "a boot unit should empty restored allow-lists before Docker starts containers")
+	require.Contains(t, reconcile, "Before=docker.service network-pre.target", "the allow-list reset must run before Docker starts containers")
+	require.Contains(t, reconcile, "After=local-fs.target netfilter-persistent.service", "the allow-list reset must run after the saved rules are restored")
+	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy-reset.service", "the allow-list reset should be enabled for boot")
+	require.NotContains(t, reconcile, "systemctl start 143-sandbox-netpolicy-reset.service", "deploys must not empty live allow-lists")
+	require.NotContains(t, reconcile, "systemctl restart 143-sandbox-netpolicy-reset.service", "deploys must not empty live allow-lists")
 	require.Contains(t, reconcile, "StartLimitIntervalSec=0", "a failing firewall rebuild should keep retrying instead of giving up with the bridges open")
 	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy.service", "the watcher should start on boot")
 	require.Contains(t, reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]`, "reconciler should fail loudly if the allow-list script is missing")

@@ -6,20 +6,26 @@
 # bridge and jumps to this script's ALLOW chain for the exceptions that depend
 # on which containers are running:
 #
-#   - trusted control plane: the worker (compose service "worker", including
-#     overlapping blue/green generations and `docker compose run` helpers)
-#     may open connections to anything on the bridge, e.g. to proxy previews
-#     to a sandbox's dev server;
+#   - trusted control plane: the process that runs the preview provider may
+#     open connections to anything on the bridge, e.g. to proxy previews to a
+#     sandbox's dev server. That is compose service "worker" on worker hosts
+#     (including overlapping blue/green generations and `docker compose run`
+#     helpers) and "api" (MODE=all) on single-node hosts;
 #   - preview infrastructure: a sandbox may open connections to the preview
 #     infrastructure containers (postgres, redis, ...) that belong to it. A
 #     container belongs to a sandbox when its com.143.preview.sandbox-id
-#     label names that sandbox, or when both carry the same session id.
+#     label names that sandbox. Infrastructure created before that label
+#     existed belongs to a sandbox of the same organization that carries the
+#     same session id, or, for branch previews (whose infrastructure has no
+#     session), whose session label is the infrastructure's preview id.
 #
 # Nothing else is allowed, so one session's sandbox cannot reach another
 # session's sandbox or preview infrastructure.
 #
 # Each allowed flow becomes two rules: a forward rule for the initiator and a
-# reply-only (conntrack ESTABLISHED/RELATED) reverse rule. sandbox-firewall.sh
+# reply-only reverse rule (conntrack ESTABLISHED/RELATED in the REPLY
+# direction, so the responder can't use it to send on a connection it
+# opened itself). sandbox-firewall.sh
 # has no blanket ESTABLISHED accept, so removing an entry cuts off its open
 # connections too. Every rule matches the sending container's MAC address as
 # well as its IP: Docker gives each endpoint a fresh MAC, so an address that
@@ -39,6 +45,8 @@
 #   sandbox-netpolicy.sh render <network>      print the chain (debugging)
 # Default networks: 143-sandbox 143-sandbox-static-egress.
 #
+#   sandbox-netpolicy.sh reset [network...]    empty the allow-lists (boot,
+#                                              before Docker starts containers)
 # Installed as the 143-sandbox-netpolicy systemd service by
 # reconcile-worker-host.sh; sandbox-firewall.sh also runs `sync` before it
 # enables isolation.
@@ -62,7 +70,13 @@ LABEL_SANDBOX_SESSION_LEGACY="143.session_id"
 LABEL_INFRA_MANAGED="com.143.preview.infrastructure"
 LABEL_INFRA_SESSION="com.143.preview.session-id"
 LABEL_INFRA_SANDBOX="com.143.preview.sandbox-id"
-TRUSTED_COMPOSE_SERVICE="worker"
+LABEL_SANDBOX_ORG="com.assembledhq.143.org_id"
+LABEL_SANDBOX_ORG_LEGACY="143.org_id"
+LABEL_SANDBOX_PURPOSE="com.assembledhq.143.purpose"
+LABEL_SANDBOX_PURPOSE_LEGACY="143.purpose"
+LABEL_INFRA_ORG="com.143.preview.org-id"
+LABEL_INFRA_PREVIEW="com.143.preview.preview-id"
+TRUSTED_COMPOSE_SERVICES="worker api"
 
 # Must match sandbox_chain_base in sandbox-firewall.sh.
 sandbox_chain_base() {
@@ -78,7 +92,9 @@ inspect_format() {
   local key
   for key in "$LABEL_COMPOSE_SERVICE" "$LABEL_SANDBOX_MANAGED" "$LABEL_SANDBOX_TYPE" \
     "$LABEL_SANDBOX_LEGACY" "$LABEL_SANDBOX_SESSION" "$LABEL_SANDBOX_SESSION_LEGACY" \
-    "$LABEL_INFRA_MANAGED" "$LABEL_INFRA_SESSION" "$LABEL_INFRA_SANDBOX"; do
+    "$LABEL_INFRA_MANAGED" "$LABEL_INFRA_SESSION" "$LABEL_INFRA_SANDBOX" \
+    "$LABEL_SANDBOX_ORG" "$LABEL_SANDBOX_ORG_LEGACY" "$LABEL_SANDBOX_PURPOSE" \
+    "$LABEL_SANDBOX_PURPOSE_LEGACY" "$LABEL_INFRA_ORG" "$LABEL_INFRA_PREVIEW"; do
     fmt+="|{{index .Config.Labels \"$key\"}}"
   done
   printf '%s' "$fmt"
@@ -122,7 +138,7 @@ render_chain() {
   {
     printf '%s\n' "$members" | sed 's/^/M /'
     printf '%s\n' "$attrs" | sed 's/^/A|/'
-  } | awk -v chain="$allow_chain" -v trusted_service="$TRUSTED_COMPOSE_SERVICE" '
+  } | awk -v chain="$allow_chain" -v trusted_services=" $TRUSTED_COMPOSE_SERVICES " '
     function valid_ip(ip) {
       return ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
     }
@@ -149,21 +165,38 @@ render_chain() {
       name[id] = f[3]
       service = f[4]; managed = f[5]; type = f[6]; legacy = f[7]
       session = f[8] != "" ? f[8] : f[9]
-      if (service == trusted_service) trusted[id] = 1
+      if (service != "" && index(trusted_services, " " service " ")) trusted[id] = 1
       if ((managed == "true" && type == "sandbox") || legacy == "true") {
         sandbox[id] = 1
         sandbox_session[id] = session
+        sandbox_org[id] = f[13] != "" ? f[13] : f[14]
+        sandbox_purpose[id] = f[15] != "" ? f[15] : f[16]
       } else if (f[10] != "") {
         infra[id] = 1
         infra_session[id] = f[11]
         infra_sandbox[id] = f[12]
+        infra_org[id] = f[17]
+        infra_preview[id] = f[18]
       }
       next
     }
+    # A usable owner id: set, and not the nil UUID that branch-preview
+    # infrastructure carries as its session.
+    function real_id(v) {
+      return v != "" && v != "00000000-0000-0000-0000-000000000000"
+    }
     function owns(i, s,    ref) {
+      # Never pair across organizations when both sides say which they are in.
+      if (infra_org[i] != "" && sandbox_org[s] != "" && infra_org[i] != sandbox_org[s]) return 0
       ref = infra_sandbox[i]
-      if (ref != "" && (ref == s || (length(ref) >= 12 && index(s, ref) == 1) || name[s] == "/" ref || name[s] == ref)) return 1
-      if (infra_session[i] != "" && infra_session[i] == sandbox_session[s]) return 1
+      if (ref != "") {
+        # The label is authoritative: it names exactly one sandbox.
+        return ref == s || (length(ref) >= 12 && index(s, ref) == 1) || name[s] == "/" ref || name[s] == ref
+      }
+      # Infrastructure created before the sandbox-id label: same org required.
+      if (infra_org[i] == "" || sandbox_org[s] == "") return 0
+      if (real_id(infra_session[i]) && infra_session[i] == sandbox_session[s]) return 1
+      if (sandbox_purpose[s] == "branch_preview" && real_id(infra_preview[i]) && infra_preview[i] == sandbox_session[s]) return 1
       return 0
     }
     function allow(src, dst, tag,    dst_match) {
@@ -172,9 +205,9 @@ render_chain() {
       printf "-A %s -s %s/32%s -m mac --mac-source %s -m comment --comment %s -j ACCEPT\n", chain, member_ip[src], dst_match, member_mac[src], tag
       # Replies only, back to that endpoint.
       if (dst == "") {
-        printf "-A %s -d %s/32 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment %s -j ACCEPT\n", chain, member_ip[src], tag
+        printf "-A %s -d %s/32 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment %s -j ACCEPT\n", chain, member_ip[src], tag
       } else {
-        printf "-A %s -s %s/32 -d %s/32 -m mac --mac-source %s -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment %s -j ACCEPT\n", chain, member_ip[dst], member_ip[src], member_mac[dst], tag
+        printf "-A %s -s %s/32 -d %s/32 -m mac --mac-source %s -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment %s -j ACCEPT\n", chain, member_ip[dst], member_ip[src], member_mac[dst], tag
       }
     }
     END {
@@ -248,6 +281,20 @@ watch_networks() {
   done
 }
 
+# Empty the allow-lists. Run at boot after netfilter-persistent restores the
+# saved rules and before Docker starts containers, so allow entries saved for
+# a previous boot's addresses never apply to whatever gets those addresses
+# now. The watcher rebuilds them from live state once it starts.
+reset_networks() {
+  local network chain
+  for network in "$@"; do
+    chain="$(sandbox_chain_base "$network")-A"
+    if iptables -S "$chain" >/dev/null 2>&1; then
+      iptables -F "$chain"
+    fi
+  done
+}
+
 main() {
   local cmd="${1:-}"
   [ "$#" -gt 0 ] && shift
@@ -265,8 +312,11 @@ main() {
     render)
       render_chain "${networks[0]}"
       ;;
+    reset)
+      reset_networks "${networks[@]}"
+      ;;
     *)
-      echo "Usage: $0 {sync|watch|render} [network...]" >&2
+      echo "Usage: $0 {sync|watch|render|reset} [network...]" >&2
       exit 64
       ;;
   esac

@@ -86,9 +86,10 @@ type SandboxExecutor interface {
 // deploy/scripts/sandbox-firewall.sh default-denies traffic between
 // containers on the bridge and deploy/scripts/sandbox-netpolicy.sh allows a
 // sandbox to reach only the infrastructure labelled with its own sandbox ID
-// (infrastructureSandboxLabel) or session ID. Deployments that run this
-// provider without those host rules (local development, single-node) keep
-// Docker's open bridge and must treat every preview on the host as one trust
+// (infrastructureSandboxLabel) or, for older infrastructure, its own session.
+// Worker and single-node hosts get those rules from
+// reconcile-worker-host.sh. Local development runs without them, keeps
+// Docker's open bridge, and must treat every preview on the host as one trust
 // domain.
 //
 // See docs/design/overall.md for the worker network model.
