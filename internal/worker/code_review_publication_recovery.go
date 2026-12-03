@@ -45,9 +45,9 @@ func pauseExpiredCodeReviewPublication(ctx context.Context, stores *Stores, asse
 	if time.Since(assessment.CreatedAt) < db.CodeReviewPublicationReconciliationWindow {
 		return false, nil
 	}
-	if stringPtrValue(assessment.FailureDetail) == db.CodeReviewPublicationFormalApprovalNotAttempted {
-		claimed, err := stores.CodeReviewAssessments.ClaimFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
-		return !claimed, err
+	if hasAssessmentFormalApprovalNotAttempted(assessment) {
+		pending, err := stores.CodeReviewAssessments.PrepareFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+		return !pending, err
 	}
 	return stores.CodeReviewAssessments.PauseExpiredPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
 }
@@ -104,7 +104,8 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	}
 	// A legacy receipt is a reason to look up the exact publication, not proof
 	// of success. The publication callback performs only that read-only lookup.
-	if metadata.GitHubReviewID == nil {
+	if metadata.GitHubReviewID == nil || hasAssessmentFormalApprovalNotAttempted(a) ||
+		stringPtrValue(a.FailureDetail) == db.CodeReviewPublicationFormalApprovalRepairExpired {
 		if paused, err := pauseExpiredCodeReviewPublication(ctx, stores, a); paused || err != nil {
 			if paused && err == nil {
 				return true, errCodeReviewPublicationPaused

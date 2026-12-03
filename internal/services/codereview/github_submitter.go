@@ -35,6 +35,8 @@ type GitHubSubmitter struct {
 	baseURL string
 	appID   int64
 	appSlug string
+
+	reviewAppIdentities reviewAppIdentityCache
 }
 
 type GitHubSubmitterOption func(*GitHubSubmitter)
@@ -761,20 +763,11 @@ func (s *GitHubSubmitter) ownsReview(ctx context.Context, installationID int64, 
 	}
 	slug := s.appSlug
 	if review.App.ID == 0 && slug == "" {
-		provider, ok := s.tokens.(interface {
-			GetInstallationDetails(context.Context, int64) (ghservice.InstallationDetails, error)
-		})
-		if !ok {
-			return false, errors.New("GitHub App identity unavailable for review ownership")
-		}
-		installation, err := provider.GetInstallationDetails(ctx, installationID)
+		verified, err := s.verifiedReviewAppSlug(ctx, installationID)
 		if err != nil {
-			return false, fmt.Errorf("read GitHub App identity for review ownership: %w", err)
+			return false, err
 		}
-		if installation.ID != installationID || installation.AppID != s.appID || installation.AppSlug == "" {
-			return false, errors.New("GitHub installation does not confirm the review App identity")
-		}
-		slug = installation.AppSlug
+		slug = verified
 	}
 	return models.IsAutomationReviewFromApp(s.appID, slug, review.App.ID, review.User.Login, review.User.Type), nil
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/assembledhq/143/internal/db"
+	"github.com/assembledhq/143/internal/jobctx"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
 	"github.com/jackc/pgx/v5"
@@ -17,7 +18,7 @@ import (
 // Receipt uncertainty must be marked by the caller before invoking it.
 func submitAssessmentPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, attemptStartedReserved bool) (codereviewsvc.SubmitReviewResult, error) {
 	store := stores.CodeReviewAssessments
-	if stringPtrValue(assessment.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair {
+	if isFinalApprovalRepair(assessment) {
 		return codereviewsvc.SubmitReviewResult{}, errCodeReviewPublicationPaused
 	}
 	hadProof := hasAssessmentFormalApprovalNotAttempted(assessment)
@@ -43,12 +44,38 @@ func submitAssessmentPublication(ctx context.Context, stores *Stores, services *
 func hasAssessmentFormalApprovalNotAttempted(assessment models.CodeReviewAssessment) bool {
 	detail := stringPtrValue(assessment.FailureDetail)
 	return assessment.PublicationState == models.CodeReviewPublicationUncertain &&
-		(detail == db.CodeReviewPublicationFormalApprovalNotAttempted || detail == db.CodeReviewPublicationFormalApprovalFinalRepair)
+		(detail == db.CodeReviewPublicationFormalApprovalNotAttempted || isFinalApprovalRepair(assessment))
+}
+
+func isFinalApprovalRepair(assessment models.CodeReviewAssessment) bool {
+	detail := stringPtrValue(assessment.FailureDetail)
+	return detail == db.CodeReviewPublicationFormalApprovalFinalRepair ||
+		strings.HasPrefix(detail, db.CodeReviewPublicationFormalApprovalRepairPendingPrefix)
 }
 
 // Reconcile exact receipts after publication eligibility changes. Restoring the
 // summary may only clear uncertainty when no formal approval POST was attempted.
-func reconcileAssessmentPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, allowRepair bool) (result codereviewsvc.SubmitReviewResult, found, restored bool, err error) {
+func reconcileAssessmentPublication(ctx context.Context, tx db.DBTX, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, allowRepair bool) (result codereviewsvc.SubmitReviewResult, found, restored bool, err error) {
+	reconciler, ok := services.CodeReviews.(interface {
+		ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	})
+	if !ok {
+		return result, false, false, errors.New("assessment publication reconciliation unavailable")
+	}
+	finalRepair := isFinalApprovalRepair(assessment)
+	jobID, _ := jobctx.JobIDFromContext(ctx)
+	token, _ := jobctx.LockTokenFromContext(ctx)
+	if finalRepair {
+		if err := db.NewCodeReviewAssessmentStore(tx).CheckFinalApprovalRepairLease(ctx, assessment.OrgID, jobID, token); err != nil {
+			return result, false, false, err
+		}
+		// Receipt verification is read-only. Transient provider/ownership
+		// lookup failures must not consume the only chance to restore a body.
+		result, found, err = reconciler.ReconcileAssessmentPublication(ctx, request)
+		if err != nil || found {
+			return result, found, false, err
+		}
+	}
 	if allowRepair && hasAssessmentFormalApprovalNotAttempted(assessment) && request.ExistingReviewID > 0 &&
 		request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
 		repairer, ok := services.CodeReviews.(interface {
@@ -61,24 +88,66 @@ func reconcileAssessmentPublication(ctx context.Context, stores *Stores, service
 			}
 			if authoritative {
 				request.PreviousPublishedBody = body
+				if finalRepair {
+					if result.ID != request.ExistingReviewID {
+						// A failed corrective response may have left the old
+						// marker in place. Check that same owned review before
+						// spending the final repair, never assume ownership
+						// from its locally recorded ID.
+						prior := request
+						prior.OutputKey = request.PreviousOutputKey
+						prior.Decision = codereviewsvc.SubmitReviewDecisionCommentOnly
+						prior.Comments = nil
+						owned, found, err := reconciler.ReconcileAssessmentPublication(ctx, prior)
+						if err != nil {
+							return result, false, false, err
+						}
+						if !found || owned.ID != request.ExistingReviewID {
+							return result, false, false, pendingFinalApprovalRepair()
+						}
+					}
+					if err := db.NewCodeReviewAssessmentStore(tx).CheckFinalApprovalRepairLease(ctx, assessment.OrgID, jobID, token); err != nil {
+						return result, false, false, err
+					}
+					claimed, err := stores.CodeReviewAssessments.ClaimFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+					if err != nil {
+						return result, false, false, err
+					}
+					if !claimed {
+						return result, false, false, errCodeReviewPublicationPaused
+					}
+					if err := ctx.Err(); err != nil {
+						releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+						defer cancel()
+						releaseErr := stores.CodeReviewAssessments.ReleaseUnstartedFinalApprovalRepair(releaseCtx, assessment.OrgID, assessment.ID,
+							assessment.Generation, assessment.InputDigest, stringPtrValue(assessment.FailureDetail))
+						return result, false, false, errors.Join(err, releaseErr)
+					}
+				}
 				result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request)
 				if err != nil || found || !result.SummaryRestored {
 					return result, found, false, err
 				}
-				err = stores.CodeReviewAssessments.RestoreRepairedApprovalPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation,
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				err = stores.CodeReviewAssessments.RestoreRepairedApprovalPublication(saveCtx, assessment.OrgID, assessment.ID, assessment.Generation,
 					assessment.InputDigest, request.PreviousOutputKey, request.ExistingReviewID, body)
 				return result, false, err == nil, err
 			}
 		}
 	}
-	reconciler, ok := services.CodeReviews.(interface {
-		ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-	})
-	if !ok {
-		return result, false, false, errors.New("assessment publication reconciliation unavailable")
+	if finalRepair {
+		// No authorized corrective provider operation occurred. Keep this
+		// assessment's durable preflight deadline across supervisor retries.
+		return result, false, false, pendingFinalApprovalRepair()
 	}
 	result, found, err = reconciler.ReconcileAssessmentPublication(ctx, request)
 	return result, found, false, err
+}
+
+func pendingFinalApprovalRepair() error {
+	delay := 15 * time.Second
+	return &RetryableError{Err: errors.New("waiting for final rolling approval repair prerequisites"), RetryAfter: &delay}
 }
 
 func priorRollingPublicationBody(ctx context.Context, stores *Stores, assessment models.CodeReviewAssessment, req codereviewsvc.SubmitReviewRequest) (string, bool, error) {

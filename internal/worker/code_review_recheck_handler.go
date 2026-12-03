@@ -551,7 +551,7 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		var result codereviewsvc.SubmitReviewResult
 		allowWrite := false
 		var changedErr error
-		finalRepair := stringPtrValue(current.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair
+		finalRepair := isFinalApprovalRepair(current)
 		if finalRepair {
 			// Spend the final lookup on the review itself. The current policy
 			// is sufficient to establish whether the summary needs repair.
@@ -624,7 +624,7 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		}
 		if !allowWrite {
 			var found, restored bool
-			result, found, restored, err = reconcileAssessmentPublication(lockCtx, stores, services, current, request, changedErr != nil)
+			result, found, restored, err = reconcileAssessmentPublication(lockCtx, tx, stores, services, current, request, changedErr != nil)
 			if err == nil && restored {
 				return changedErr
 			}

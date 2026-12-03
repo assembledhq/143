@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,6 +223,15 @@ type recheckApprovalRepairPublisher struct {
 	fakeRecheckPublisher
 	repairs   []codereviewsvc.SubmitReviewRequest
 	repairErr error
+	unowned   bool
+}
+
+func (p *recheckApprovalRepairPublisher) ReconcileAssessmentPublication(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	_, _, err := p.fakeRecheckPublisher.ReconcileAssessmentPublication(ctx, request)
+	if p.unowned {
+		return codereviewsvc.SubmitReviewResult{}, false, err
+	}
+	return codereviewsvc.SubmitReviewResult{ID: request.ExistingReviewID}, false, err
 }
 
 func (p *recheckApprovalRepairPublisher) RepairIncompleteApprovalPublication(_ context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
@@ -305,21 +315,62 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 				capture.onCapture = nil
 				_, err := pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
 				require.NoError(t, err, "age the assessment past its automatic reconciliation window")
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "give final verification a live supervisor lease")
 				require.NoError(t, db.NewCodeReviewScheduleStore(pool).RepairMissingWakes(ctx), "run the scheduler sweep before the final repair")
 			}
 			if tt.outage {
 				publisher.repairErr = errors.New("review lookup unavailable")
 			}
 			sends := len(publisher.requests)
+			if tt.expired && !tt.outage && !tt.eligible {
+				a, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "load the aged evidence assessment")
+				requireApprovalRepairSurvivesPublicationLockTimeout(t, pool, a, func() error {
+					return handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
+				})
+				require.Empty(t, publisher.repairs, "a blocked PR lock cannot spend the final provider repair")
+				publisher.reconcileErr = errors.New("could not verify the GitHub review's App ownership")
+				require.ErrorIs(t, handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job), publisher.reconcileErr,
+					"an unavailable read-only verification should preserve the cause")
+				stillPending, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "read preverification progress")
+				require.True(t, strings.HasPrefix(stringPtrValue(stillPending.FailureDetail), db.CodeReviewPublicationFormalApprovalRepairPendingPrefix),
+					"failure before authenticated verification must preserve the final mutation opportunity")
+				publisher.reconcileErr = nil
+				publisher.reconciliations = nil
+				publisher.unowned = true
+				var pending *RetryableError
+				require.ErrorAs(t, handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job), &pending,
+					"neither a staged nor a prior marker verifies ownership")
+				stillPending, err = f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "read progress after ownership mismatch")
+				require.True(t, strings.HasPrefix(stringPtrValue(stillPending.FailureDetail), db.CodeReviewPublicationFormalApprovalRepairPendingPrefix),
+					"unverified ownership must not claim or mutate the final provider repair")
+				require.Empty(t, publisher.repairs, "unowned provider targets are never repaired")
+				publisher.unowned = false
+				publisher.reconciliations = nil
+			}
 			err = handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
 			require.Len(t, publisher.requests, sends, "the obsolete policy must authorize no further GitHub send")
 			current, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 			require.NoError(t, loadErr, "read the durable publication state")
 			if tt.eligible {
-				require.NoError(t, err, "stop after the final lookup for a still-eligible approval")
-				require.Len(t, publisher.reconciliations, 1, "spend the last lookup on the GitHub receipt")
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "keep bounded eligibility preflight when repair is not authorized")
+				require.Len(t, publisher.reconciliations, 1, "read original receipt without spending the next repair")
+				require.NotEqual(t, db.CodeReviewPublicationFormalApprovalFinalRepair, stringPtrValue(current.FailureDetail), "local eligibility cannot claim a corrective attempt")
 				require.Empty(t, publisher.repairs, "a still-eligible summary cannot be rolled back as superseded")
 				require.Equal(t, models.CodeReviewPublicationUncertain, current.PublicationState, "preserve the provider outcome for operator verification")
+				_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=$3 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment,
+					db.CodeReviewPublicationFormalApprovalRepairPendingPrefix+"1000000000")
+				require.NoError(t, err, "expire the remembered preflight deadline")
+				require.NoError(t, db.NewCodeReviewScheduleStore(pool).RepairMissingWakes(ctx), "sweeper must stop expired prerequisite retries")
+				current, err = f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "reload the terminated preflight")
+				require.Equal(t, db.CodeReviewPublicationFormalApprovalRepairExpired, stringPtrValue(current.FailureDetail), "deadline expiry must preserve proof for an operator")
+				require.NoError(t, handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job), "expired preflight must stop without provider operations")
+				require.Len(t, publisher.reconciliations, 1, "a terminal preflight cannot call the provider repeatedly")
 				return
 			}
 			if tt.partial {
@@ -347,7 +398,11 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 				return
 			}
 			require.NoError(t, err, "supersede the obsolete unsent result")
-			require.Empty(t, publisher.reconciliations, "an unsent review has no receipt to reconcile")
+			if tt.expired {
+				require.Len(t, publisher.reconciliations, 1, "final recovery verifies the receipt before its single repair")
+			} else {
+				require.Empty(t, publisher.reconciliations, "an unsent review has no receipt to reconcile")
+			}
 			require.Equal(t, models.CodeReviewAssessmentSuperseded, current.Status, "retire the unsent result under the old policy")
 			require.Equal(t, []uuid.UUID{f.assessment}, lifecycle.refreshes, "refresh eligible evidence under the new policy")
 		})

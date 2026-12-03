@@ -3,12 +3,14 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,6 +20,11 @@ type partialAssessmentApprovalPublisher struct {
 	repairResult codereviewsvc.SubmitReviewResult
 	repairFound  bool
 	repairErr    error
+}
+
+func (p *partialAssessmentApprovalPublisher) ReconcileAssessmentPublication(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	_, _, err := p.inlineRecoveryPublisher.ReconcileAssessmentPublication(ctx, request)
+	return codereviewsvc.SubmitReviewResult{ID: request.ExistingReviewID}, false, err
 }
 
 func (p *partialAssessmentApprovalPublisher) RepairIncompleteApprovalPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
@@ -138,17 +145,17 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 			if tt.aged {
 				_, err := pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
 				require.NoError(t, err, "age the staged attempt past automatic reconciliation")
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "give final reconciliation a live controller lease")
 				before, err = f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 				require.NoError(t, err, "read the aged proof")
 				paused, err := pauseExpiredCodeReviewPublication(ctx, f.stores, before)
-				require.NoError(t, err, "claim the final bounded repair")
+				require.NoError(t, err, "open bounded repair preflight")
 				require.False(t, paused, "affirmative proof must get one last repair instead of being erased")
 				before, err = f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
-				require.NoError(t, err, "persist the claimed boundary")
-				require.True(t, hasAssessmentFormalApprovalNotAttempted(before), "claiming final repair preserves proof")
-				paused, err = pauseExpiredCodeReviewPublication(ctx, f.stores, before)
-				require.NoError(t, err, "check a second automatic attempt")
-				require.True(t, paused, "the final attempt may only be claimed once")
+				require.NoError(t, err, "load the pending repair preflight")
+				require.True(t, hasAssessmentFormalApprovalNotAttempted(before), "preflight preserves no-approval-send proof")
+				require.True(t, isFinalApprovalRepair(before), "aged proof must not authorize new approval sends")
 			}
 			config := models.DefaultCodeReviewPolicyConfig()
 			config.Enabled = !tt.disable
@@ -160,6 +167,24 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 			}
 			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "load the original review controller")
+			if tt.aged {
+				invoke := func() error {
+					_, _, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, &before,
+						models.CodeReviewDecisionApproved, "Unconfirmed approval", []codereviewsvc.PullRequestFile{}, nil)
+					return err
+				}
+				requireApprovalRepairSurvivesPublicationLockTimeout(t, pool, before, invoke)
+				require.Empty(t, publisher.repairs, "a PR lock failure cannot begin GitHub verification or repair")
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "expire the controller lease before its next wake")
+				require.Error(t, invoke(), "an expired job cannot claim the final repair")
+				require.Empty(t, publisher.reconciliations, "an expired job cannot start the final receipt lookup")
+				afterLease, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "reload the still-available repair")
+				require.Equal(t, before.FailureDetail, afterLease.FailureDetail, "expired lease must preserve the original pending deadline")
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "let a live controller finish the final repair")
+			}
 			result, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, &before,
 				models.CodeReviewDecisionApproved, "Unconfirmed approval", []codereviewsvc.PullRequestFile{}, nil)
 			require.False(t, sent, "reconciliation must never issue a new approval")
@@ -194,4 +219,23 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+func requireApprovalRepairSurvivesPublicationLockTimeout(t *testing.T, pool *pgxpool.Pool, assessment models.CodeReviewAssessment, run func() error) {
+	t.Helper()
+	ctx := t.Context()
+	holder, err := pool.Begin(ctx)
+	require.NoError(t, err, "simulate a preceding status sync holding the PR publication lock")
+	defer func() { _ = holder.Rollback(ctx) }()
+	key := fmt.Sprintf("code_review_status_comment:%s:%s", assessment.OrgID, assessment.PullRequestID)
+	_, err = holder.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
+	require.NoError(t, err, "hold the actual PR publication lock until the worker times out")
+	err = run()
+	require.ErrorIs(t, err, db.ErrCodeReviewPublicationLockBusy, "the competing lock must force bounded retry before GitHub verification")
+	require.NoError(t, holder.Rollback(ctx), "release the competing status sync lock")
+	require.NoError(t, db.NewCodeReviewScheduleStore(pool).RepairMissingWakes(ctx), "repair sweep must preserve an unclaimed final opportunity")
+	current, err := db.NewCodeReviewAssessmentStore(pool).GetByID(ctx, assessment.OrgID, assessment.ID)
+	require.NoError(t, err, "load the assessment after lock timeout and sweep")
+	require.True(t, hasAssessmentFormalApprovalNotAttempted(current), "keep the no-approval-send proof")
+	require.NotEqual(t, db.CodeReviewPublicationFormalApprovalFinalRepair, stringPtrValue(current.FailureDetail), "lock timeout must not claim the final repair")
 }

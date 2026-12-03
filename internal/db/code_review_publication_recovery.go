@@ -2,6 +2,9 @@ package db
 
 import (
 	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +28,7 @@ func (s *CodeReviewAssessmentStore) PauseExpiredPublication(ctx context.Context,
 	 WHERE org_id=$1 AND id=$2 AND generation=$3 AND input_digest=$4
 	 AND status='publishing' AND publication_state='uncertain' AND result_origin IS NOT NULL
 	 AND created_at <= now()-make_interval(secs => $6)
-	 AND COALESCE(failure_detail,'') NOT IN ($7,$8)`, orgID, id, generation, inputDigest, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalFinalRepair)
+	 AND COALESCE(failure_detail,'') <> $7 AND NOT starts_with(COALESCE(failure_detail,''), $8) AND COALESCE(failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'`, orgID, id, generation, inputDigest, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalRepairPendingPrefix)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -35,15 +38,75 @@ const CodeReviewPublicationFormalApprovalNotAttempted = "rolling_summary_pending
 
 const CodeReviewPublicationFormalApprovalFinalRepair = "operator_reconciliation_required: final rolling summary verification claimed; formal approval send not attempted"
 
+// An overdue assessment can retry local prerequisites for this long before
+// one guarded provider repair. The deadline survives supervisor replacement.
+const CodeReviewPublicationFinalRepairPreflightWindow = 15 * time.Minute
+const CodeReviewPublicationFormalApprovalRepairPendingPrefix = "rolling_summary_pending: final verification deadline "
+const CodeReviewPublicationFormalApprovalRepairExpired = "operator_reconciliation_required: rolling summary verification could not start before its deadline; formal approval send not attempted"
+
+// Strictly parse only system-generated Unix seconds. Malformed state expires
+// rather than blocking other rows in a periodic sweep.
+func codeReviewFinalRepairDeadlineSQL(detail, prefix string) string {
+	suffix := "substring(" + detail + " FROM length(" + prefix + "::text)+1)"
+	return "CASE WHEN " + suffix + " ~ '^[0-9]{10,11}$' THEN " + suffix + "::bigint ELSE 0 END"
+}
+
+// PrepareFinalApprovalRepair keeps the bounded local preflight open without
+// claiming the once-only provider repair.
+func (s *CodeReviewAssessmentStore) PrepareFinalApprovalRepair(ctx context.Context, orgID, id uuid.UUID, generation int64, inputDigest string) (bool, error) {
+	var detail string
+	err := s.db.QueryRow(ctx, `UPDATE code_review_revision_assessments SET failure_detail=CASE
+	  WHEN failure_detail=$5 THEN $7::text||extract(epoch FROM clock_timestamp()+make_interval(secs => $8))::bigint
+	  WHEN `+codeReviewFinalRepairDeadlineSQL("failure_detail", "$7")+` <= extract(epoch FROM clock_timestamp()) THEN $6
+	  ELSE failure_detail END
+	 WHERE org_id=$1 AND id=$2 AND generation=$3 AND input_digest=$4 AND status='publishing'
+	 AND publication_state='uncertain' AND (failure_detail=$5 OR starts_with(failure_detail, $7::text))
+	 AND decision='approved' AND publication_receipt IS NULL AND github_review_id IS NULL
+	 RETURNING failure_detail`,
+		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalRepairExpired,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix, CodeReviewPublicationFinalRepairPreflightWindow.Seconds()).Scan(&detail)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return detail != CodeReviewPublicationFormalApprovalRepairExpired && err == nil, err
+}
+
 // ClaimFinalApprovalRepair spends the single final automatic verification
 // attempt without erasing the proof that the formal approval POST never ran.
 func (s *CodeReviewAssessmentStore) ClaimFinalApprovalRepair(ctx context.Context, orgID, id uuid.UUID, generation int64, inputDigest string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=$5
+	 WHERE org_id=$1 AND id=$2 AND generation=$3 AND input_digest=$4 AND status='publishing'
+	 AND publication_state='uncertain' AND starts_with(failure_detail, $6::text)
+	 AND `+codeReviewFinalRepairDeadlineSQL("failure_detail", "$6")+` > extract(epoch FROM clock_timestamp())
+	 AND decision='approved' AND publication_receipt IS NULL AND github_review_id IS NULL`,
+		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalFinalRepair,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix)
+	return tag.RowsAffected() == 1, err
+}
+
+// ReleaseUnstartedFinalApprovalRepair restores only the original preflight
+// deadline when the caller knows it never invoked GitHub's repair operation.
+func (s *CodeReviewAssessmentStore) ReleaseUnstartedFinalApprovalRepair(ctx context.Context, orgID, id uuid.UUID, generation int64, inputDigest, pendingDetail string) error {
 	tag, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=$6
 	 WHERE org_id=$1 AND id=$2 AND generation=$3 AND input_digest=$4 AND status='publishing'
-	 AND publication_state='uncertain' AND failure_detail=$5 AND decision='approved'
-	 AND publication_receipt IS NULL AND github_review_id IS NULL`,
-		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalFinalRepair)
-	return tag.RowsAffected() == 1, err
+	 AND publication_state='uncertain' AND failure_detail=$5
+	 AND starts_with($6::text,$7::text) AND publication_receipt IS NULL AND github_review_id IS NULL`,
+		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalFinalRepair, pendingDetail, CodeReviewPublicationFormalApprovalRepairPendingPrefix)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrCodeReviewAssessmentState
+	}
+	return nil
+}
+
+// CheckFinalApprovalRepairLease verifies the live lease immediately before
+// claiming a provider repair. Use the transaction already holding the job row.
+func (s *CodeReviewAssessmentStore) CheckFinalApprovalRepairLease(ctx context.Context, orgID, jobID, token uuid.UUID) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `SELECT id FROM jobs WHERE org_id=$1 AND id=$2 AND lock_token=$3
+	 AND status='running' AND lease_expires_at > clock_timestamp()`, orgID, jobID, token).Scan(&id)
 }
 
 // RestoreRepairedApprovalPublication clears uncertainty only when a provider

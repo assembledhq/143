@@ -2057,12 +2057,12 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.RepairMissingWakes",
-      "source_sha256": "905632ea2b886d342d199ef5f87ae691863ab1622c105d756676fbc90cef8b55",
+      "source_sha256": "81a2f045f6bab55de4682c75be0b4fec7c66f96b8be34ec0b6d4ba2875b2bacb",
       "operation": "CodeReviewScheduleStore.RepairMissingWakes: indirect lifecycle caller",
       "owner": "CodeReviewScheduleStore in internal/db",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_schedule_assessment.go:CodeReviewScheduleStore.SettleAssessment; rechecks.FailTerminalJob; rechecks.ReconcileDrainedTerminalTurn; no independent authorization proof inferred.",
       "lock": "Observed transaction/lock syntax: s.db.Begin; tx.Commit. This does not establish caller ownership or lock order.",
-      "stale_result": "Observed guard/error branches: candidate.status == \"pending\" || candidate.status == \"running\". These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "Observed guard/error branches: candidate.status == \"pending\" || candidate.status == \"running\". These are syntax observations, not a proven stale-result contract. A pending final verification can recover from lock contention until its stored deadline. After the corrective attempt is claimed or the deadline expires, the sweep retains the unresolved reservation for operator reconciliation.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [

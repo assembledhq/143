@@ -311,8 +311,10 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				// Persist a bounded repair attempt before networking. The current job
 				// may retry transient failures, but the sweeper must not recreate it
 				// forever when the known legacy receipt cannot be verified.
-				if err := stores.CodeReviewAssessments.NoteUncertainPublication(lockCtx, current.OrgID, current.ID, current.Generation, current.InputDigest, db.CodeReviewPublicationLegacyReceiptAttempted); err != nil {
-					return codereviewsvc.SubmitReviewResult{}, false, err
+				if !hasAssessmentFormalApprovalNotAttempted(current) {
+					if err := stores.CodeReviewAssessments.NoteUncertainPublication(lockCtx, current.OrgID, current.ID, current.Generation, current.InputDigest, db.CodeReviewPublicationLegacyReceiptAttempted); err != nil {
+						return codereviewsvc.SubmitReviewResult{}, false, err
+					}
 				}
 				reconciler, ok := services.CodeReviews.(interface {
 					ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
@@ -331,7 +333,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				}
 				return result, true, nil
 			}
-			finalRepair := stringPtrValue(current.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair
+			finalRepair := isFinalApprovalRepair(current)
 			var freshnessErr error
 			if hasAssessmentFormalApprovalNotAttempted(current) {
 				// Revoked policy is sufficient for guarded rollback. Do not
@@ -394,7 +396,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
 			allowRepair := errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)
-			result, found, restored, reconcileErr := reconcileAssessmentPublication(lockCtx, stores, services, current, request, allowRepair)
+			result, found, restored, reconcileErr := reconcileAssessmentPublication(lockCtx, lockDB, stores, services, current, request, allowRepair)
 			if reconcileErr != nil {
 				return codereviewsvc.SubmitReviewResult{}, false, reconcileErr
 			}

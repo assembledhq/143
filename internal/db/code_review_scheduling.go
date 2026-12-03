@@ -273,17 +273,20 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
 	}
 	// Stop automatic reconciliation after a bounded window without releasing
 	// the reservation for an external send whose outcome is still unknown.
-	_, err = s.db.Exec(ctx, `UPDATE code_review_revision_assessments a SET failure_detail=$1
-	 FROM (SELECT org_id,id FROM code_review_revision_assessments
+	_, err = s.db.Exec(ctx, `UPDATE code_review_revision_assessments a SET failure_detail=
+	 CASE WHEN starts_with(expired.failure_detail, $4::text) THEN $5 ELSE $1 END
+	 FROM (SELECT org_id,id,failure_detail FROM code_review_revision_assessments
 	 WHERE status='publishing' AND publication_state='uncertain' AND result_origin IS NOT NULL
 	 AND created_at <= now()-make_interval(secs => $2)
 	 AND COALESCE(failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
 	 AND failure_detail IS DISTINCT FROM $3
+	 AND (NOT starts_with(COALESCE(failure_detail,''), $4::text) OR `+codeReviewFinalRepairDeadlineSQL("failure_detail", "$4")+` <= extract(epoch FROM clock_timestamp()))
 	 ORDER BY created_at,id LIMIT 100) expired
 	 WHERE a.org_id=expired.org_id AND a.id=expired.id
 	 AND a.status='publishing' AND a.publication_state='uncertain'
-	 AND COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
-	 AND a.failure_detail IS DISTINCT FROM $3`, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted)
+	 AND a.failure_detail IS NOT DISTINCT FROM expired.failure_detail`, CodeReviewPublicationOperatorRequired,
+		CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix, CodeReviewPublicationFormalApprovalRepairExpired)
 	if err != nil {
 		return err
 	}
@@ -319,7 +322,7 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  WHERE a.review_scope='full' AND a.status IN ('running','publishing')
  AND ((a.result_origin IS NOT NULL AND (
    COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
-   OR (a.publication_state='uncertain' AND COALESCE(a.failure_detail,'')<>$1
+   OR (a.publication_state='uncertain' AND COALESCE(a.failure_detail,'') NOT IN ($1,$4,$5)
     AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL))))
  OR (a.result_origin IS NULL AND a.status='running' AND a.publication_state='not_started'
    AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
@@ -341,7 +344,10 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  UPDATE code_review_revision_assessments a SET failure_detail=$1 FROM enqueued e
  WHERE a.org_id=e.org_id AND a.session_id::text=e.payload->>'session_id'
  AND a.publication_key=e.payload->>'review_output_key' AND a.publication_state='uncertain'
- AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL)`, CodeReviewPublicationLegacyReceiptAttempted)
+ AND a.failure_detail IS DISTINCT FROM $2 AND NOT starts_with(COALESCE(a.failure_detail,''), $3::text)
+ AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL)`,
+		CodeReviewPublicationLegacyReceiptAttempted, CodeReviewPublicationFormalApprovalNotAttempted,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix, CodeReviewPublicationFormalApprovalFinalRepair, CodeReviewPublicationFormalApprovalRepairExpired)
 	if err != nil {
 		return err
 	}
