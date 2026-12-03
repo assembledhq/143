@@ -28,10 +28,20 @@ func (s *retryCandidateStoreStub) ListRetryCandidates(_ context.Context, orgID u
 	if s.err != nil {
 		return nil, s.err
 	}
-	if len(s.candidates) > filter.Limit {
-		return s.candidates[:filter.Limit], nil
+	candidates := s.candidates
+	if filter.AfterCreatedAt != nil {
+		// Fixtures use distinct timestamps, so created_at alone orders them.
+		candidates = nil
+		for _, candidate := range s.candidates {
+			if candidate.CreatedAt.After(*filter.AfterCreatedAt) {
+				candidates = append(candidates, candidate)
+			}
+		}
 	}
-	return s.candidates, nil
+	if len(candidates) > filter.Limit {
+		return candidates[:filter.Limit], nil
+	}
+	return candidates, nil
 }
 
 type retryCall struct {
@@ -265,6 +275,60 @@ func TestRunBulkRetry(t *testing.T) {
 			require.Equal(t, input.Filter.Limit+1, store.filter.Limit, "selection should read one extra row to detect another page")
 		})
 	}
+}
+
+// TestRunBulkRetry_ResumesAfterTimeBudget proves a page that runs out of time
+// mid-way hands back a cursor that retries exactly the attempts it left.
+func TestRunBulkRetry_ResumesAfterTimeBudget(t *testing.T) {
+	t.Parallel()
+
+	orgID := uuid.New()
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	candidates := make([]models.CodeReviewRetryCandidate, 4)
+	for i := range candidates {
+		candidates[i] = newRetryCandidate(orgID, base.Add(time.Duration(i)*time.Minute), nil)
+	}
+	store := &retryCandidateStoreStub{candidates: candidates}
+	retry := &bulkRetryFuncStub{}
+	// Each deadline check advances the clock 5s, so an 8s budget admits two
+	// retries and stops before the third.
+	steppingClock := func() func() time.Time {
+		elapsed := time.Duration(0)
+		return func() time.Time {
+			now := base.Add(elapsed)
+			elapsed += 5 * time.Second
+			return now
+		}
+	}
+	input := BulkRetryInput{OrgID: orgID, Execute: true, Deadline: base.Add(8 * time.Second),
+		Filter: models.CodeReviewRetryCandidateFilter{Limit: 10}}
+
+	first, err := runBulkRetry(context.Background(), store, retry.retry, input, steppingClock())
+
+	require.NoError(t, err, "first page should succeed")
+	outcomes := make([]BulkRetryOutcome, 0, len(first.Items))
+	for _, item := range first.Items {
+		outcomes = append(outcomes, item.Outcome)
+	}
+	require.Equal(t, []BulkRetryOutcome{BulkRetryOutcomeStarted, BulkRetryOutcomeStarted, BulkRetryOutcomeNotAttempted, BulkRetryOutcomeNotAttempted}, outcomes,
+		"the page should retry until the budget runs out and leave the rest unattempted")
+	require.Equal(t, BulkRetryStopTimeBudget, first.StopReason, "the page should explain that it ran out of time")
+	require.False(t, first.Done, "a page that ran out of time is not done")
+	require.Equal(t, &BulkRetryCursor{CreatedAt: candidates[1].CreatedAt, MetadataID: candidates[1].ID}, first.Next,
+		"the cursor should follow the last retried attempt")
+
+	input.Filter.AfterCreatedAt, input.Filter.AfterID = &first.Next.CreatedAt, &first.Next.MetadataID
+	input.Deadline = base.Add(time.Hour)
+	second, err := runBulkRetry(context.Background(), store, retry.retry, input, steppingClock())
+
+	require.NoError(t, err, "resumed page should succeed")
+	require.True(t, second.Done, "the resumed page should finish the selection")
+	retried := make([]uuid.UUID, 0, len(retry.calls))
+	for _, call := range retry.calls {
+		retried = append(retried, call.SessionID)
+	}
+	require.Equal(t, []uuid.UUID{candidates[0].SessionID, candidates[1].SessionID, candidates[2].SessionID, candidates[3].SessionID}, retried,
+		"resuming should retry each attempt exactly once, in order")
 }
 
 func TestRunBulkRetry_RejectsInvalidInput(t *testing.T) {

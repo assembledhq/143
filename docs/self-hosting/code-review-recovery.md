@@ -225,22 +225,36 @@ Each item reports the PR, session, failure code and reason, and an `outcome`. A 
 
 Each call handles one page. Retries run one at a time, and the page stops starting new ones after about 8 seconds, so the response comes back within the API's write timeout. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
 
-From the browser console on the 143 app, signed in as an org admin:
+From the browser console on the 143 app, signed in as an org admin of the affected org:
 
 ```js
+const API = ''; // the API origin, if it differs from the app's
 const body = { created_after: '2026-01-01T00:00:00Z', created_before: '2026-01-01T12:00:00Z', execute: false };
-for (let cursor = null, done = false; !done; ) {
-  const res = await fetch('/api/v1/code-reviews/bulk-retry', { method: 'POST', credentials: 'include',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, cursor }) });
+let cursor = null; // set to a saved next_cursor to resume
+const csrf = decodeURIComponent((document.cookie.split('; ').find((c) => c.startsWith('csrf_token=')) ?? '').slice(11));
+const org = sessionStorage.getItem('active_org_id');
+for (;;) {
+  const res = await fetch(`${API}/api/v1/code-reviews/bulk-retry`, {
+    method: 'POST', credentials: 'include', body: JSON.stringify({ ...body, cursor }),
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, ...(org ? { 'X-Active-Org-ID': org } : {}) },
+  });
+  if (!res.ok) { console.error(res.status, await res.text(), 'resume cursor:', cursor); break; }
   const { data } = await res.json();
   console.table(data.items.map(({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code }) =>
     ({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code })));
-  if (data.stop_reason) { console.warn('stopped:', data.stop_reason); break; }
-  ({ next_cursor: cursor, done } = data);
+  if (data.done) break;
+  if (data.stop_reason && data.stop_reason !== 'time_budget') {
+    console.warn('stopped:', data.stop_reason, 'Retry-After:', res.headers.get('Retry-After'), 'resume cursor:', data.next_cursor);
+    break;
+  }
+  if (data.stop_reason && data.next_cursor === cursor) { console.warn('no progress; resume cursor:', cursor); break; }
+  cursor = data.next_cursor;
 }
 ```
 
-Review the dry run, then set `execute: true` and run it again. After a `stop_reason`, wait for capacity or the rate limit to clear, then resume from the last `next_cursor`.
+Review the dry run, then set `execute: true` and run it again. The loop continues through `time_budget` pages on its own. After any other `stop_reason`, wait for capacity or the rate limit to clear, set `cursor` to the printed resume cursor, and run it again.
+
+An `error` item with `retry.session_id` set created a replacement attempt that then failed to dispatch. That replacement usually falls outside the window, so retry it individually from its review.
 
 ### Automatic recovery of ended full-review sessions
 
