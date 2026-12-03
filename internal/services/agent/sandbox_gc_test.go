@@ -58,11 +58,24 @@ type fakeSandboxGCStore struct {
 	reviewFinalize     map[string]bool
 	staleFinalize      map[string]bool
 	staleErr           error
+	terminalFinalize   map[string]bool
+	terminalErr        error
 
 	mu              sync.Mutex
 	finalized       []string
 	finalOrgID      []uuid.UUID
 	reviewFinalized []string
+	terminalChecked []string
+}
+
+func (f *fakeSandboxGCStore) FinalizeAbandonedTerminalSessionContainer(_ context.Context, _ uuid.UUID, _ uuid.UUID, expectedContainerID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminalChecked = append(f.terminalChecked, expectedContainerID)
+	if f.terminalErr != nil {
+		return false, f.terminalErr
+	}
+	return f.terminalFinalize[expectedContainerID], nil
 }
 
 func (f *fakeSandboxGCStore) FinalizeStaleTerminalCodeReviewContainer(_ context.Context, _ uuid.UUID, _ uuid.UUID, expectedContainerID string) (bool, error) {
@@ -309,6 +322,77 @@ func TestSandboxGC_ReapOnceKeepsReferencedContainerUntilHardMaxAge(t *testing.T)
 	require.Empty(t, provider.destroyedIDs(), "sandbox GC should not destroy referenced containers below the hard max age")
 	require.Empty(t, store.finalizedIDs(), "sandbox GC should not touch DB ownership for referenced containers below the hard max age")
 	require.Empty(t, store.reviewFinalized, "ordinary referenced containers should skip the review-only finalizer")
+}
+
+// TestSandboxGC_ReclaimsAbandonedTerminalSessionContainer proves a referenced
+// sandbox whose terminal session's teardown never destroyed it is reclaimed
+// after the pass's grace through the database CAS, rather than surviving until
+// the hard age limit, and that anything the CAS refuses is left alone.
+func TestSandboxGC_ReclaimsAbandonedTerminalSessionContainer(t *testing.T) {
+	t.Parallel()
+	casErr := errors.New("db down")
+	tests := []struct {
+		name          string
+		age           time.Duration
+		review        bool
+		finalized     bool
+		finalizeErr   error
+		capacity      bool
+		extra         int
+		wantChecked   []string
+		wantDestroyed []string
+	}{
+		{name: "terminal unheld session past grace is cleared then destroyed", age: 2 * time.Hour, finalized: true, wantChecked: []string{"leaked"}, wantDestroyed: []string{"leaked"}},
+		{name: "a session the CAS refuses keeps its container", age: 2 * time.Hour, finalized: false, wantChecked: []string{"leaked"}},
+		{name: "a container younger than the grace is not checked", age: 10 * time.Minute, finalized: true},
+		{name: "a finalize error keeps the container and the pass going", age: 2 * time.Hour, finalized: true, finalizeErr: casErr, wantChecked: []string{"leaked"}},
+		{name: "review containers use the review finalizers instead", age: 2 * time.Hour, review: true, finalized: true},
+		{name: "capacity pressure honours its destroy budget", age: 2 * time.Hour, finalized: true, capacity: true, extra: 2, wantChecked: []string{"leaked", "leaked-1"}, wantDestroyed: []string{"leaked", "leaked-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+			ids := []string{"leaked"}
+			for i := 1; i <= tt.extra; i++ {
+				ids = append(ids, "leaked-"+string(rune('0'+i)))
+			}
+			provider := &fakeSandboxGCProvider{}
+			finalize := map[string]bool{}
+			for _, id := range ids {
+				provider.containers = append(provider.containers, agent.ManagedSandboxContainer{
+					ID: id, OrgID: uuid.NewString(), SessionID: uuid.NewString(),
+					CreatedAt: now.Add(-tt.age), Purpose: "agent_run",
+				})
+				finalize[id] = tt.finalized
+			}
+			store := &fakeSandboxGCStore{references: ids, terminalFinalize: finalize, terminalErr: tt.finalizeErr}
+			if tt.review {
+				store.reviewReferences = ids
+			}
+			gc := agent.NewSandboxGC(provider, store, &fakeSandboxGCUsageCloser{}, agent.SandboxGCConfig{
+				UnreferencedGracePeriod: 30 * time.Minute,
+				PressureGracePeriod:     2 * time.Minute,
+				PressureMaxDestroy:      2,
+				HardMaxAge:              24 * time.Hour,
+			}, zerolog.Nop())
+
+			var err error
+			if tt.capacity {
+				err = gc.ReapForCapacity(context.Background(), now)
+			} else {
+				err = gc.ReapOnce(context.Background(), now)
+			}
+			require.NoError(t, err, "a GC pass completes whatever the CAS answers")
+			require.Equal(t, tt.wantChecked, store.terminalChecked, "containers offered to the terminal-session CAS")
+			if tt.wantDestroyed == nil {
+				require.Empty(t, provider.destroyedIDs(), "nothing the CAS did not clear is destroyed")
+			} else {
+				require.Equal(t, tt.wantDestroyed, provider.destroyedIDs(), "only CAS-cleared containers are destroyed")
+			}
+			require.Empty(t, store.finalizedIDs(), "the hard-age finalizer is not used below the hard age limit")
+		})
+	}
 }
 
 func TestSandboxGC_ReapOnceCleansTerminalCodeReviewContainer(t *testing.T) {

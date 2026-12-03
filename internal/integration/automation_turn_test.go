@@ -419,3 +419,155 @@ func TestAutomationTurn_DispatchRestrictsCapabilitySnapshot(t *testing.T) {
 	require.Equal(t, models.AutomationRunContinuationContinued, second.ContinuationMode, "the second run continues")
 	expect(t, second.SessionID)
 }
+
+// TestAutomationTurn_EndedAttemptReleasesItsOwnSandbox reproduces a turn that
+// wrote its failed result, then lost its job lease to the renewal check that
+// terminalizes jobs of terminal sessions, before its deferred teardown ran.
+// The lease-fenced release refuses; the marker-fenced release still frees the
+// attempt's own hold so the container can be destroyed, while refusing any
+// attempt that did not end or whose run moved on.
+func TestAutomationTurn_EndedAttemptReleasesItsOwnSandbox(t *testing.T) {
+	h := newTurnHarness(t)
+	ctx := context.Background()
+	sessionID := h.outcome.SessionID
+	container := "sandbox-" + uuid.NewString()
+	_, err := h.pool.Exec(ctx, `UPDATE sessions SET container_id = $2, turn_holding_container = TRUE WHERE id = $1`, sessionID, container)
+	require.NoError(t, err, "the attempt holds its sandbox")
+
+	owned, _, _, err := h.store.ReleaseEndedTurnHold(ctx, h.orgID, sessionID, h.run.ID, h.lockToken)
+	require.NoError(t, err, "release before the marker")
+	require.False(t, owned, "an attempt that has not written its result cannot use the marker fence")
+
+	marker := &models.AutomationRunResult{
+		RunID: h.run.ID, OrgID: h.orgID, Attempt: h.run.Attempt, AttemptLockToken: h.lockToken,
+		ThreadID: *h.run.ThreadID, TurnNumber: *h.run.TurnNumber, Outcome: models.AutomationRunResultAgentFailed,
+	}
+	err = h.store.EndAttempt(ctx, func(ctx context.Context, tx pgx.Tx, sessions agent.SessionStore) error {
+		written, err := h.store.WriteResult(ctx, tx, h.orgID, h.jobID, marker)
+		if err != nil {
+			return err
+		}
+		require.True(t, written, "the lease holder writes its marker")
+		return sessions.UpdateResult(ctx, h.orgID, sessionID, models.SessionStatusFailed, &models.SessionResult{})
+	})
+	require.NoError(t, err, "the failed attempt ends")
+
+	// The executor's lease renewal sees the terminal session and fails the job.
+	_, err = h.pool.Exec(ctx, `UPDATE jobs SET status = 'failed', lock_token = NULL, lease_expires_at = NULL WHERE id = $1`, h.jobID)
+	require.NoError(t, err, "terminalize the job as the renewal check does")
+
+	owned, _, _, err = h.store.ReleaseTurnHold(ctx, h.orgID, sessionID, h.run.ID, h.lockToken)
+	require.NoError(t, err, "lease-fenced release")
+	require.False(t, owned, "the lease fence refuses an attempt whose job is gone")
+	require.True(t, h.session(t).TurnHoldingContainer, "the refused release leaves the hold")
+
+	owned, _, _, err = h.store.ReleaseEndedTurnHold(ctx, h.orgID, sessionID, h.run.ID, uuid.New())
+	require.NoError(t, err, "marker-fenced release with another token")
+	require.False(t, owned, "another attempt's token cannot release this hold")
+
+	owned, destroyNow, released, err := h.store.ReleaseEndedTurnHold(ctx, h.orgID, sessionID, h.run.ID, h.lockToken)
+	require.NoError(t, err, "marker-fenced release")
+	require.True(t, owned, "the ended attempt still owns its hold")
+	require.True(t, destroyNow, "nothing else holds the sandbox")
+	require.Equal(t, container, released, "the release names the attempt's container")
+	require.False(t, h.session(t).TurnHoldingContainer, "the hold is released")
+
+	cleared, err := h.sessions.FinalizeContainerDestroy(ctx, h.orgID, sessionID, container)
+	require.NoError(t, err, "finalize destroy")
+	require.True(t, cleared, "the teardown now owns the destroy")
+	require.Nil(t, h.session(t).ContainerID, "the container reference is cleared before the destroy")
+}
+
+// TestAutomationTurn_EndedAttemptFenceRefusesAMovedRun proves the marker
+// fence refuses once a newer attempt claimed the run or the run completed.
+func TestAutomationTurn_EndedAttemptFenceRefusesAMovedRun(t *testing.T) {
+	tests := []struct {
+		name string
+		move string
+	}{
+		{name: "a newer attempt claimed the run", move: `UPDATE automation_runs SET attempt_lock_token = gen_random_uuid() WHERE id = $1`},
+		{name: "the run was completed", move: `UPDATE automation_runs SET dispatch_state = 'done' WHERE id = $1`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTurnHarness(t)
+			ctx := context.Background()
+			sessionID := h.outcome.SessionID
+			_, err := h.pool.Exec(ctx, `UPDATE sessions SET container_id = 'sandbox-held', turn_holding_container = TRUE WHERE id = $1`, sessionID)
+			require.NoError(t, err, "the session's sandbox is held")
+			marker := &models.AutomationRunResult{
+				RunID: h.run.ID, OrgID: h.orgID, Attempt: h.run.Attempt, AttemptLockToken: h.lockToken,
+				ThreadID: *h.run.ThreadID, TurnNumber: *h.run.TurnNumber, Outcome: models.AutomationRunResultAgentFailed,
+			}
+			err = h.store.EndAttempt(ctx, func(ctx context.Context, tx pgx.Tx, _ agent.SessionStore) error {
+				_, err := h.store.WriteResult(ctx, tx, h.orgID, h.jobID, marker)
+				return err
+			})
+			require.NoError(t, err, "write the marker")
+			_, err = h.pool.Exec(ctx, tt.move, h.run.ID)
+			require.NoError(t, err, "move the run on")
+
+			owned, _, _, err := h.store.ReleaseEndedTurnHold(ctx, h.orgID, sessionID, h.run.ID, h.lockToken)
+			require.NoError(t, err, "marker-fenced release")
+			require.False(t, owned, "the fence refuses a run that moved on")
+			require.True(t, h.session(t).TurnHoldingContainer, "the hold now belongs to whoever moved the run")
+		})
+	}
+}
+
+// TestAutomationTurn_GCReclaimsAbandonedTerminalSessionContainer proves the
+// sandbox GC's CAS clears a terminal, unheld session's container only once no
+// owner remains, against the real schema.
+func TestAutomationTurn_GCReclaimsAbandonedTerminalSessionContainer(t *testing.T) {
+	tests := []struct {
+		name        string
+		setup       string
+		wantCleared bool
+	}{
+		{name: "a terminal unheld quiet session is reclaimed", wantCleared: true},
+		{name: "an executing automation run keeps it", setup: `UPDATE automation_runs SET dispatch_state = 'executing' WHERE session_id = $1`},
+		{name: "a turn hold keeps it", setup: `UPDATE sessions SET turn_holding_container = TRUE WHERE id = $1`},
+		{name: "a non-terminal session keeps it", setup: `UPDATE sessions SET status = 'idle' WHERE id = $1`},
+		{name: "recent activity keeps it", setup: `UPDATE sessions SET last_activity_at = now() WHERE id = $1`},
+		{name: "a queued recovery keeps it", setup: `UPDATE sessions SET recovery_state = 'queued' WHERE id = $1`},
+		{name: "a running thread keeps it", setup: `UPDATE session_threads SET status = 'running' WHERE session_id = $1`},
+		{name: "a pending agent job keeps it", setup: `INSERT INTO jobs (org_id, queue, job_type, payload, status) SELECT org_id, 'default', 'continue_session', jsonb_build_object('session_id', id::text), 'pending' FROM sessions WHERE id = $1`},
+		{name: "a code review session uses the review finalizers", setup: `UPDATE sessions SET origin = 'code_review' WHERE id = $1`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTurnHarness(t)
+			ctx := context.Background()
+			sessionID := h.outcome.SessionID
+			container := "sandbox-" + uuid.NewString()
+			_, err := h.pool.Exec(ctx, `UPDATE automation_runs SET dispatch_state = 'done' WHERE id = $1`, h.run.ID)
+			require.NoError(t, err, "the turn's run completed")
+			_, err = h.pool.Exec(ctx, `UPDATE jobs SET status = 'failed', lock_token = NULL WHERE id = $1`, h.jobID)
+			require.NoError(t, err, "the turn's job is gone")
+			_, err = h.pool.Exec(ctx, `UPDATE session_threads SET status = 'failed' WHERE session_id = $1`, sessionID)
+			require.NoError(t, err, "the turn's thread is terminal")
+			_, err = h.pool.Exec(ctx, `UPDATE sessions SET status = 'failed', container_id = $2, turn_holding_container = FALSE, last_activity_at = now() - interval '1 hour' WHERE id = $1`, sessionID, container)
+			require.NoError(t, err, "the teardown left the container referenced")
+			if tt.setup != "" {
+				_, err = h.pool.Exec(ctx, tt.setup, sessionID)
+				require.NoError(t, err, "install the owner under test")
+			}
+
+			cleared, err := h.sessions.FinalizeAbandonedTerminalSessionContainer(ctx, h.orgID, sessionID, "another-container")
+			require.NoError(t, err, "CAS with another container id")
+			require.False(t, cleared, "the CAS only clears the expected container")
+			cleared, err = h.sessions.FinalizeAbandonedTerminalSessionContainer(ctx, uuid.New(), sessionID, container)
+			require.NoError(t, err, "CAS under another org")
+			require.False(t, cleared, "the CAS is scoped to the session's org")
+
+			cleared, err = h.sessions.FinalizeAbandonedTerminalSessionContainer(ctx, h.orgID, sessionID, container)
+			require.NoError(t, err, "CAS")
+			require.Equal(t, tt.wantCleared, cleared, "whether the GC owns the destroy")
+			if tt.wantCleared {
+				require.Nil(t, h.session(t).ContainerID, "the reference is cleared before the destroy")
+			} else {
+				require.Equal(t, container, *h.session(t).ContainerID, "the reference is kept for its owner")
+			}
+		})
+	}
+}

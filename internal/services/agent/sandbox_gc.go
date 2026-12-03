@@ -56,6 +56,13 @@ type idleCodeReviewContainerFinalizer interface {
 	FinalizeIdleCodeReviewContainer(ctx context.Context, orgID, sessionID uuid.UUID, expectedContainerID string) (bool, error)
 }
 
+// abandonedTerminalSessionContainerFinalizer CAS-clears the reference of a
+// terminal, unheld, non-review session's container so GC can reclaim a
+// sandbox whose turn ended without destroying it.
+type abandonedTerminalSessionContainerFinalizer interface {
+	FinalizeAbandonedTerminalSessionContainer(ctx context.Context, orgID, sessionID uuid.UUID, expectedContainerID string) (bool, error)
+}
+
 type staleTerminalCodeReviewContainerFinalizer interface {
 	FinalizeStaleTerminalCodeReviewContainer(ctx context.Context, orgID, sessionID uuid.UUID, expectedContainerID string) (bool, error)
 }
@@ -248,6 +255,28 @@ func (g *SandboxGC) reapOnce(ctx context.Context, now time.Time, unreferencedGra
 					if cleared {
 						destroyAttempts++
 						if g.destroyContainer(ctx, c, now, "sandbox_gc_stale_terminal_code_review") {
+							destroyedExpired++
+						}
+						continue
+					}
+				}
+			}
+		}
+		// A terminal session's sandbox whose teardown never destroyed it (a
+		// fenced-out release, a worker that died after the result) is still
+		// referenced, so the unreferenced pass cannot see it. Reclaim it after
+		// the pass's grace instead of waiting for the hard age limit; the CAS
+		// refuses any session something still uses.
+		if _, isReview := reviewRefSet[c.ID]; !isReview && age >= unreferencedGrace && (maxDestroyAttempts == 0 || destroyAttempts < maxDestroyAttempts) {
+			if finalizer, ok := g.store.(abandonedTerminalSessionContainerFinalizer); ok {
+				orgID, sessionID, parseErr := parseManagedSandboxIDs(c)
+				if parseErr == nil {
+					cleared, finalizeErr := finalizer.FinalizeAbandonedTerminalSessionContainer(ctx, orgID, sessionID, c.ID)
+					if finalizeErr != nil {
+						g.logger.Warn().Err(finalizeErr).Str("container_id", c.ID).Str("session_id", c.SessionID).Msg("sandbox GC: failed to reconcile abandoned terminal session container")
+					} else if cleared {
+						destroyAttempts++
+						if g.destroyContainer(ctx, c, now, "sandbox_gc_abandoned_terminal_session") {
 							destroyedExpired++
 						}
 						continue
