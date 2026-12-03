@@ -86,6 +86,7 @@ type Service struct {
 	triggers          GitHubTriggerStore
 	pullRequests      PullRequestStore
 	pullRequestSyncer PullRequestSyncer
+	retryCandidates   RetryCandidateStore
 	threadCanceller   ReviewThreadCanceller
 	logger            zerolog.Logger
 	cfg               Config

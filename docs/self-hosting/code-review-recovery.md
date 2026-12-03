@@ -207,6 +207,55 @@ For each affected PR, check the latest review attempt, current head SHA, saved r
 
 Do not manually reset job or assessment rows to bypass publication fencing or deduplication.
 
+### Retry failed reviews in bulk
+
+After an outage that failed many reviews (for example, a network or capacity outage that made reviewers time out), an org admin can retry them from one place: `POST /api/v1/code-reviews/bulk-retry`. Run it once the infrastructure is stable. It takes the latest failed attempt per pull request in a time window. A row is retried only when it is a retryable failure with no newer attempt or approval, on an open pull request whose head has not changed. Each retry goes through the same service checks and audit event (`code_review.retried`, with `"bulk": true`) as the per-review Retry action.
+
+| Field | Meaning |
+| --- | --- |
+| `org_id` | Required. The organization being recovered; it must match the request's active organization on every page, or the call is refused with `ORG_MISMATCH` before anything is selected. |
+| `created_after`, `created_before` | Required RFC 3339 bounds on the failed attempt's creation time; at most 31 days, and the end cannot be in the future. End the window when the outage ended, so reviews that fail again after a retry are not picked up. |
+| `status_codes` | Optional failure codes, such as `reviewer_failed` or `worker_failed`. |
+| `reason_contains` | Optional case-insensitive substring of the failure reason or status message. |
+| `trigger_source` | Optional, such as `auto_policy` or `team_reviewer`. |
+| `limit` | Page size, 1–50 (default 25). |
+| `execute` | `false` (default) is a dry run that writes nothing. |
+| `cursor` | The previous response's `next_cursor`. |
+
+Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, or `pull_request_closed`. `head_changed` and `pull_request_closed` are predicted from 143's pull request mirror, so an execute page still attempts those rows and lets the retry refresh from GitHub and decide. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
+
+Each call handles one page. Retries run one at a time. The page stops starting new ones after about 8 seconds and cancels unfinished work at 12 seconds, so the response comes back within the API's write timeout. A cancelled row stays on the next page. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
+
+From the browser console on the 143 app, signed in as an org admin of the affected org. The request goes through the app's same-origin `/api` proxy, so no CORS setup is needed. Set `ORG` once and keep it for the dry run, the execute run, and any resume:
+
+```js
+const ORG = '00000000-0000-0000-0000-000000000000'; // the organization to recover
+const body = { org_id: ORG, created_after: '2026-01-01T00:00:00Z', created_before: '2026-01-01T12:00:00Z', execute: false };
+let cursor = null; // set to a saved next_cursor to resume
+const csrf = decodeURIComponent((document.cookie.split('; ').find((c) => c.startsWith('csrf_token=')) ?? '').slice(11));
+for (;;) {
+  const res = await fetch('/api/v1/code-reviews/bulk-retry', {
+    method: 'POST', credentials: 'include', body: JSON.stringify({ ...body, cursor }),
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'X-Active-Org-ID': ORG },
+  });
+  if (!res.ok) { console.error(res.status, await res.text(), 'resume cursor:', cursor); break; }
+  const { data } = await res.json();
+  console.table(data.items.map(({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code }) =>
+    ({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code })));
+  if (data.done) break;
+  if (data.stop_reason && data.stop_reason !== 'time_budget') {
+    console.warn('stopped:', data.stop_reason, 'Retry-After:', res.headers.get('Retry-After'), 'resume cursor:', data.next_cursor);
+    break;
+  }
+  if (data.stop_reason && data.next_cursor === cursor) { console.warn('no progress; resume cursor:', cursor); break; }
+  cursor = data.next_cursor;
+}
+```
+
+Review the dry run, then set `execute: true` and run it again. The loop continues through `time_budget` pages on its own. After any other `stop_reason`, wait for capacity or the rate limit to clear, set `cursor` to the printed resume cursor, and run it again.
+
+An `error` item with `retry.session_id` set created a replacement attempt that then failed to dispatch. That replacement usually falls outside the window, so retry it individually from its review.
+
 ### Automatic recovery of ended full-review sessions
 
 A terminal session does not by itself mean its code review finished. The review

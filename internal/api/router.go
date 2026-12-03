@@ -424,6 +424,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 	codeReviewSvc.SetGitHubTriggerStore(codeReviewStore)
 	if prService != nil {
 		codeReviewSvc.SetRetryDependencies(pullRequestStore, prService)
+		codeReviewSvc.SetRetryCandidateStore(codeReviewStore)
 		codeReviewSvc.SetScheduling(db.NewCodeReviewScheduleStore(pool), prService)
 		codeReviewSvc.SetSandboxAdmission()
 		codeReviewSvc.SetSchedulingStreams(codeReviewStreams)
@@ -473,6 +474,11 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 	codeReviewHandler.SetReviewHistoryCapability(cfg.CodeReviewHistoryEnabled)
 	codeReviewHandler.SetAssessments(db.NewCodeReviewAssessmentStore(pool), db.NewCodeReviewRecheckStore(pool), pullRequestStore)
 	codeReviewHandler.SetRetryService(codeReviewSvc)
+	if prService != nil {
+		// Bulk retry needs the candidate store and retry dependencies, which
+		// are wired only with GitHub integration; otherwise the handler 503s.
+		codeReviewHandler.SetBulkRetryService(codeReviewSvc)
+	}
 	codeReviewHandler.SetAuditEmitter(auditEmitter)
 	codeReviewHandler.SetPolicyHistoryService(codereviewsvc.NewPolicyHistoryService(codeReviewStore, auditLogStore, logger))
 	codeReviewHandler.SetGitHubTriggerSetupService(codeReviewTriggerSetupSvc)
@@ -1824,6 +1830,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Patch("/api/v1/code-review-policies", codeReviewHandler.PatchPolicy)
 				r.Post("/api/v1/code-review-github-trigger/setup", codeReviewHandler.SetupGitHubTrigger)
 				r.Delete("/api/v1/code-review-github-trigger", codeReviewHandler.DeleteGitHubTrigger)
+				r.Post("/api/v1/code-reviews/bulk-retry", codeReviewHandler.BulkRetry)
 				r.Post("/api/v1/code-reviews/{id}/agent-results", codeReviewHandler.CreateAgentResult)
 				r.Post("/api/v1/code-reviews/{id}/findings", codeReviewHandler.CreateFinding)
 				r.Get("/api/v1/code-review-disputes", codeReviewHandler.ListDisputeQueue)
