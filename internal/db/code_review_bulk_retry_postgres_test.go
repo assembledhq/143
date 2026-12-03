@@ -69,6 +69,9 @@ func newBulkRetryPostgres(t *testing.T) (*pgx.Conn, bulkRetryFixture) {
 		CREATE TABLE pull_request_health_current (
 			org_id uuid NOT NULL, pull_request_id uuid NOT NULL, head_sha text NOT NULL
 		);
+		CREATE TABLE code_review_policies (
+			org_id uuid NOT NULL, repository_id uuid, enabled boolean NOT NULL, active boolean NOT NULL
+		);
 		CREATE TABLE code_review_revision_assessments (
 			org_id uuid NOT NULL, pull_request_id uuid NOT NULL, status text NOT NULL,
 			decision text, publication_state text, github_review_id bigint
@@ -251,6 +254,54 @@ func TestCodeReviewStore_ListRetryCandidatesPostgres(t *testing.T) {
 				})
 			}
 			require.Equal(t, tt.expected(fixture), actual, "candidate selection should return the expected attempts in failure order")
+		})
+	}
+}
+
+func TestCodeReviewStore_ListRetryCandidatesEffectivePolicyPostgres(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		orgEnabled   *bool
+		repoEnabled  *bool
+		wantDisabled bool
+	}{
+		{name: "default is enabled"},
+		{name: "inherits disabled organization", orgEnabled: new(false), wantDisabled: true},
+		{name: "inherits enabled organization", orgEnabled: new(true)},
+		{name: "repository enables disabled organization", orgEnabled: new(false), repoEnabled: new(true)},
+		{name: "repository disables enabled organization", orgEnabled: new(true), repoEnabled: new(false), wantDisabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, fixture := newBulkRetryPostgres(t)
+			ctx := t.Context()
+			var repoID uuid.UUID
+			err := conn.QueryRow(ctx, `SELECT repository_id FROM code_review_session_metadata WHERE org_id = $1 AND session_id = $2`,
+				fixture.orgID, fixture.eligible).Scan(&repoID)
+			require.NoError(t, err, "find the repository associated with the candidate")
+			_, err = conn.Exec(ctx, `
+				INSERT INTO code_review_policies (org_id, repository_id, enabled, active)
+				VALUES ($1, $2, false, false), ($3, $2, false, true)`, fixture.orgID, repoID, uuid.New())
+			require.NoError(t, err, "insert an inactive repository policy and another tenant's policy")
+			_, err = conn.Exec(ctx, `
+				INSERT INTO code_review_policies (org_id, repository_id, enabled, active)
+				SELECT $1::uuid, NULL, $2::boolean, true WHERE $2::boolean IS NOT NULL
+				UNION ALL
+				SELECT $1::uuid, $3::uuid, $4::boolean, true WHERE $4::boolean IS NOT NULL`,
+				fixture.orgID, tt.orgEnabled, repoID, tt.repoEnabled)
+			require.NoError(t, err, "insert the current policy configuration")
+
+			candidates, err := NewCodeReviewStore(conn).ListRetryCandidates(ctx, fixture.orgID, models.CodeReviewRetryCandidateFilter{
+				CreatedAfter: fixture.windowStart, CreatedBefore: fixture.windowEnd, Limit: 1,
+			})
+			require.NoError(t, err, "candidate selection should resolve the policy")
+			require.Len(t, candidates, 1, "selection should return the first failed review")
+			require.Equal(t, fixture.eligible, candidates[0].SessionID, "selection should return the candidate with the chosen repository")
+			require.Equal(t, tt.wantDisabled, candidates[0].PolicyDisabled, "selection should resolve enablement from the active scopes")
 		})
 	}
 }

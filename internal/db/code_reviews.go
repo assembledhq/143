@@ -1450,6 +1450,17 @@ const codeReviewUnpublishedTerminalSQL = `(m.status IN ('failed','cancelled') AN
 const codeReviewCurrentDecision = `(CASE WHEN ` + codeReviewUnpublishedTerminalSQL + ` THEN NULL ELSE COALESCE(ca.decision,m.decision) END)`
 const codeReviewCurrentAcceptable = `(CASE WHEN ` + codeReviewUnpublishedTerminalSQL + ` THEN NULL ELSE COALESCE(ca.acceptable,m.acceptable) END)`
 
+// codeReviewEffectivePolicyEnabledSQL resolves enablement for metadata aliased m.
+const codeReviewEffectivePolicyEnabledSQL = `COALESCE((
+	SELECT policy.enabled
+	FROM code_review_policies policy
+	WHERE policy.org_id = m.org_id
+	  AND (policy.repository_id = m.repository_id OR policy.repository_id IS NULL)
+	  AND policy.active = true
+	ORDER BY (policy.repository_id IS NULL)
+	LIMIT 1
+), true)`
+
 const codeReviewListItemSelect = `
 			SELECT m.id, m.org_id, m.session_id, m.repository_id, m.pull_request_id,
 			       (CASE WHEN ca.decision IS NOT NULL THEN ca.policy_id ELSE m.policy_id END) AS policy_id,
@@ -1482,15 +1493,7 @@ const codeReviewListItemSelect = `
 			                 AND approved.decision = 'approved'
 			                 AND approved.github_review_id IS NOT NULL
 			           )
-			           AND COALESCE((
-			               SELECT policy.enabled
-			               FROM code_review_policies policy
-			               WHERE policy.org_id = m.org_id
-			                 AND (policy.repository_id = m.repository_id OR policy.repository_id IS NULL)
-			                 AND policy.active = true
-			               ORDER BY (policy.repository_id IS NULL)
-			               LIMIT 1
-			           ), true)
+			           AND ` + codeReviewEffectivePolicyEnabledSQL + `
 			       ) AS retry_eligible,
 			       s.title AS session_title, r.full_name AS repository_name, pr.github_repo, pr.github_pr_number,
 			       pr.github_pr_url, pr.title AS pull_request_title,
