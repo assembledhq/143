@@ -221,6 +221,7 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 		"SYSCTL_FILE="+filepath.Join(root, "etc", "sysctl.d", "90-143-bridge-netfilter.conf"),
 		"NETPOLICY_STATE_DIR="+filepath.Join(root, "run"),
 		"FIREWALL_STATE_DIR="+filepath.Join(root, "etc", "143", "sandbox-firewall"),
+		"FIREWALL_LOCK_FILE="+filepath.Join(root, "sandbox-firewall.lock"),
 	)
 	return f
 }
@@ -842,7 +843,13 @@ func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
 		require.Contains(t, out, "Verified sandbox isolation (143-sandbox, br-aaaaaaaaaaaa).", "verify should name the bridge it checked")
 		f.setChain("v4", "FORWARD", "-j ts-forward", "-j DOCKER-USER")
 		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
-		require.NoError(t, err, "an unrelated chain ahead of DOCKER-USER (tailscale) should not fail verification: %s", out)
+		require.Error(t, err, "any other chain ahead of DOCKER-USER could accept bridge traffic first, so verify must fail: %s", out)
+		require.Contains(t, out, "FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic: -j ts-forward", "verify should name the rule")
+		out, err = f.run("sandbox-firewall.sh", nil, sandboxNet)
+		require.NoError(t, err, "re-apply should move DOCKER-USER ahead of other chains: %s", out)
+		require.Equal(t, []string{"-j DOCKER-USER", "-j ts-forward"}, f.chain("v4", "FORWARD"), "DOCKER-USER should run first; other chains keep their relative order after it")
+		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+		require.NoError(t, err, "repaired order should verify: %s", out)
 	})
 
 	sandboxChain := sandboxChainBase(t, sandboxNet)
@@ -852,10 +859,10 @@ func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
 	}{
 		"restored blanket RETURN ahead of isolation": {func(t *testing.T, f *sandboxNetFixture) {
 			prepend(t, f, "v4", "DOCKER-USER", "-s 172.30.0.0/24 -d 172.30.0.0/24 -j RETURN")
-		}, "DOCKER-USER can accept 143-sandbox traffic before its isolation rules"},
+		}, "DOCKER-USER runs a rule before the 143-sandbox isolation rules that could accept its traffic"},
 		"Docker forwarding ahead of DOCKER-USER": {func(t *testing.T, f *sandboxNetFixture) {
 			prepend(t, f, "v4", "FORWARD", "-j DOCKER-FORWARD")
-		}, "FORWARD can accept traffic before DOCKER-USER"},
+		}, "FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic"},
 		"FORWARD hook removed": {func(t *testing.T, f *sandboxNetFixture) {
 			f.setChain("v4", "FORWARD")
 		}, "FORWARD does not jump to DOCKER-USER"},
@@ -868,9 +875,15 @@ func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
 		"IPv6 drop removed": {func(t *testing.T, f *sandboxNetFixture) {
 			f.setChain("v6", "FORWARD", "-i br-bbbbbbbbbbbb -o br-bbbbbbbbbbbb -m comment --comment 143-sandbox-egress-143-sandbox-static-egress -j DROP")
 		}, "IPv6 drop for br-aaaaaaaaaaaa is missing"},
+		"user-defined chain ahead of DOCKER-USER": {func(t *testing.T, f *sandboxNetFixture) {
+			prepend(t, f, "v4", "FORWARD", "-j LIBVIRT_FWX")
+		}, "FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic: -j LIBVIRT_FWX"},
+		"Docker's IPv6 hook ahead of the drop": {func(t *testing.T, f *sandboxNetFixture) {
+			prepend(t, f, "v6", "FORWARD", "-j DOCKER-USER")
+		}, "IPv6 FORWARD runs a rule before the br-aaaaaaaaaaaa drop"},
 		"IPv6 accept ahead of the drop": {func(t *testing.T, f *sandboxNetFixture) {
 			prepend(t, f, "v6", "FORWARD", "-j ACCEPT")
-		}, "IPv6 FORWARD can accept traffic before the br-aaaaaaaaaaaa drop"},
+		}, "IPv6 FORWARD runs a rule before the br-aaaaaaaaaaaa drop that could accept its traffic"},
 		"bridge netfilter off": {func(t *testing.T, f *sandboxNetFixture) {
 			f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "0\n")
 		}, "net.bridge.bridge-nf-call-iptables is not 1"},

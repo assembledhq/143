@@ -58,6 +58,7 @@
 # rules tagged with this network's comment. Safe to call on every deploy.
 #
 # Requires: docker, iptables, iptables-restore, ip6tables, modprobe, sysctl,
+# flock (to serialize concurrent applies),
 # sandbox-netpolicy.sh next to this script, netfilter-persistent (optional,
 # for reboot survival).
 #
@@ -75,8 +76,8 @@
 # rebuilds it from live containers.
 #
 # --verify: read-only. Exit 0 only if the live rules for the network's current
-# bridge are exactly what this script installs and nothing ahead of them can
-# accept the traffic first: FORWARD reaches DOCKER-USER, this network's
+# bridge are exactly what this script installs and nothing but DROPs and other
+# sandbox bridges' rules runs ahead of them: FORWARD reaches DOCKER-USER, this network's
 # DOCKER-USER rules and isolation chain match, the IPv6 drop is in place, and
 # bridged traffic goes through iptables/ip6tables. sandbox-netpolicy.sh runs
 # it every cycle, repairs drift by re-running this script, and only then
@@ -248,24 +249,24 @@ rule_bodies() {
   awk -v prefix="-A $1 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }'
 }
 
-# first_permissive_before CHAIN TARGET_LINE [strict]: print the first rule in
-# CHAIN (stdin, `-S` output) before TARGET_LINE that could let traffic through
-# ahead of it. Always flagged: ACCEPT, RETURN and jumps to Docker's own chains
-# (DOCKER-FORWARD and friends accept same-bridge traffic); DROPs, the
-# DOCKER-USER jump and other sandbox bridges' isolation chains are fine. In
-# strict mode (DOCKER-USER) any other jump is flagged too; in FORWARD, jumps to
-# unrelated chains (e.g. tailscale's ts-forward) are left alone. Prints nothing
-# if there is no such rule or TARGET_LINE is absent.
-first_permissive_before() {
-  awk -v prefix="-A $1 " -v target="$2" -v strict="${3:-}" '
+# first_rule_before CHAIN TARGET_LINE: print the first rule in CHAIN (stdin,
+# `-S` output) that comes before TARGET_LINE and isn't a DROP or a jump to a
+# sandbox bridge's isolation chain. Anything else ahead of the sandbox rules
+# (ACCEPT, RETURN, Docker's chains, or any other chain, which may accept
+# traffic between ports of a sandbox bridge) could let that traffic through
+# before default-deny runs. Prints nothing if there is no such rule or
+# TARGET_LINE is absent.
+first_rule_before() {
+  awk -v prefix="-A $1 " -v target="$2" '
     index($0, prefix) != 1 { next }
     { body = substr($0, length(prefix) + 1) }
     body == target { exit }
     {
       n = split(body, w, " "); jump = ""
       for (i = 1; i < n; i++) if (w[i] == "-j" || w[i] == "-g") jump = w[i + 1]
-      if (jump == "DROP" || jump == "DOCKER-USER" || jump ~ /^143SBX-[0-9]+$/) next
-      if (jump == "ACCEPT" || jump == "RETURN" || jump ~ /^DOCKER/ || strict != "") { print body; exit }
+      if (jump == "DROP" || jump ~ /^143SBX-[0-9]+$/) next
+      print body
+      exit
     }
   '
 }
@@ -283,9 +284,9 @@ verify_isolation() {
     echo "VERIFY: FORWARD does not jump to DOCKER-USER" >&2
     ok=1
   else
-    first="$(printf '%s\n' "$live" | first_permissive_before FORWARD "-j DOCKER-USER")"
+    first="$(printf '%s\n' "$live" | first_rule_before FORWARD "-j DOCKER-USER")"
     if [ -n "$first" ]; then
-      echo "VERIFY: FORWARD can accept traffic before DOCKER-USER: $first" >&2
+      echo "VERIFY: FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic: $first" >&2
       ok=1
     fi
   fi
@@ -296,9 +297,9 @@ verify_isolation() {
     ok=1
   else
     last_rule="$(printf '%s\n' "$expected" | tail -1)"
-    first="$(printf '%s\n' "$live" | first_permissive_before DOCKER-USER "$last_rule" strict)"
+    first="$(printf '%s\n' "$live" | first_rule_before DOCKER-USER "$last_rule")"
     if [ -n "$first" ]; then
-      echo "VERIFY: DOCKER-USER can accept $NETWORK traffic before its isolation rules: $first" >&2
+      echo "VERIFY: DOCKER-USER runs a rule before the $NETWORK isolation rules that could accept its traffic: $first" >&2
       ok=1
     fi
   fi
@@ -311,9 +312,9 @@ verify_isolation() {
     echo "VERIFY: IPv6 drop for $BRIDGE_IF is missing or duplicated" >&2
     ok=1
   else
-    first="$(printf '%s\n' "$live" | first_permissive_before FORWARD "$(ipv6_rule)")"
+    first="$(printf '%s\n' "$live" | first_rule_before FORWARD "$(ipv6_rule)")"
     if [ -n "$first" ]; then
-      echo "VERIFY: IPv6 FORWARD can accept traffic before the $BRIDGE_IF drop: $first" >&2
+      echo "VERIFY: IPv6 FORWARD runs a rule before the $BRIDGE_IF drop that could accept its traffic: $first" >&2
       ok=1
     fi
   fi
@@ -328,15 +329,29 @@ if [ "$VERIFY" -eq 1 ]; then
   exit 1
 fi
 
+# Serialize applies host-wide: deploy reconciliation and the watcher's repair
+# can run this at the same time, and the IPv6 delete-then-insert and the
+# DOCKER-USER rewrite must not interleave.
+FIREWALL_LOCK_FILE="${FIREWALL_LOCK_FILE:-/run/143-sandbox-firewall.lock}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$FIREWALL_LOCK_FILE"
+  if ! flock -w 120 9; then
+    echo "ERROR: timed out waiting for another sandbox-firewall.sh run ($FIREWALL_LOCK_FILE)." >&2
+    exit 1
+  fi
+fi
+
 # DOCKER-USER is hooked into FORWARD by Docker when it starts. Create the
 # chain and the hook ourselves too: at boot Docker hasn't started yet, and a
 # chain nothing jumps to would let this script report isolation that no packet
-# ever sees. If the hook is missing, or anything that can accept traffic sits
-# ahead of it (say a restored snapshot put DOCKER-FORWARD first), move it to
-# the top. Docker keeps an existing jump and also moves it to the top.
+# ever sees. If the hook is missing, or any rule other than a DROP sits ahead
+# of it (a restored snapshot putting DOCKER-FORWARD first, or another tool's
+# chain that might accept bridge traffic), move it to the top. Docker keeps an
+# existing jump and also moves it to the top. Traffic that DOCKER-USER doesn't
+# decide falls through to those chains unchanged.
 iptables -N DOCKER-USER 2>/dev/null || true
 if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
-  || [ -n "$(iptables -S FORWARD | first_permissive_before FORWARD "-j DOCKER-USER")" ]; then
+  || [ -n "$(iptables -S FORWARD | first_rule_before FORWARD "-j DOCKER-USER")" ]; then
   while iptables -D FORWARD -j DOCKER-USER 2>/dev/null; do :; done
   iptables -I FORWARD 1 -j DOCKER-USER
 fi
