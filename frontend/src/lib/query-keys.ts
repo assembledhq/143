@@ -52,6 +52,11 @@ export const queryKeys = {
     analytics: () => ["code-reviews", "analytics"] as const,
     analyticsReport: (params?: unknown) => ["code-reviews", "analytics", params ?? null] as const,
     policy: ["code-reviews", "policy"] as const,
+    repositoryPolicies: ["code-reviews", "repository-policy"] as const,
+    repositoryPolicy: (repositoryId?: string) => ["code-reviews", "repository-policy", repositoryId ?? null] as const,
+    repositoryPolicyHistory: (repositoryId: string) => ["code-reviews", "repository-policy", repositoryId, "versions"] as const,
+    repositoryPolicyComparison: (repositoryId: string, newer?: string, older?: string) =>
+      ["code-reviews", "repository-policy", repositoryId, "compare", newer ?? null, older ?? null] as const,
     policyVersions: ["code-reviews", "policy-versions"] as const,
     policyVersionList: (params?: unknown) => ["code-reviews", "policy-versions", params ?? null] as const,
     policyComparison: (newerId?: string, olderId?: string) => ["code-reviews", "policy-comparison", newerId ?? null, olderId ?? null] as const,

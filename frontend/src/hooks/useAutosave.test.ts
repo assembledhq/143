@@ -81,6 +81,29 @@ describe("useAutosave", () => {
     expect(mutationFn).toHaveBeenCalledWith({ settings: { foo: "bar" } });
   });
 
+  it("keeps queued saves with the QueryClient that started them", async () => {
+    const otherClient = new QueryClient();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const firstSave = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    const otherSave = vi.fn().mockResolvedValue(undefined);
+    const queryKey = ["settings", "test-organization-switch"];
+    const first = renderHook(() => useAutosave({ queryKey, mutationFn: firstSave, applyOptimistic, coalesce, debounceMs: 0 }),
+      { wrapper: makeWrapper(queryClient) });
+    const other = renderHook(() => useAutosave({ queryKey, mutationFn: otherSave, applyOptimistic, coalesce, debounceMs: 0 }),
+      { wrapper: makeWrapper(otherClient) });
+    act(() => first.result.current.save({ settings: { value: "first" } }));
+    await waitFor(() => expect(firstSave).toHaveBeenCalledTimes(1));
+    act(() => first.result.current.save({ settings: { value: "queued" } }));
+    act(() => other.result.current.save({ settings: { value: "other organization" } }));
+    // The other organization does not wait for or consume the first org's save.
+    await waitFor(() => expect(otherSave).toHaveBeenCalledExactlyOnceWith({ settings: { value: "other organization" } }));
+    await act(async () => release());
+    await waitFor(() => expect(firstSave).toHaveBeenCalledTimes(2));
+    expect(firstSave).toHaveBeenLastCalledWith({ settings: { value: "queued" } });
+    otherClient.clear();
+  });
+
   it("debounces successive calls when debounceMs > 0", async () => {
     const mutationFn = vi.fn().mockResolvedValue(undefined);
     const { result } = renderHook(

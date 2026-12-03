@@ -31,3 +31,8 @@ export function setActiveOrgId(id: string | null): void {
   }
   window.dispatchEvent(new CustomEvent(ACTIVE_ORG_CHANGED_EVENT, { detail: { id } }));
 }
+
+export function subscribeActiveOrg(listener: () => void): () => void {
+  window.addEventListener(ACTIVE_ORG_CHANGED_EVENT, listener);
+  return () => window.removeEventListener(ACTIVE_ORG_CHANGED_EVENT, listener);
+}
