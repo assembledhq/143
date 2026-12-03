@@ -903,7 +903,7 @@ it("renders legacy organization policy and queue data without authorizing edits"
   expect(await queue.findByRole("button", { name: "Resume automatic reviews" })).toBeEnabled();
   serveLegacy = true;
   await act(async () => queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }));
-  expect(queue.queryByRole("button", { name: "Resume automatic reviews" })).not.toBeInTheDocument();
+  await waitFor(() => expect(queue.queryByRole("button", { name: "Resume automatic reviews" })).not.toBeInTheDocument());
   expect(write).not.toHaveBeenCalled();
 });
 
