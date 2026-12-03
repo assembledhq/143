@@ -5,6 +5,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { ChevronDown, ChevronRight, Clock, History, RotateCcw } from "lucide-react";
 
 import { useAuth } from "@/hooks/use-auth";
+import { getActiveOrgId } from "@/lib/active-org";
 import { ApiError, api } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import { queryKeys } from "@/lib/query-keys";
@@ -54,6 +55,7 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
 } = {}) {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  const organizationId = getActiveOrgId();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(initiallyOpen);
   const [selectionOverride, setSelectionOverride] = useState<PolicySelection | null | undefined>(undefined);
@@ -72,13 +74,20 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
     queryFn: () => api.codeReviews.getPolicy(),
     enabled: isAdmin,
   });
+  const getVerifiedPolicyVersion = () => {
+    const current = queryClient.getQueryState<Awaited<ReturnType<typeof api.codeReviews.getPolicy>>>(queryKeys.codeReviews.policy);
+    if (!organizationId || getActiveOrgId() !== organizationId || current?.status !== "success"
+      || current.data?.requestOrganizationId !== organizationId || current.data.data.org_id !== organizationId) return undefined;
+    return current.data.data.policy?.version;
+  };
+  const canRestore = policyQuery.isSuccess && Boolean(getVerifiedPolicyVersion());
   const versions = useMemo(() => {
     const byID = new Map<string, CodeReviewPolicyVersionSummary>();
-    for (const version of historyQuery.data?.pages.flatMap((page) => page.data ?? []) ?? []) {
+    for (const version of historyQuery.data?.pages.flatMap((page) => page.requestOrganizationId === organizationId ? page.data : []) ?? []) {
       byID.set(version.id, version);
     }
     return [...byID.values()].sort((left, right) => right.version - left.version);
-  }, [historyQuery.data]);
+  }, [historyQuery.data, organizationId]);
   const latestVersion = versions[0];
 
   const defaultSelection = useMemo<PolicySelection | null>(() => {
@@ -111,8 +120,10 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
 
   const restoreMutation = useMutation({
     mutationFn: (target: CodeReviewPolicyVersionSummary) => {
-      const expectedVersion = policyQuery.data?.data.policy?.version;
-      if (!expectedVersion) throw new Error("The active policy version is not available.");
+      const expectedVersion = getVerifiedPolicyVersion();
+      if (!expectedVersion || !versions.some((version) => version.id === target.id)) {
+        throw new Error("The policy version is not verified for this workspace.");
+      }
       return api.codeReviews.restorePolicyVersion(target.id, expectedVersion);
     },
     onSuccess: (response) => {
@@ -247,20 +258,21 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
                 {versions.map((version) => {
                   const expanded = expandedVersionID === version.id;
                   const canCompare = Boolean(version.previous_policy_id);
+                  const comparison = comparisonQuery.data?.requestOrganizationId === organizationId ? comparisonQuery.data?.data : undefined;
                   return (
                     <PolicyVersionCard
                       key={version.id}
                       version={version}
                       actorName={actorName(version)}
                       expanded={expanded}
-                      comparison={expanded && selectionIsValid ? comparisonQuery.data?.data : undefined}
+                      comparison={expanded && selectionIsValid ? comparison : undefined}
                       comparisonOlderVersion={expanded && selectionIsValid ? selectedOlderVersion : undefined}
                       comparisonNewerVersion={expanded && selectionIsValid ? selectedNewer?.version : undefined}
                       comparisonLoading={expanded && canCompare && comparisonQuery.isLoading}
                       comparisonError={expanded && canCompare && comparisonQuery.isError}
                       onRetryComparison={() => void comparisonQuery.refetch()}
                       onToggle={() => expanded ? setExpandedVersionIDOverride(null) : selectVersion(version)}
-                      onRestore={() => setRestoreTarget(version)}
+                      onRestore={canRestore ? () => setRestoreTarget(version) : undefined}
                       restorePending={restoreMutation.isPending && restoreMutation.variables?.id === version.id}
                     />
                   );
@@ -286,7 +298,7 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
         </SheetContent>
       </Sheet>
 
-      <AlertDialog open={Boolean(restoreTarget)} onOpenChange={(nextOpen) => !nextOpen && setRestoreTarget(null)}>
+      <AlertDialog open={canRestore && Boolean(restoreTarget)} onOpenChange={(nextOpen) => !nextOpen && setRestoreTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Restore version {restoreTarget?.version}?</AlertDialogTitle>
@@ -365,7 +377,7 @@ function PolicyVersionCard({
   comparisonError: boolean;
   onRetryComparison: () => void;
   onToggle: () => void;
-  onRestore: () => void;
+  onRestore?: () => void;
   restorePending: boolean;
 }) {
   const eventTime = version.audit?.created_at ?? version.created_at;
@@ -419,7 +431,7 @@ function PolicyVersionCard({
 
           <div className="flex flex-wrap items-start justify-between gap-3 border-t border-border pt-3">
             <PolicyVersionDetails version={version} />
-            {!version.active ? (
+            {!version.active && onRestore ? (
               <DisabledTooltip disabled={restorePending} content="Restoring this policy version…">
                 <Button variant="outline" size="sm" disabled={restorePending} onClick={onRestore}>
                   <RotateCcw className="size-3.5" />

@@ -12,17 +12,19 @@ import { StatusLabel } from "@/components/status-label";
 import { ErrorNotice } from "@/components/ui/error-notice";
 import { ExternalLink } from "@/components/ui/external-link";
 import { queryKeys } from "@/lib/query-keys";
+import { getActiveOrgId } from "@/lib/active-org";
 import { api } from "@/lib/api";
 import { pollMs } from "@/lib/poll-intervals";
 import type { CodeReviewSchedule, CodeReviewScheduledTarget } from "@/lib/types";
 
 const scheduleKey = ["code-review-schedules"];
-export function ReviewNowButton({ prID, disabledReason }: { prID: string; disabledReason?: string }) {
+export function ReviewNowButton({ prID, disabledReason, canEdit }: { prID: string; disabledReason?: string; canEdit?: () => boolean }) {
   const client = useQueryClient();
   const policy = useQuery({ queryKey: queryKeys.codeReviews.policy, queryFn: () => api.codeReviews.getPolicy() });
   const requestID = useRef<string | null>(null);
   const mutation = useMutation({
     mutationFn: () => {
+      if (canEdit && !canEdit()) throw new Error("The policy is not verified for this workspace.");
       requestID.current ??= crypto.randomUUID();
       return api.codeReviews.reviewNow(prID, requestID.current);
     },
@@ -49,15 +51,18 @@ const waitLabels: Record<string, string> = {
  active_review: "Waiting for the active review", context_unavailable: "Waiting for GitHub",
  sandbox_capacity: "Waiting for review capacity",
 };
-function ScheduleActions({ schedule }: { schedule: CodeReviewSchedule }) {
+function ScheduleActions({ schedule, canEdit }: { schedule: CodeReviewSchedule; canEdit: () => boolean }) {
   const client = useQueryClient();
   const pause = useMutation({
-    mutationFn: () => api.codeReviews.pauseSchedule(schedule.pull_request_id, !schedule.automatic_paused),
+    mutationFn: () => {
+      if (!canEdit()) throw new Error("The policy is not verified for this workspace.");
+      return api.codeReviews.pauseSchedule(schedule.pull_request_id, !schedule.automatic_paused);
+    },
     onSuccess: () => { void client.invalidateQueries({ queryKey: scheduleKey }); },
   });
   const ineligible = schedule.state === "closed" ? "This PR is closed." : schedule.wait_reason === "policy_disabled" ? "An administrator must enable the review policy." : undefined;
   return <div className="flex flex-wrap items-start gap-2">
-    <ReviewNowButton prID={schedule.pull_request_id} disabledReason={ineligible} />
+    <ReviewNowButton prID={schedule.pull_request_id} disabledReason={ineligible} canEdit={canEdit} />
     <DisabledTooltip disabled={pause.isPending} content="Wait for the scheduling change to finish.">
       <Button size="sm" variant="ghost" disabled={pause.isPending} onClick={() => pause.mutate()}>{schedule.automatic_paused ? "Resume automatic reviews" : "Pause automatic reviews"}</Button>
     </DisabledTooltip>
@@ -81,7 +86,7 @@ function queueTime(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString() : "—";
 }
 
-export function ScheduledReviews({ canManage, enabled }: { canManage: boolean; enabled: boolean }) {
+export function ScheduledReviews({ canManage, enabled, canEdit }: { canManage: boolean; enabled: boolean; canEdit?: () => boolean }) {
   const [cursors, setCursors] = useState([""]);
   const cursor = cursors[cursors.length - 1];
   const query = useQuery({
@@ -89,14 +94,17 @@ export function ScheduledReviews({ canManage, enabled }: { canManage: boolean; e
     queryFn: () => api.codeReviews.pendingSchedules(cursor || undefined),
     refetchInterval: pollMs(15_000),
   });
-  const targets = query.data?.data ?? [];
-  const nextCursor = query.data?.meta.next_cursor;
+  const organizationId = getActiveOrgId();
+  const scopeMatches = query.data?.requestOrganizationId === organizationId;
+  const targets = scopeMatches ? query.data?.data ?? [] : [];
+  const nextCursor = scopeMatches ? query.data?.meta.next_cursor : undefined;
+  const canEditSchedule = () => getActiveOrgId() === organizationId && (canEdit?.() ?? canManage);
   const columns: ResponsiveResourceListColumn<CodeReviewScheduledTarget>[] = [
     { id: "pr", header: "Pull request", render: (target) => <QueuePullRequest target={target} /> },
     { id: "reason", header: "Wait reason", render: (target) => <QueueWaitReason schedule={target.schedule} /> },
     { id: "waiting", header: "Waiting since", className: "text-right", cellClassName: "text-right tabular-nums text-xs text-muted-foreground", render: (target) => queueTime(target.schedule.first_pending_at) },
     { id: "eligible", header: "Earliest start", className: "text-right", cellClassName: "text-right tabular-nums text-xs text-muted-foreground", render: (target) => queueTime(target.schedule.eligible_at) },
-    ...(canManage ? [{ id: "actions", header: "Actions", render: (target: CodeReviewScheduledTarget) => <ScheduleActions schedule={target.schedule} /> }] : []),
+    ...(canManage ? [{ id: "actions", header: "Actions", render: (target: CodeReviewScheduledTarget) => <ScheduleActions schedule={target.schedule} canEdit={canEditSchedule} /> }] : []),
   ];
   if (!enabled) return <EmptyState icon={CalendarClock} title="Review queue unavailable" description="The GitHub review service must be configured before reviews can be scheduled." />;
   return <SectionGroup title="Review queue" description="Pending review requests across repositories. Request Full Re-Review Now skips timing delays; pause holds automatic reviews for that PR.">
@@ -112,7 +120,7 @@ export function ScheduledReviews({ canManage, enabled }: { canManage: boolean; e
           <p>Waiting since {queueTime(target.schedule.first_pending_at)}</p>
           <p>Earliest start {queueTime(target.schedule.eligible_at)}</p>
         </div>
-        {canManage ? <ScheduleActions schedule={target.schedule} /> : null}
+        {canManage ? <ScheduleActions schedule={target.schedule} canEdit={canEditSchedule} /> : null}
       </div>}
     />}
     <div className="flex flex-wrap items-center justify-between gap-3">

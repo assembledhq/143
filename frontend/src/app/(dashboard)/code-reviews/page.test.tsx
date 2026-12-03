@@ -865,6 +865,74 @@ it("keeps drafts in their policy scope and saves explicit empty, false, zero and
   expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
 });
 
+it("renders legacy organization policy and queue data without authorizing edits", async () => {
+  mockCodeReviewBaseHandlers();
+  const legacyPolicy = {
+    ...policy,
+    org_id: undefined,
+    config: { ...policy.config, review_instructions: "Legacy organization instructions." },
+    capabilities: { scheduling: true },
+  };
+  const write = vi.fn();
+  let serveLegacy = true;
+  const queryClient = createTestQueryClient();
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: serveLegacy ? legacyPolicy : { ...legacyPolicy, org_id: "org-1" } })),
+    http.get("/api/v1/code-review-targets", () => HttpResponse.json({ data: [{
+      title: "Legacy waiting review", github_repo: "acme/api", github_pr_number: 17, github_pr_url: "https://github.com/acme/api/pull/17",
+      schedule: { id: "review-17", pull_request_id: "pr-17", automatic_paused: true, state: "paused", wait_reason: "manual_pause" },
+    }], meta: {} })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", () => {
+      write();
+      return HttpResponse.json({ data: {} });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" }, queryClient });
+  const instructions = await screen.findByDisplayValue("Legacy organization instructions.");
+  expect(instructions).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Clear instructions" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: /Approve acceptable PRs/i })).toBeDisabled();
+  expect(screen.queryByText("Review policy could not be loaded")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("tab", { name: "Queue" }));
+  const queue = within(await screen.findByRole("table", { name: "Review queue" }));
+  expect(queue.getByRole("link", { name: /Legacy waiting review/ })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Resume automatic reviews" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Request Full Re-Review Now" })).not.toBeInTheDocument();
+  serveLegacy = false;
+  await act(async () => queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }));
+  expect(await queue.findByRole("button", { name: "Resume automatic reviews" })).toBeEnabled();
+  serveLegacy = true;
+  await act(async () => queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }));
+  expect(queue.queryByRole("button", { name: "Resume automatic reviews" })).not.toBeInTheDocument();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("discards an in-flight legacy response after changing workspaces", async () => {
+  mockCodeReviewBaseHandlers();
+  let releaseOldPolicy: () => void = () => undefined;
+  const oldPolicy = new Promise<void>((resolve) => { releaseOldPolicy = resolve; });
+  const reads: Array<string | null> = [];
+  server.use(http.get("/api/v1/code-review-policies", async ({ request }) => {
+    const org = request.headers.get("X-Active-Org-ID");
+    reads.push(org);
+    if (org === "org-1") await oldPolicy;
+    return HttpResponse.json({ data: {
+      ...policy, org_id: undefined, config: { ...policy.config, review_instructions: `Instructions for ${org}.` },
+    } });
+  }));
+  const queryClient = createTestQueryClient();
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" }, queryClient });
+  await waitFor(() => expect(reads).toContain("org-1"));
+  act(() => {
+    setActiveOrgId("org-2");
+    queryClient.clear();
+  });
+  expect(await screen.findByDisplayValue("Instructions for org-2.")).toBeDisabled();
+  await act(async () => releaseOldPolicy());
+  expect(screen.queryByDisplayValue("Instructions for org-1.")).not.toBeInTheDocument();
+  expect(screen.getByDisplayValue("Instructions for org-2.")).toBeDisabled();
+});
+
 it("restores a repository draft after workspace navigation and clears it on an account change or sign-out", async () => {
   mockCodeReviewBaseHandlers();
   const base = repositoryPolicyFixture(repo.id);
