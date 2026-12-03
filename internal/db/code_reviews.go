@@ -836,7 +836,7 @@ func (s *CodeReviewStore) HasApprovedByPullRequest(ctx context.Context, orgID, p
 			WHERE org_id = @org_id
 			  AND pull_request_id = @pull_request_id
 			  AND status = 'completed'
-			  AND decision = 'approved'
+			  AND (decision = 'approved' OR provider_approval_verified)
 			  AND github_review_id IS NOT NULL
 			UNION ALL
 			SELECT 1 FROM code_review_revision_assessments
@@ -1490,7 +1490,7 @@ const codeReviewListItemSelect = `
 			               WHERE approved.org_id = m.org_id
 			                 AND approved.pull_request_id = m.pull_request_id
 			                 AND approved.status = 'completed'
-			                 AND approved.decision = 'approved'
+			                 AND (approved.decision = 'approved' OR approved.provider_approval_verified)
 			                 AND approved.github_review_id IS NOT NULL
 			           )
 			           AND ` + codeReviewEffectivePolicyEnabledSQL + `

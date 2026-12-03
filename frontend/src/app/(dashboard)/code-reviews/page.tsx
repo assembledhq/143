@@ -1063,13 +1063,6 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       configured: policyQuery.data?.data.source !== "default",
     });
   }, [config, policyQuery.data?.data.source]);
-  const retainOrganizationDraft = (org: string, error: ApiError, draft: CodeReviewPolicyConfig) => {
-    const pending = drafts.organization.read(org)?.draft;
-    drafts.organization.change(org, {
-      error,
-      draft: pending ? drafts.coalesceOrganization(pending, draft) : draft,
-    });
-  };
   const readOrganizationPolicy = (org: string) => {
     const current = queryClient.getQueryState<Awaited<ReturnType<typeof api.codeReviews.getPolicy>>>(queryKeys.codeReviews.policy);
     return current?.status === "success" && current.data?.requestOrganizationId === org && current.data.data.org_id === org
@@ -1125,7 +1118,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
         "CODE_REVIEW_POLICY_ORG_MISMATCH",
         "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE",
       ].includes(error.code)) {
-        retainOrganizationDraft(org, error, draft);
+        drafts.settleOrganization(org, draft, error);
       }
       if (error.details && typeof error.details === "object" && "field" in error.details) {
         setInvalidPolicyField(String((error.details as { field: unknown }).field), org);
@@ -1133,13 +1126,14 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     },
     onSuccess: (saved) => {
       const org = drafts.organizationByConfig.get(saved);
-      if (!org || getActiveOrgId() !== org) return;
+      if (!org) return;
+      drafts.settleOrganization(org, saved);
+      if (getActiveOrgId() !== org) return;
       if (persistedPromptsRef.current.scope === org) {
-        persistedPromptsRef.current = {
-          scope: org,
-          review_instructions: saved.review_instructions,
-          automated_approval_policy: saved.automated_approval_policy,
-        };
+        const savedFields = policyPatchFor(saved);
+        for (const field of ["review_instructions", "automated_approval_policy"] as const) {
+          if (field in savedFields) persistedPromptsRef.current[field] = saved[field];
+        }
       }
       setInvalidPolicyField(null, org);
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
@@ -1323,7 +1317,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       drafts.sourceByConfig.set(next, source);
       setInvalidPolicyField(null);
       if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) {
-        retainOrganizationDraft(policyDraftOrg, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft."), next);
+        drafts.settleOrganization(policyDraftOrg, next, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft."));
         return;
       }
       autosave.save(next);
@@ -1763,12 +1757,12 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                   <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
                     <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={() => {
                       if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) return;
-                      drafts.organization.change(policyDraftOrg, undefined);
-                      autosave.save(organizationDraftError.draft);
+                      const retry = drafts.retryOrganization(policyDraftOrg);
+                      if (retry) autosave.save(retry);
                     }}>Retry draft</Button>
                   </DisabledTooltip>
                   <Button type="button" size="sm" variant="outline" onClick={() =>
-                    drafts.organization.change(policyDraftOrg, undefined)
+                    drafts.discardOrganization(policyDraftOrg)
                   }>Discard draft</Button>
                 </div>
               </div> : null}

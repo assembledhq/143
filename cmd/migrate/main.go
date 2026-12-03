@@ -252,18 +252,22 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 		return errors.New(refusal)
 	}
 	// The historical binaries already require an exact legacy ledger. Check
-	// for retained repository history as well if an installation retained the
-	// expanded physical schema while reporting an earlier ledger.
+	// for repository policy history and recovered approval evidence if the
+	// physical schema is newer than the ledger reports.
 	if expectedSchema < repositoryPolicySchemaVersion {
-		var expanded bool
+		var policiesExpanded, approvalsExpanded bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM pg_attribute
 			WHERE attrelid = 'public.code_review_policies'::regclass
 				AND attname = 'repository_overrides' AND NOT attisdropped
-		)`).Scan(&expanded); err != nil {
+		), EXISTS (
+			SELECT 1 FROM pg_attribute
+			WHERE attrelid = 'public.code_review_session_metadata'::regclass
+				AND attname = 'provider_approval_verified' AND NOT attisdropped
+		)`).Scan(&policiesExpanded, &approvalsExpanded); err != nil {
 			return fmt.Errorf("inspect repository policy schema compatibility: %w", err)
 		}
-		if expanded {
+		if policiesExpanded {
 			var retained bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
 				SELECT 1 FROM public.code_review_policies WHERE repository_overrides IS NOT NULL
@@ -272,6 +276,17 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 			}
 			if retained {
 				return errors.New("retained repository review policy revisions require a repository-policy-aware runtime")
+			}
+		}
+		if approvalsExpanded {
+			var retained bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM public.code_review_session_metadata WHERE provider_approval_verified
+			)`).Scan(&retained); err != nil {
+				return fmt.Errorf("inspect recovered GitHub approvals: %w", err)
+			}
+			if retained {
+				return errors.New("verified historical GitHub approvals require a runtime that honors them during review scheduling")
 			}
 		}
 	}

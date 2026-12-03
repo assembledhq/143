@@ -205,3 +205,34 @@ func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
 	require.NoError(t, err, "guarded down should preserve the expanded schema and retained rows")
 	require.Equal(t, 2, count, "both the original edit and reset should remain intact")
 }
+
+func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
+	t.Parallel()
+	migration, conn := newContentMigrationPostgres(t, false)
+	ctx := t.Context()
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "install the policy-aware schema")
+	fixture := seedCallerIntentMigrationLegacy(t, ctx, conn)
+	review := seedCallerDispatchStatusMigrationMetadata(t, ctx, conn, fixture)
+	_, err := conn.Exec(ctx, `UPDATE code_review_session_metadata
+		SET status='completed', github_review_id=42, completed_at=now(), provider_approval_verified=true
+		WHERE org_id=$1 AND id=$2`, fixture.org, review)
+	require.NoError(t, err, "retain a verified GitHub approval with an unknown local verdict and no repository overrides")
+
+	require.NoError(t, migration.Force(393), "simulate an earlier ledger on the expanded schema")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, conn.Config().ConnString(), 393), "verified historical GitHub approvals",
+		"a binary that ignores verified approval evidence must be refused")
+	require.NoError(t, migration.Force(repositoryPolicySchemaVersion), "restore the real ledger before the downgrade")
+	require.ErrorContains(t, migration.Steps(-1), "verified historical code review approvals are durable",
+		"the downgrade must retain prior approval evidence even when no repository was customized")
+	var ledgerVersion int
+	var dirty bool
+	require.NoError(t, conn.QueryRow(ctx, "SELECT version, dirty FROM schema_migrations").Scan(&ledgerVersion, &dirty),
+		"read the committed ledger from an independent connection after the failed migration transaction")
+	require.Equal(t, repositoryPolicySchemaVersion-1, ledgerVersion, "the runner records the attempted downgrade target")
+	require.True(t, dirty, "the failed downgrade requires a verified ledger repair")
+	var verified, unknown bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT provider_approval_verified, decision IS NULL AND acceptable IS NULL
+		FROM code_review_session_metadata WHERE org_id=$1 AND id=$2`, fixture.org, review).Scan(&verified, &unknown),
+		"the rollback refusal must preserve the review and its evidence")
+	require.True(t, verified && unknown, "GitHub approval and the unknown local verdict must both survive")
+}

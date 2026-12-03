@@ -2,7 +2,7 @@ import { policyMerge, type PolicyPatch } from "@/lib/code-review-autosave";
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import { act, type ReactNode } from "react";
 import { CodeReviewDraftsContext, useCodeReviewDraftSession } from "@/contexts/code-review-drafts";
-import { notifyManager } from "@tanstack/react-query";
+import { notifyManager, QueryClientProvider } from "@tanstack/react-query";
 import { useQueryState } from "nuqs";
 import { delay, http, HttpResponse } from "msw";
 import { createTestQueryClient, fireEvent, renderWithProviders as renderWithBaseProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
@@ -985,6 +985,107 @@ it("restores a repository draft after workspace navigation and clears it on an a
   expect(await customize()).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
   expect(write).not.toHaveBeenCalled();
+});
+
+it.each([
+  { code: "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", status: 503, unrelated: false },
+  { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", status: 409, unrelated: true },
+])("retries only unsaved organization fields after a newer autosave ($status)", async ({ code, status, unrelated }) => {
+  mockCodeReviewBaseHandlers();
+  let current = { ...policy.config };
+  let version = 1;
+  const writes: Array<{ config: Partial<CodeReviewPolicyConfig>; expected_version: number }> = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, config: current, policy: { version } } })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      const body = await request.json() as typeof writes[number];
+      writes.push(body);
+      if (writes.length <= (unrelated ? 2 : 1)) return HttpResponse.json({ error: { code, message: "Retry this field" } }, { status });
+      current = { ...current, ...body.config };
+      return HttpResponse.json({ data: { org_id: "org-1", version: ++version } });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  const edit = async (region: string, value: string) => {
+    const field = within(await screen.findByRole("region", { name: region })).getByRole("textbox");
+    await waitFor(() => expect(field).toBeEnabled());
+    act(() => {
+      field.focus();
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+    });
+  };
+  await edit("Automated approval policy", "First approval draft");
+  await screen.findByRole("button", { name: "Retry draft" });
+  if (unrelated) {
+    await userEvent.click(screen.getByRole("button", { name: "Add instructions" }));
+    await edit("Additional review instructions (optional)", "Keep this separate draft");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry draft" })).toBeEnabled());
+  }
+  await edit("Automated approval policy", "Final approval guidance");
+  await waitFor(() => expect(current.automated_approval_policy).toBe("Final approval guidance"));
+  if (unrelated) {
+    await userEvent.click(await screen.findByRole("button", { name: "Retry draft" }));
+    await waitFor(() => expect(writes.at(-1)).toMatchObject({ config: { review_instructions: "Keep this separate draft" }, expected_version: 2 }));
+    expect(writes.at(-1)?.config).toEqual({ review_instructions: "Keep this separate draft" });
+  }
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument());
+  expect(current.automated_approval_policy).toBe("Final approval guidance");
+});
+
+it.each([
+  { discard: false, outcome: "retains a newer failed organization edit after an older save succeeds" },
+  { discard: true, outcome: "keeps a discarded organization edit closed after an older save fails" },
+])("$outcome after a workspace switch", async ({ discard }) => {
+  mockCodeReviewBaseHandlers();
+  const clients = Array.from({ length: 3 }, createTestQueryClient);
+  const invalidate = vi.spyOn(clients[0], "invalidateQueries");
+  let finishFirst!: () => void;
+  const firstResponse = new Promise<void>((resolve) => { finishFirst = resolve; });
+  const writes: string[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => HttpResponse.json({ data: { ...policy, org_id: request.headers.get("X-Active-Org-ID") } })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      const { config } = await request.json() as { config: { automated_approval_policy: string } };
+      writes.push(config.automated_approval_policy);
+      if (writes.length === 1) {
+        await firstResponse;
+        if (discard) return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Older draft failed" } }, { status: 409 });
+      } else if (writes.length === 2) return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Newer draft needs retry" } }, { status: 409 });
+      return HttpResponse.json({ data: { org_id: "org-1", version: 2 } });
+    }),
+  );
+  const workspace = (i: number) => <DashboardDrafts><QueryClientProvider key={i} client={clients[i]}><CodeReviewsPage /></QueryClientProvider></DashboardDrafts>;
+  const { rerender } = renderWithBaseProviders(workspace(0), { searchParams: { tab: "policy" } });
+  const edit = async (value: string) => {
+    const field = within(await screen.findByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+    await waitFor(() => expect(field).toBeEnabled());
+    act(() => { field.focus(); fireEvent.change(field, { target: { value } }); fireEvent.blur(field); });
+  };
+  try {
+    await edit("First workspace visit");
+    await waitFor(() => expect(writes).toEqual(["First workspace visit"]));
+    act(() => { setActiveOrgId("org-2"); rerender(workspace(1)); });
+    await waitFor(() => expect(within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox")).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+    act(() => { setActiveOrgId("org-1"); rerender(workspace(2)); });
+    await edit("Newer failed edit");
+    await screen.findByText("Newer draft needs retry");
+    if (discard) await userEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    finishFirst();
+    if (discard) {
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Older draft failed"));
+      expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+      expect(writes).toEqual(["First workspace visit", "Newer failed edit"]);
+    } else {
+      await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["audit-logs"] }));
+      await userEvent.click(screen.getByRole("button", { name: "Retry draft" }));
+      await waitFor(() => expect(writes).toEqual(["First workspace visit", "Newer failed edit", "Newer failed edit"]));
+    }
+  } finally {
+    finishFirst();
+  }
 });
 
 it("retains organization retry metadata when the page unmounts and the workspace changes", async () => {

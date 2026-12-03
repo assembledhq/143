@@ -80,7 +80,8 @@ func (s *CodeReviewStore) SetLegacyCodeReviewPublicationSendProof(ctx context.Co
 
 // CompleteHistoricalCodeReview records a verified provider receipt from before
 // durable verdict staging was available, without deriving a local verdict.
-func (s *CodeReviewStore) CompleteHistoricalCodeReview(ctx context.Context, orgID, sessionID uuid.UUID, outputKey string, reviewID int64, reviewURL, providerBody string) error {
+// A verified standalone approval remains available to scheduling separately.
+func (s *CodeReviewStore) CompleteHistoricalCodeReview(ctx context.Context, orgID, sessionID uuid.UUID, outputKey string, reviewID int64, reviewURL, providerBody, verifiedApprovalCommit string) error {
 	if reviewID <= 0 {
 		return ErrCodeReviewAssessmentState
 	}
@@ -88,10 +89,12 @@ func (s *CodeReviewStore) CompleteHistoricalCodeReview(ctx context.Context, orgI
 		UPDATE code_review_session_metadata
 		SET status='completed', phase=NULL, github_review_id=$4, github_review_url=NULLIF($5,''),
 		    decision=NULL, acceptable=NULL, final_review_body=COALESCE(NULLIF($7,''),final_review_body),
+		    provider_approval_verified=($8::text <> '' AND lower(head_sha)=lower($8)),
 		    status_code=NULL, status_message=$6, failure_reason=NULL,
 		    retry_at=NULL, last_error_at=NULL, retryable_failure=false, completed_at=COALESCE(completed_at, now())
 		WHERE org_id=$1 AND session_id=$2 AND review_output_key=$3 AND status IN ('queued','running')
-	`, orgID, sessionID, outputKey, reviewID, reviewURL, models.CodeReviewHistoricalPublicationMessage, providerBody)
+		  AND (github_review_id IS NULL OR github_review_id=$4)
+	`, orgID, sessionID, outputKey, reviewID, reviewURL, models.CodeReviewHistoricalPublicationMessage, providerBody, verifiedApprovalCommit)
 	if err == nil && tag.RowsAffected() != 1 {
 		return ErrCodeReviewAssessmentState
 	}

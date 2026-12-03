@@ -30,3 +30,12 @@ CREATE UNIQUE INDEX idx_code_review_policies_repo_active
 
 CREATE INDEX idx_code_review_policies_repo_modern_version
     ON code_review_policies (org_id, repository_id, version DESC) WHERE repository_overrides IS NOT NULL;
+
+-- Existing rows receive the constant false default and already satisfy the
+-- constraint. Enforce it on new writes without scanning historical metadata.
+ALTER TABLE code_review_session_metadata
+    ADD COLUMN provider_approval_verified boolean NOT NULL DEFAULT false,
+    ADD CONSTRAINT chk_code_review_metadata_verified_provider_approval CHECK (
+        NOT provider_approval_verified OR
+        (status = 'completed' AND github_review_id IS NOT NULL AND github_review_id > 0 AND decision IS NULL AND acceptable IS NULL)
+    ) NOT VALID;

@@ -1,8 +1,11 @@
 BEGIN;
-LOCK TABLE code_review_policies IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE code_review_policies, code_review_session_metadata IN ACCESS EXCLUSIVE MODE;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM code_review_policies WHERE repository_overrides IS NOT NULL) THEN
         RAISE EXCEPTION 'repository code review revisions are durable; roll back the application with the expanded schema';
+    END IF;
+    IF EXISTS (SELECT 1 FROM code_review_session_metadata WHERE provider_approval_verified) THEN
+        RAISE EXCEPTION 'verified historical code review approvals are durable; roll back the application with the expanded schema';
     END IF;
 END $$;
 
@@ -17,4 +20,7 @@ ALTER TABLE code_review_policies
     DROP COLUMN repository_overrides,
     ADD CONSTRAINT chk_code_review_policies_active_org_scope
         CHECK (NOT active OR repository_id IS NULL);
+ALTER TABLE code_review_session_metadata
+    DROP CONSTRAINT chk_code_review_metadata_verified_provider_approval,
+    DROP COLUMN provider_approval_verified;
 COMMIT;

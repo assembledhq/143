@@ -145,24 +145,27 @@ Workers must also recover the original verdict saved before a GitHub send.
 Record that compatible release as the minimum rollback target. If an older
 worker published before saving its verdict, recovery verifies the GitHub App
 and review identity, links the existing review, and leaves the local verdict
-unknown. If the receipt cannot be verified, inspect the pending attempt before
-requesting a replacement.
+unknown. A verified, standalone GitHub approval for the assessed commit counts
+as a prior approval when scheduling reviews. If the receipt cannot be verified,
+inspect the pending attempt before requesting a replacement.
 
 To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
 on the serving API. Keep schema 399 and a compatible API and workers so new
 reviews still honor repository overrides and historical decisions remain readable.
 
 The binary-only procedure above requires schema 392 or 393. Older source releases
-refuse schema 399. Once any modern repository revision exists, including a reset,
-migration 399 down refuses to alter the schema. Retain all revisions and select a
-rollback release that can resolve repository policy, apply organization changes to
-customized repositories, and authorize historical reads by scope.
+refuse schema 399. Migration 399 down refuses to alter the schema once a repository
+revision exists (including a reset) or a worker has recovered a verified historical
+approval. Select a rollback release that can resolve repository policy, apply
+organization changes to customized repositories, authorize historical reads by
+scope and honor recovered approvals.
 
 #### Recovering after migration 399 refuses a downgrade
 
 If `migrate down` starts at clean version 399 and reports `repository code review
-revisions are durable`, the guard aborts before changing the schema or policy
-history. The runner has already committed the target version, 398, as dirty.
+revisions are durable` or `verified historical code review approvals are durable`,
+the guard aborts before changing the schema, policy history or approval evidence.
+The runner has already committed the target version, 398, as dirty.
 The next `migrate up` stops at preflight with `dirty migration ledger`.
 
 1. Pause migration jobs. In a read-only `psql` session on the affected database,
@@ -172,15 +175,22 @@ The next `migrate up` stops at preflight with `dirty migration ledger`.
    SELECT version, dirty FROM public.schema_migrations;
    SELECT EXISTS (SELECT 1 FROM public.code_review_policies
                   WHERE repository_overrides IS NOT NULL) AS has_modern_history;
+   SELECT EXISTS (SELECT 1 FROM public.code_review_session_metadata
+                  WHERE provider_approval_verified) AS has_recovered_approval;
    \d+ public.code_review_policies
+   \d+ public.code_review_session_metadata
    ```
 
-2. Expect exactly one ledger row, `398 | t`, and `has_modern_history = t`. Match
-   the table definition against [migration 399](../../migrations/000399_repository_code_review_policy.up.sql).
-   Verify the three added columns, four validated constraints and two valid
-   indexes. Confirm the old `chk_code_review_policies_active_org_scope`
-   constraint is absent. Any other error, ledger state or schema requires
-   separate investigation.
+2. Expect exactly one ledger row, `398 | t`, and a true result for the check that
+   corresponds to the refusal. Compare both table definitions with
+   [migration 399](../../migrations/000399_repository_code_review_policy.up.sql).
+   Verify the three added policy columns, four validated policy constraints and
+   two valid indexes. Confirm the old `chk_code_review_policies_active_org_scope`
+   constraint is absent. On the metadata table, verify the approval evidence
+   column, its false default and the `chk_code_review_metadata_verified_provider_approval`
+   constraint. Migration 399 adds it as `NOT VALID` because all existing rows
+   receive the false default. PostgreSQL enforces it on new writes. Any other
+   error, ledger state or schema requires separate investigation.
 
 3. Once these checks match, use a migration maintenance connection to restore
    the ledger to the schema actually present. Run the update in a transaction.
@@ -194,5 +204,5 @@ The next `migrate up` stops at preflight with `dirty migration ledger`.
 
    If it returns exactly one row, `399 | f`, run `COMMIT;`. Otherwise run
    `ROLLBACK;` and investigate. Run `migrate up` from the schema-399-compatible
-   release, then verify the ledger is `399 | f` and the history check still
-   returns true before resuming migration jobs.
+   release, then verify the ledger is `399 | f` and the retained history or
+   approval evidence still exists before resuming migration jobs.

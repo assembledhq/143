@@ -59,7 +59,7 @@ func newBulkRetryPostgres(t *testing.T) (*pgx.Conn, bulkRetryFixture) {
 			retryable_failure boolean NOT NULL DEFAULT false, decision text, acceptable boolean,
 			stale boolean NOT NULL DEFAULT false, superseded_by_session_id uuid,
 			review_output_key text NOT NULL DEFAULT 'output', prompt_record_key text,
-			github_review_id bigint, github_review_url text, final_review_body text,
+			github_review_id bigint, github_review_url text, final_review_body text, provider_approval_verified boolean NOT NULL DEFAULT false,
 			failure_reason text, completed_at timestamptz, created_at timestamptz NOT NULL
 		);
 		CREATE TABLE pull_requests (

@@ -135,7 +135,7 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		if err := locked.LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
 			return result, false, err
 		}
-		if err := locked.CompleteHistoricalCodeReview(ctx, job.OrgID, job.SessionID, job.OutputKey, probed.ID, probed.URL, probed.ProviderBody); err != nil {
+		if err := locked.CompleteHistoricalCodeReview(ctx, job.OrgID, job.SessionID, job.OutputKey, probed.ID, probed.URL, probed.ProviderBody, verifiedHistoricalApprovalCommit(probe, probed)); err != nil {
 			return result, false, err
 		}
 		return result, false, errLegacyHistoricalPublicationRecorded
@@ -359,13 +359,24 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 		if !found || receipt.ID != request.ExpectedReviewID {
 			return pendingLegacyCodeReviewReceipt("waiting to verify historical GitHub review ownership")
 		}
-		return locked.CompleteHistoricalCodeReview(lockCtx, job.OrgID, job.SessionID, job.OutputKey, receipt.ID, receipt.URL, receipt.ProviderBody)
+		return locked.CompleteHistoricalCodeReview(lockCtx, job.OrgID, job.SessionID, job.OutputKey, receipt.ID, receipt.URL, receipt.ProviderBody, verifiedHistoricalApprovalCommit(request, receipt))
 	})
 	if err != nil {
 		return classifyGitHubJobError(err, job.SessionID.String())
 	}
 	finishHistoricalCodeReview(ctx, stores, services, logger, job)
 	return nil
+}
+
+// A rolling review state can belong to an older body and commit. A verified
+// standalone receipt must prove its own formal approval on the requested head.
+func verifiedHistoricalApprovalCommit(request codereviewsvc.SubmitReviewRequest, receipt codereviewsvc.SubmitReviewResult) string {
+	if request.ExistingReviewID != 0 || receipt.ID <= 0 || request.HeadSHA == "" ||
+		(request.ExpectedReviewID != 0 && receipt.ID != request.ExpectedReviewID) ||
+		!strings.EqualFold(receipt.ReviewState, "APPROVED") || !strings.EqualFold(receipt.SubmittedCommitSHA, request.HeadSHA) {
+		return ""
+	}
+	return receipt.SubmittedCommitSHA
 }
 
 func finishHistoricalCodeReview(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) {

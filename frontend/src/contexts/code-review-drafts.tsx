@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useLayoutEffect, useState } from "react";
 import type { ApiError } from "@/lib/api";
-import { coalesceCodeReviewPolicy } from "@/lib/code-review-autosave";
+import { coalesceCodeReviewPolicy, overlappingPolicyFields, policyDraftFromFields, policyFieldEdits, retryPolicyDraft, type PolicyFieldEdit } from "@/lib/code-review-autosave";
 import type { RepositoryPolicyDraftState } from "@/lib/repository-review-policy";
 import type { CodeReviewPolicyConfig, CodeReviewPolicyEditSource } from "@/lib/types";
 
@@ -29,9 +29,59 @@ function createCodeReviewDraftSession() {
   let active = false;
   const organizationByConfig = new WeakMap<CodeReviewPolicyConfig, string>();
   const sourceByConfig = new WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>();
+  const organization = createPolicyDraftStore<OrganizationPolicyDraft>();
+  type FieldResult = Pick<PolicyFieldEdit, "path" | "order"> & {
+    failure?: { value: unknown; error: ApiError; source?: CodeReviewPolicyEditSource };
+  };
+  const resultsByOrg = new Map<string, Map<string, FieldResult>>();
+  const discardOrganization = (org: string) => {
+    for (const result of resultsByOrg.get(org)?.values() ?? []) delete result.failure;
+    organization.change(org, undefined);
+  };
   return {
     repository: createPolicyDraftStore<RepositoryPolicyDraftState>(),
-    organization: createPolicyDraftStore<OrganizationPolicyDraft>(),
+    organization,
+    settleOrganization: (org: string, draft: CodeReviewPolicyConfig, error?: ApiError) => {
+      // Requests started in different workspace QueryClients may finish out of order.
+      const results = resultsByOrg.get(org) ?? new Map<string, FieldResult>();
+      resultsByOrg.set(org, results);
+      for (const edit of policyFieldEdits(draft)) {
+        const key = JSON.stringify(edit.path);
+        const previous = results.get(key);
+        if (previous && (previous.order > edit.order || (previous.order === edit.order && !previous.failure))) continue;
+        const result: FieldResult = { path: edit.path, order: edit.order };
+        if (error) result.failure = { value: edit.value, error, source: sourceByConfig.get(draft) };
+        results.set(key, result);
+      }
+      const outcomes = [...results.values()];
+      const failed = outcomes.flatMap((outcome) => {
+        if (!outcome.failure) return [];
+        if (outcomes.some((other) => other.order > outcome.order && overlappingPolicyFields(outcome.path, other.path))) {
+          delete outcome.failure;
+          return [];
+        }
+        return [{ path: outcome.path, order: outcome.order, ...outcome.failure }];
+      }).sort((a, b) => a.order - b.order);
+      const latest = failed.at(-1);
+      if (!latest) {
+        if (organization.read(org)) organization.change(org, undefined);
+        return;
+      }
+      const retry = policyDraftFromFields(draft, failed.map(({ path, order, value }) => ({ path, order, value })));
+      organizationByConfig.set(retry, org);
+      sourceByConfig.set(retry, latest.source ?? "manual");
+      organization.change(org, { error: latest.error, draft: retry });
+    },
+    discardOrganization,
+    retryOrganization: (org: string) => {
+      const pending = organization.read(org);
+      if (!pending) return;
+      const retry = retryPolicyDraft(pending.draft);
+      organizationByConfig.set(retry, org);
+      sourceByConfig.set(retry, sourceByConfig.get(pending.draft) ?? "manual");
+      discardOrganization(org);
+      return retry;
+    },
     organizationByConfig,
     sourceByConfig,
     coalesceOrganization: (queued: CodeReviewPolicyConfig, incoming: CodeReviewPolicyConfig) => {

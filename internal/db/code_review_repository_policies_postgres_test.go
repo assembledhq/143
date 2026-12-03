@@ -46,6 +46,10 @@ func newRepositoryPolicyPostgres(t *testing.T) (*pgxpool.Pool, context.Context) 
 	t.Cleanup(pool.Close)
 	_, err = pool.Exec(ctx, `
 		CREATE TABLE organizations (id uuid PRIMARY KEY);
+		CREATE TABLE code_review_session_metadata (
+			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			status text NOT NULL, github_review_id bigint, decision text, acceptable boolean
+		);
 		CREATE TABLE repositories (id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE, UNIQUE (org_id,id));
 		CREATE TABLE code_review_policies (
 			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
