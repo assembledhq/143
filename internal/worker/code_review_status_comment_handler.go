@@ -115,7 +115,8 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 					return loadErr
 				}
 				if loadErr == nil && assessment.SessionID == lockedLatest.SessionID {
-					queuedReplacement = strings.HasPrefix(stringPtrValue(assessment.FailureDetail), "full_review_queued:")
+					detail := stringPtrValue(assessment.FailureDetail)
+					queuedReplacement = strings.HasPrefix(detail, "full_review_queued:") && (assessment.ReviewScope != models.CodeReviewScopeFull || models.FullReviewRetirementReason(detail) == "")
 				}
 				if loadErr == nil && assessment.SessionID == lockedLatest.SessionID && assessment.ReviewScope == models.CodeReviewScopeEvidenceOnly {
 					currentAssessment = &assessment

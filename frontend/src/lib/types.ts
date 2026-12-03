@@ -141,7 +141,7 @@ export interface UserSettingsUpdateRequest {
 }
 
 export type CodeReviewApprovalMode = "comment_only" | "approve_acceptable";
-export type CodeReviewPolicyEditSource = "manual" | "example" | "reset";
+export type CodeReviewPolicyEditSource = "manual" | "example" | "reset" | "mixed";
 export interface CodeReviewPolicyAnalyticsEvent {
   event: "code_review_policy_viewed" | "code_review_prompt_edited" | "code_review_prompt_example_previewed" | "code_review_prompt_example_applied" | "code_review_advanced_opened" | "code_review_policy_enabled" | "code_review_approval_mode_changed" | "code_review_github_setup_completed" | "code_review_github_setup_failed";
   scope?: "organization" | "repository";

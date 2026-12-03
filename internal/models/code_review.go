@@ -35,11 +35,12 @@ const (
 	CodeReviewPolicyEditSourceManual  CodeReviewPolicyEditSource = "manual"
 	CodeReviewPolicyEditSourceExample CodeReviewPolicyEditSource = "example"
 	CodeReviewPolicyEditSourceReset   CodeReviewPolicyEditSource = "reset"
+	CodeReviewPolicyEditSourceMixed   CodeReviewPolicyEditSource = "mixed"
 )
 
 func (s CodeReviewPolicyEditSource) Validate() error {
 	switch s {
-	case CodeReviewPolicyEditSourceManual, CodeReviewPolicyEditSourceExample, CodeReviewPolicyEditSourceReset:
+	case CodeReviewPolicyEditSourceManual, CodeReviewPolicyEditSourceExample, CodeReviewPolicyEditSourceReset, CodeReviewPolicyEditSourceMixed:
 		return nil
 	default:
 		return fmt.Errorf("invalid CodeReviewPolicyEditSource: %q", s)

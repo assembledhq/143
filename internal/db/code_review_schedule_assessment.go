@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/assembledhq/143/internal/models"
@@ -113,6 +114,68 @@ func SettleCompletedFullReviewJoins(ctx context.Context, tx pgx.Tx, orgID, prID 
 	return err
 }
 
+var fullReviewRetirementDetails = []string{
+	models.CodeReviewFullRetiredPrefix + models.CodeReviewFullPolicyDisabledReason,
+	models.CodeReviewFullRetiredPrefix + models.CodeReviewFullIneligibleReason,
+	"full_review:" + models.CodeReviewFullPolicyDisabledReason,
+	"full_review:" + models.CodeReviewFullIneligibleReason,
+	"full_review_queued:" + models.CodeReviewFullPolicyDisabledReason,
+	"full_review_queued:" + models.CodeReviewFullIneligibleReason,
+}
+
+// DiscardRetiredFullReviewFallback checks an already-queued legacy fallback at
+// dispatch. A newer human request has a different identity and keeps its intent.
+// The caller holds the PR scheduling lock.
+func DiscardRetiredFullReviewFallback(ctx context.Context, tx pgx.Tx, state *models.CodeReviewPRState, deliveryID string) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT id FROM code_review_revision_assessments WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3
+		AND review_scope='full' AND status='superseded' AND failure_detail=ANY($4)
+		AND publication_state IN ('not_started','reserved') AND publication_receipt IS NULL AND github_review_id IS NULL`,
+		state.OrgID, state.RepositoryID, state.PullRequestID, fullReviewRetirementDetails)
+	if err != nil {
+		return false, err
+	}
+	retired, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return false, err
+	}
+	for _, id := range retired {
+		if models.FullReviewFallbackRequestID(id).String() == deliveryID {
+			return true, discardFullReviewFallback(ctx, tx, state, deliveryID)
+		}
+	}
+	return false, nil
+}
+
+func discardFullReviewFallback(ctx context.Context, tx pgx.Tx, state *models.CodeReviewPRState, deliveryID string) error {
+	_, err := tx.Exec(ctx, `UPDATE code_review_requests SET status='cancelled'
+		WHERE org_id=$1 AND pull_request_id=$2 AND source_kind='github' AND source_identity=$3 AND mode='force_fresh'
+		AND requester_id IS NULL AND status='pending'`, state.OrgID, state.PullRequestID, deliveryID)
+	if err != nil || state.PendingInput == nil {
+		return err
+	}
+	var intent struct {
+		Input struct {
+			DeliveryID     string `json:"github_delivery_id"`
+			RequestContext struct {
+				Source string `json:"source"`
+			} `json:"request_context"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(state.PendingInput, &intent); err != nil {
+		return err
+	}
+	if intent.Input.RequestContext.Source != "assessment_fallback" || intent.Input.DeliveryID != deliveryID {
+		return nil
+	}
+	state.PendingInput, state.PendingRequestID, state.FirstPendingAt = nil, nil, nil
+	state.EligibleAt, state.RetryAt = nil, nil
+	state.State, state.WaitReason = models.CodeReviewScheduleIdle, models.CodeReviewWaitNone
+	if state.ActiveSessionID != nil || state.ActiveAssessmentID != nil {
+		state.State = models.CodeReviewScheduleRunning
+	}
+	return nil
+}
+
 // SettleIneligibleFullReview retires an unsent controller and all its scheduler
 // joins. A review can become ineligible before it has an assessment to settle.
 func (s *CodeReviewScheduleStore) SettleIneligibleFullReview(ctx context.Context, orgID, repositoryID, pullRequestID, sessionID uuid.UUID, assessmentID *uuid.UUID, reason string) error {
@@ -126,17 +189,37 @@ func (s *CodeReviewScheduleStore) SettleIneligibleFullReview(ctx context.Context
 			return ErrCodeReviewAssessmentState
 		}
 		var existingID uuid.UUID
-		var supersededUnsent bool
-		err = tx.QueryRow(ctx, `SELECT id, status='superseded' AND publication_state IN ('not_started','reserved')
-			AND publication_receipt IS NULL AND github_review_id IS NULL
+		err = tx.QueryRow(ctx, `SELECT id
 			FROM code_review_revision_assessments
 			WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3 AND session_id=$4 AND review_scope='full'
-			ORDER BY generation DESC LIMIT 1 FOR UPDATE`, orgID, repositoryID, pullRequestID, sessionID).Scan(&existingID, &supersededUnsent)
+			ORDER BY generation DESC LIMIT 1 FOR UPDATE`, orgID, repositoryID, pullRequestID, sessionID).Scan(&existingID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if assessmentID == nil && err == nil || assessmentID != nil && (err != nil || existingID != *assessmentID || !supersededUnsent) {
+		if assessmentID == nil && err == nil || assessmentID != nil && (err != nil || existingID != *assessmentID) {
 			return ErrCodeReviewAssessmentState
+		}
+		if assessmentID != nil {
+			// Commit terminal retirement and request settlement together. Older
+			// fallback-shaped retirement records are normalized on replay.
+			detail := models.CodeReviewFullRetiredPrefix + reason
+			retired, err := tx.Exec(ctx, `UPDATE code_review_revision_assessments
+				SET status='superseded',failure_detail=$4,completed_at=COALESCE(completed_at,now()),superseded_at=COALESCE(superseded_at,now())
+				WHERE org_id=$1 AND id=$2 AND session_id=$3 AND review_scope='full'
+				AND publication_receipt IS NULL AND github_review_id IS NULL
+				AND ((status IN ('reserved','running') AND publication_state='not_started')
+				  OR (status='publishing' AND publication_state='reserved' AND result_origin IS NOT NULL)
+				  OR (status='superseded' AND publication_state IN ('not_started','reserved') AND failure_detail IN ($4,$5,$6)))`,
+				orgID, *assessmentID, sessionID, detail, "full_review:"+reason, "full_review_queued:"+reason)
+			if err != nil {
+				return err
+			}
+			if retired.RowsAffected() != 1 {
+				return ErrCodeReviewAssessmentState
+			}
+			if err := discardFullReviewFallback(ctx, tx, state, models.FullReviewFallbackRequestID(*assessmentID).String()); err != nil {
+				return err
+			}
 		}
 		if _, err := reviews.MarkActiveReviewStale(ctx, orgID, sessionID, reason); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

@@ -62,6 +62,10 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 			return err
 		}
 		registerCodeReviewRecheckDeadLetterReconciliation(ctx, stores, logger, a)
+		if reason := models.FullReviewRetirementReason(stringPtrValue(a.FailureDetail)); a.ReviewScope == models.CodeReviewScopeFull && a.Status == models.CodeReviewAssessmentSuperseded && reason != "" {
+			job := runCodeReviewPayload{OrgID: a.OrgID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID, SessionID: a.SessionID}
+			return retireIneligibleFullReview(ctx, stores, services, job, &a.ID, reason)
+		}
 		// The repair sweep also sends terminal full assessments here when their
 		// original controller stopped before persisting the replacement request.
 		if (a.Status == models.CodeReviewAssessmentSuperseded || a.Status == models.CodeReviewAssessmentFailed) && a.FailureDetail != nil &&

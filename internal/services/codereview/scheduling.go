@@ -320,6 +320,36 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 	result := ReviewRequestedResult{Processed: true, Deferred: true}
 	err := s.scheduling.store.WithLockedPR(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
 		scoped := s.transactionalService(tx)
+		var pending scheduledReviewIntent
+		if state.PendingInput != nil {
+			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
+				return err
+			}
+		}
+		// Prune retired fallback authority before it can force a generation,
+		// revoke another controller or overwrite a new explicit request.
+		if pending.Input.RequestContext != nil && pending.Input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, pending.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				pending = scheduledReviewIntent{}
+				if !input.ExplicitRequest && input.ChangeReason == "" && input.HeadSHA == "" && input.ChangeKey == "" {
+					return nil // wake that was hydrating only the retired intent
+				}
+			}
+		}
+		if input.RequestContext != nil && input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				result = ReviewRequestedResult{Processed: true, Reused: true, IgnoredReason: "source_review_retired"}
+				return nil
+			}
+		}
 		// Legacy full-review joins have no assessment link. Settle them before
 		// replay or generation advancement can retarget their recorded session.
 		if err := db.SettleCompletedFullReviewJoins(ctx, tx, input.OrgID, input.PullRequestID); err != nil {
@@ -446,12 +476,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		}
 		if latestErr == nil {
 			if err := adoptLegacyScheduledSession(ctx, tx, state, latest, snapshot.BaseRef, now); err != nil {
-				return err
-			}
-		}
-		var pending scheduledReviewIntent
-		if state.PendingInput != nil {
-			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
 				return err
 			}
 		}
@@ -926,6 +950,15 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		var intent scheduledReviewIntent
 		if err := json.Unmarshal(current.PendingInput, &intent); err != nil {
 			return err
+		}
+		if intent.Input.RequestContext != nil && intent.Input.RequestContext.Source == "assessment_fallback" {
+			discarded, err := db.DiscardRetiredFullReviewFallback(ctx, tx, current, intent.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if discarded {
+				return finish()
+			}
 		}
 		// Evidence admission owns these deliberately unhydrated intents. Its
 		// active/context wait must survive this full-review dispatch phase.

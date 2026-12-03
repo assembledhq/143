@@ -10,8 +10,8 @@ import (
 )
 
 // StageLegacyCodeReviewPublication persists the exact external request before
-// the first send. The controller's original lease and payload identity own the
-// write, and retries cannot replace a previously staged request.
+// the first send. The controller's lease and payload identity own the write.
+// Replacing a proven unsent approval requires RestageUnsentLegacyApproval.
 func (s *CodeReviewStore) StageLegacyCodeReviewPublication(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string, publication json.RawMessage) error {
 	var id uuid.UUID
 	return s.db.QueryRow(ctx, `
@@ -21,6 +21,32 @@ func (s *CodeReviewStore) StageLegacyCodeReviewPublication(ctx context.Context, 
 		  AND lease_expires_at > clock_timestamp()
 		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
 		  AND NOT payload ? 'legacy_publication'
+		RETURNING id
+	`, orgID, jobID, token, sessionID, outputKey, publication).Scan(&id)
+}
+
+// RestageUnsentLegacyApproval replaces a proven unsent approval immediately
+// before sending the revalidated non-approval. The replacement clears prior
+// send proof, so a crash after this commit requires receipt reconciliation.
+func (s *CodeReviewStore) RestageUnsentLegacyApproval(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string, publication json.RawMessage) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `
+		UPDATE jobs
+		SET payload = jsonb_set(payload, '{legacy_publication}', $6::jsonb)
+		WHERE org_id=$1 AND id=$2 AND lock_token=$3 AND status='running' AND job_type='run_code_review'
+		  AND lease_expires_at > clock_timestamp()
+		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
+		  AND payload#>'{legacy_publication,no_write_attempted}' = 'true'::jsonb
+		  AND payload#>>'{legacy_publication,Request,Decision}' = 'approved'
+		  AND ($6::jsonb)#>>'{Request,Decision}' IN ('comment_only', 'needs_human_review', 'blocked')
+		  AND ($6::jsonb)#>>'{Request,HeadSHA}' = payload#>>'{legacy_publication,Request,HeadSHA}'
+		  AND ($6::jsonb)#>>'{Request,OutputKey}' = $5
+		  AND NOT ($6::jsonb ?| ARRAY['no_write_attempted', 'formal_approval_not_attempted'])
+		  AND EXISTS (
+		      SELECT 1 FROM code_review_session_metadata m
+		      WHERE m.org_id=$1 AND m.session_id=$4::uuid AND m.review_output_key=$5
+		        AND m.status IN ('queued','running') AND m.github_review_id IS NULL
+		  )
 		RETURNING id
 	`, orgID, jobID, token, sessionID, outputKey, publication).Scan(&id)
 }

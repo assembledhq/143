@@ -17,10 +17,10 @@ import { getActiveOrgId } from "@/lib/active-org";
 import { api, ApiError } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 import {
-  effectivePolicyValue, isPolicyFieldCustomized, policyDependencies, policyFieldGroups, policyFieldLabel, policyFields, policyValue, updatePolicyDraft,
-  type PolicyAgentChoice,
+  effectivePolicyValue, isPolicyFieldCustomized, policyDependencies, policyFieldGroups, policyFieldLabel, policyFields, policyValue, repositoryPolicyPatch, updatePolicyDraft,
+  type PolicyAgentChoice, type RepositoryPolicyDraft,
 } from "@/lib/repository-review-policy";
-import type { CodeReviewDescriptionRequirement, CodeReviewPromptExamplesResponse, RepositoryPolicyPatch, RepositoryPolicyRevision, RepositoryReviewPolicy } from "@/lib/types";
+import type { CodeReviewDescriptionRequirement, CodeReviewPromptExamplesResponse, RepositoryPolicyRevision, RepositoryReviewPolicy } from "@/lib/types";
 import { PolicyAgentEditor, PolicyLines, PolicyRequirementsEditor, PolicyReviewersEditor, PolicySelect, PolicyValueSummary, policyOutcomes } from "./repository-policy-fields";
 
 type PolicyField = typeof policyFields[number];
@@ -50,7 +50,7 @@ function PolicySettingInput({ field, value, unavailable, groups, examples, recom
   groups: AgentModelGroup[];
   examples?: CodeReviewPromptExamplesResponse;
   recommendedPrompt: string;
-  onChange: (value: unknown, source?: RepositoryPolicyPatch["source"]) => void;
+  onChange: (value: unknown, source?: "manual" | "example") => void;
 }) {
   switch (field.kind) {
     case "boolean":
@@ -132,13 +132,13 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
     staleTime: 0,
   });
   const save = useMutation({
-    mutationFn: (request: { patch: RepositoryPolicyPatch } | PreviewSelection) => {
+    mutationFn: (request: { patch: RepositoryPolicyDraft } | PreviewSelection) => {
       const activeOrganization = getActiveOrgId();
       if (!drafts.isActive() || !activeOrganization || activeOrganization !== organizationID) {
         throw new ApiError("CODE_REVIEW_POLICY_VERSION_CONFLICT", "Switch back to the organization to save this draft.");
       }
       return "patch" in request
-        ? api.codeReviews.patchRepositoryPolicy(repositoryID, request.patch)
+        ? api.codeReviews.patchRepositoryPolicy(repositoryID, repositoryPolicyPatch(request.patch))
         : api.codeReviews.applyRepositoryPolicyRevision(repositoryID, request.expected, request.versionID);
     },
     onSuccess: (result) => {
@@ -182,7 +182,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   const change = (field: PolicyField, operation: Parameters<typeof updatePolicyDraft>[3]) => {
     onDraftChange({ patch: updatePolicyDraft(policy, patch, field.key, operation) });
   };
-  const submit = (request: { patch: RepositoryPolicyPatch } | PreviewSelection) => {
+  const submit = (request: { patch: RepositoryPolicyDraft } | PreviewSelection) => {
     onDraftChange({ patch, pending: true });
     save.mutate(request);
   };

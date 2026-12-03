@@ -239,3 +239,127 @@ func TestLegacyPublicationPersistsDefinitePreSendFailurePostgres(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyPublicationRestagesOnlyProvenUnsentApprovalPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		ambiguous  bool
+		loseProof  bool
+		oldReceipt bool
+		expired    bool
+	}{
+		{name: "revalidated non-approval replaces the proven unsent approval"},
+		{name: "a lost non-approval response recovers the downgraded verdict", ambiguous: true},
+		{name: "a stale snapshot cannot override current send proof", loseProof: true},
+		{name: "an expired controller cannot restage an approval", expired: true},
+		{name: "a stored receipt prevents restaging", oldReceipt: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+			require.NoError(t, err, "model a legacy review admitted without an assessment")
+			policy := models.DefaultCodeReviewPolicyConfig()
+			policy.ApprovalMode = models.CodeReviewApprovalModeApproveAcceptable
+			_, err = pool.Exec(ctx, `UPDATE code_review_policies SET approval_mode=$3 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.job.PolicyID, policy.ApprovalMode)
+			require.NoError(t, err, "let the captured policy allow approvals")
+			_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+			require.NoError(t, err, "give the original controller sufficient lease")
+			initial := db.CompleteCodeReviewParams{
+				SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true,
+				FinalReviewBody: "All required checks passed.",
+			}
+			publisher := &legacyReceiptPublisher{}
+			noWrite := errors.New("provider did not attempt a write")
+			publisher.submitErr = errors.Join(codereviewsvc.ErrReviewPublicationNotAttempted, noWrite)
+			services := &Services{CodeReviews: publisher}
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "read the active legacy review")
+			_, _, err = submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, nil, initial.Decision, initial.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &initial)
+			require.ErrorIs(t, err, noWrite, "the original approval must stop before any provider write")
+
+			// The next controller claim loads the durable job checkpoint.
+			readJob := func() runCodeReviewPayload {
+				var raw json.RawMessage
+				require.NoError(t, pool.QueryRow(ctx, `SELECT payload FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&raw), "load the persisted publication intent")
+				var job runCodeReviewPayload
+				require.NoError(t, json.Unmarshal(raw, &job), "decode the exact staged request")
+				return job
+			}
+			job := readJob()
+			require.NotNil(t, job.LegacyPublication, "the original approval should have a durable checkpoint")
+			require.True(t, job.LegacyPublication.NoWriteAttempted, "the checkpoint must record affirmative no-write proof")
+			if tt.expired {
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "expire the controller's lease after it read its payload")
+			} else if tt.loseProof {
+				require.NoError(t, f.stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(ctx, job.OrgID, f.jobID, f.token, job.SessionID, job.OutputKey, false, false),
+					"remove the persisted no-write proof after this controller read it")
+			} else if tt.oldReceipt {
+				_, err := f.stores.CodeReviews.RecordGitHubReview(ctx, job.OrgID, job.SessionID, 56, "https://example.invalid/review/56", initial.FinalReviewBody)
+				require.NoError(t, err, "record a receipt after this controller loaded its metadata")
+			} else {
+				require.ErrorIs(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), job), errLegacyPublicationRevalidate,
+					"resume must revalidate before any send")
+			}
+			live := db.CompleteCodeReviewParams{
+				SessionID: initial.SessionID, Decision: models.CodeReviewDecisionNeedsHumanReview,
+				FinalReviewBody: "A required check failed.",
+			}
+			lostResponse := errors.New("non-approval response lost")
+			publisher.submitErr = nil
+			if tt.ambiguous {
+				publisher.submitErr = lostResponse
+				publisher.cancelSubmit = func() {
+					intent := readJob().LegacyPublication
+					require.NotNil(t, intent, "restaged intent must be durable before reaching GitHub")
+					require.False(t, intent.NoWriteAttempted, "an attempted replacement may now have reached GitHub")
+					require.Equal(t, live, intent.Completion, "the replacement verdict must already be durable")
+				}
+			}
+			result, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, job, metadata, nil, live.Decision, live.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &live)
+			if tt.expired || tt.loseProof || tt.oldReceipt {
+				require.Error(t, err, "restaging must require the current lease, affirmative proof, and absence of a stored receipt")
+				require.False(t, sent, "a denied restage must not submit")
+				require.Len(t, publisher.requests, 1, "only the initial pre-write provider call may be present")
+				require.Equal(t, initial, readJob().LegacyPublication.Completion, "a denied restage must keep the original checkpoint")
+				if tt.oldReceipt {
+					recorded, err := f.stores.CodeReviews.GetBySessionID(ctx, job.OrgID, job.SessionID)
+					require.NoError(t, err, "read the protected stored receipt")
+					require.Equal(t, new(int64(56)), recorded.GitHubReviewID, "the old receipt should remain bound to its original conclusion")
+				}
+				return
+			}
+			require.Len(t, publisher.requests, 2, "the live non-approval should use the original publication slot after the proven no-write")
+			require.Equal(t, codereviewsvc.SubmitReviewDecisionNeedsHumanReview, publisher.requests[1].Decision, "the retry must not send the old approval")
+			require.Equal(t, job.OutputKey, publisher.requests[1].OutputKey, "the new request must retain the original external identity")
+			require.Len(t, publisher.lookups, 1, "affirmative no-write proof bypasses an unnecessary recovery lookup")
+			checkpoint := readJob()
+			require.Equal(t, live, checkpoint.LegacyPublication.Completion, "persist only the live non-approval for subsequent reconciliation")
+			require.Equal(t, live, job.LegacyPublication.Completion, "the live worker must complete with the same checkpoint")
+			if tt.ambiguous {
+				require.ErrorIs(t, err, lostResponse, "retain uncertainty if the new write could have reached GitHub")
+				require.False(t, checkpoint.LegacyPublication.NoWriteAttempted, "proof from the original approval cannot authorize a second non-approval send")
+				publisher.found = true
+				publisher.result = codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", Body: live.FinalReviewBody}
+				require.NoError(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), checkpoint), "confirmation should complete the exact downgraded verdict read-only")
+				require.Equal(t, checkpoint.LegacyPublication.Request, publisher.lookups[1], "look up the new checkpoint rather than the abandoned approval")
+			} else {
+				require.NoError(t, err, "a proven unsent approval should publish the revalidated non-approval")
+				require.True(t, sent, "report the successful live non-approval send")
+				completion := job.LegacyPublication.Completion
+				setCodeReviewCompletionReceipt(&completion, result)
+				_, err = f.stores.CodeReviews.CompleteReview(ctx, job.OrgID, completion)
+				require.NoError(t, err, "complete the original session using the revalidated result")
+			}
+			full, err := f.stores.CodeReviews.GetBySessionID(ctx, job.OrgID, job.SessionID)
+			require.NoError(t, err, "read the confirmed session")
+			require.Equal(t, &live.Decision, full.Decision, "the confirmed session must display the current non-approval")
+			require.Equal(t, &live.FinalReviewBody, full.FinalReviewBody, "the review must show why the approved verdict changed")
+		})
+	}
+}

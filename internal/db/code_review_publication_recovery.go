@@ -49,14 +49,21 @@ func (s *CodeReviewAssessmentStore) ClaimFinalApprovalRepair(ctx context.Context
 // RestoreRepairedApprovalPublication clears uncertainty only when a provider
 // confirmed the previous rolling summary and durable proof excludes an earlier
 // ambiguous formal approval. The caller must hold the PR publication lock.
-func (s *CodeReviewAssessmentStore) RestoreRepairedApprovalPublication(ctx context.Context, orgID, id uuid.UUID, generation int64, inputDigest string) error {
-	tag, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments
+func (s *CodeReviewAssessmentStore) RestoreRepairedApprovalPublication(ctx context.Context, orgID, id uuid.UUID, generation int64, inputDigest, previousOutputKey string, previousReviewID int64, previousBody string) error {
+	tag, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments a
 	 SET publication_state='reserved',failure_detail=NULL
-	 WHERE org_id=$1 AND id=$2 AND generation=$3 AND input_digest=$4 AND status='publishing'
-	 AND publication_state='uncertain' AND failure_detail IN ($5,$6) AND decision='approved'
-	 AND result_origin IS NOT NULL AND previous_published_assessment_id IS NOT NULL
-	 AND submitted_commit_sha=head_sha AND publication_receipt IS NULL AND github_review_id IS NULL`,
-		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalFinalRepair)
+	 WHERE a.org_id=$1 AND a.id=$2 AND a.generation=$3 AND a.input_digest=$4 AND a.status='publishing'
+	 AND a.publication_state='uncertain' AND a.failure_detail IN ($5,$6) AND a.decision='approved'
+	 AND a.result_origin IS NOT NULL AND a.submitted_commit_sha=a.head_sha
+	 AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
+	 AND (a.previous_published_assessment_id IS NOT NULL OR (a.review_scope='full' AND EXISTS (
+	     SELECT 1 FROM code_review_session_metadata prior
+	     WHERE prior.org_id=a.org_id AND prior.repository_id=a.repository_id AND prior.pull_request_id=a.pull_request_id
+	       AND prior.session_id<>a.session_id AND prior.status='completed' AND prior.review_output_key=$7
+	       AND prior.github_review_id=$8 AND prior.final_review_body=$9 AND btrim(prior.final_review_body)<>''
+	 )))`,
+		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalFinalRepair,
+		previousOutputKey, previousReviewID, previousBody)
 	if err != nil {
 		return err
 	}

@@ -20,19 +20,18 @@ import (
 
 var errFullAssessmentInputsChanged = errors.New("full assessment inputs changed before publication")
 
-const fullAssessmentIneligibleReason = "review no longer eligible"
-const fullAssessmentIneligibleDetail = "full_review:" + fullAssessmentIneligibleReason
-const fullAssessmentPolicyDisabledReason = "repository review policy disabled"
-const fullAssessmentPolicyDisabledDetail = "full_review:" + fullAssessmentPolicyDisabledReason
+const fullAssessmentIneligibleReason = models.CodeReviewFullIneligibleReason
+const fullAssessmentPolicyDisabledReason = models.CodeReviewFullPolicyDisabledReason
+const fullAssessmentPolicyDisabledDetail = models.CodeReviewFullRetiredPrefix + fullAssessmentPolicyDisabledReason
 
 func fullAssessmentRetirementReason(cause error, detail string) string {
 	switch {
-	case errors.Is(cause, codereviewsvc.ErrAssessmentPolicyDisabled), detail == fullAssessmentPolicyDisabledDetail:
+	case errors.Is(cause, codereviewsvc.ErrAssessmentPolicyDisabled):
 		return fullAssessmentPolicyDisabledReason
-	case errors.Is(cause, codereviewsvc.ErrReviewIneligible), detail == fullAssessmentIneligibleDetail:
+	case errors.Is(cause, codereviewsvc.ErrReviewIneligible):
 		return fullAssessmentIneligibleReason
 	default:
-		return ""
+		return models.FullReviewRetirementReason(detail)
 	}
 }
 
@@ -486,7 +485,7 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 	detail := "full_review:" + reason
 	retirementReason := fullAssessmentRetirementReason(cause, stringPtrValue(assessment.FailureDetail))
 	if retirementReason != "" {
-		detail = "full_review:" + retirementReason
+		return retireIneligibleFullReview(ctx, stores, services, job, &assessment.ID, retirementReason)
 	}
 	current, err := stores.CodeReviewAssessments.GetByID(ctx, assessment.OrgID, assessment.ID)
 	if err != nil {
@@ -502,9 +501,6 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 		}
 	} else if current.Status != models.CodeReviewAssessmentSuperseded || current.FailureDetail == nil || *current.FailureDetail != detail {
 		return db.ErrCodeReviewAssessmentState
-	}
-	if retirementReason != "" {
-		return retireIneligibleFullReview(ctx, stores, services, job, &current.ID, retirementReason)
 	}
 	if _, err := stores.CodeReviews.MarkStale(ctx, current.OrgID, current.SessionID, reason); err != nil {
 		return err

@@ -1085,7 +1085,7 @@ func TestCodeReviewPolicyEditSource_Validate(t *testing.T) {
 		name    string
 		value   CodeReviewPolicyEditSource
 		wantErr bool
-	}{{name: "manual", value: CodeReviewPolicyEditSourceManual}, {name: "example", value: CodeReviewPolicyEditSourceExample}, {name: "reset", value: CodeReviewPolicyEditSourceReset}, {name: "invalid", value: "prompt text", wantErr: true}}
+	}{{name: "manual", value: CodeReviewPolicyEditSourceManual}, {name: "example", value: CodeReviewPolicyEditSourceExample}, {name: "reset", value: CodeReviewPolicyEditSourceReset}, {name: "mixed", value: CodeReviewPolicyEditSourceMixed}, {name: "invalid", value: "prompt text", wantErr: true}}
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {

@@ -1702,12 +1702,12 @@
     },
     {
       "id": "internal/db/code_review_loop_guard.go:stopFullReviewFallbackLoop",
-      "source_sha256": "501cc5b061a71a2af6b7e6755de880ec4150cec7282b3385cfd8e355d7528634",
+      "source_sha256": "3028cd3f7e1285ca9425b7348491df81e6d2b3976bb44dd686e815ec844bf26f",
       "operation": "bounded full-review fallback cancellation",
       "owner": "stopFullReviewFallbackLoop in internal/db",
       "predicate": "Locks exact assessment/PR; counts same contract/head fallback chain; if >=limit cancels assessment/metadata/requests, bulk sets cancel_requested on chain sessions' pending/running/awaiting_input threads and enqueues status comment.",
       "lock": "Supplied PR transaction; assessment FOR UPDATE then broad thread UPDATE; implicit session/message/job FKs and caller PR advisory order remain relevant.",
-      "stale_result": "Already loop-stopped returns true; below threshold false. Bulk intent has no exact thread-turn/admission epoch, so successor in same session can be cancelled.",
+      "stale_result": "Already loop-stopped returns true; below threshold false. Bulk intent has no exact thread-turn/admission epoch, so successor in same session can be cancelled. Terminal retirement on disablement or ineligibility starts no replacement and does not count toward an automatic restart chain.",
       "classification": "unfenced-needs-conversion",
       "migration": "0a: canonical exact-turn bulk intent under PR then parent/stable sibling locks, retain status-comment outbox atomicity; rejection rolls whole domain cancel or explicitly skips obsolete lane before any wake.",
       "canonical_target": "RecordCancelIntentInTx",
@@ -2016,12 +2016,12 @@
     },
     {
       "id": "internal/db/code_review_schedule_assessment.go:CodeReviewScheduleStore.SettleIneligibleFullReview",
-      "source_sha256": "9c4beb37b007271d298a1ce17e00f6434aff6bddd7d25da936be17aca7b1cac2",
+      "source_sha256": "c40107040d078f217a35f7d1cff690e84d250ada57fa085342048a5cabb84a58",
       "operation": "Settle an ineligible full-review controller and its joined requests",
       "owner": "CodeReviewScheduleStore",
       "predicate": "Match the tenant, repository, pull request and admitted session. Retain any session with a recorded GitHub receipt.",
       "lock": "WithLockedPR holds the transaction and pull-request advisory lock during metadata and scheduler updates.",
-      "stale_result": "Only release the active slot for the matching controller. Preserve newer owners and pending input.",
+      "stale_result": "Settles the exact unsent full assessment, metadata and scheduler joins in one PR-locked transaction. Cancels only its deterministic pending fallback and preserves newer active owners or pending requests.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
       "evidence": [
@@ -8113,12 +8113,12 @@
     },
     {
       "id": "internal/services/codereview/recheck_admission.go:Service.FallbackAssessmentToFull",
-      "source_sha256": "0a94c6851a3e943ae6431fbe7bae8470cd0a3896a0f2dd23491c435571ea0114",
+      "source_sha256": "76bda772296b45cd4b5cb9fe13120487b8d9427aa31a61c751e326065e4782b0",
       "operation": "Service.FallbackAssessmentToFull: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed guard expressions: (a.ReviewScope != models.CodeReviewScopeEvidenceOnly && a.ReviewScope != models.CodeReviewScopeFull) || (a.Status != models.CodeReviewAssessmentFailed && a.Status != models.CodeReviewAssessmentCompleted && a.Status != models.CodeReviewAssessmentSuperseded)",
       "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: s.requestFullAssessmentReview -> internal/services/codereview/recheck_admission.go:Service.requestFullAssessmentReview; s.requestFullAssessmentReview(ctx, ScheduleRequestInput{OrgID: orgID, PullRequestID: a.PullRequestID, RequestID: requestID, Mode: models.CodeReviewForceFresh, Reason: reason}, a.RepositoryID, &ReviewRequestContext{Source: \"assessment_fallback\", Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory}, true, false) -> internal/services/codereview/recheck_admission.go:Service.requestFullAssessmentReview",
-      "stale_result": "Observed guard/error branches: (a.ReviewScope != models.CodeReviewScopeEvidenceOnly && a.ReviewScope != models.CodeReviewScopeFull) || (a.Status != models.CodeReviewAssessmentFailed && a.Status != models.CodeReviewAssessmentCompleted && a.Status != models.CodeReviewAssessmentSuperseded). These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "A superseded full assessment with a current or historical terminal retirement reason can only finish settlement. Genuine fallback work retains the stable per-assessment request identity and loop guard.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -8230,7 +8230,7 @@
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed SQL predicates: WHERE m.org_id=$1 AND m.pull_request_id=$2 AND t.label LIKE 'Code review:%' GROUP BY m.session_id) starts",
       "lock": "Observed transaction/lock syntax: s.scheduling.store.WithLockedPR. This does not establish caller ownership or lock order.",
-      "stale_result": "Observed guard/error branches: err != nil && !errors.Is(err, pgx.ErrNoRows). These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "Observed guard/error branches: err != nil && !errors.Is(err, pgx.ErrNoRows). These are syntax observations, not a proven stale-result contract. A fallback belonging to a retired full review cannot dispatch even if a legacy request row already settled.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -8339,7 +8339,7 @@
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed SQL predicates: WHERE org_id=$1 AND id=$2 | WHERE org_id=$1 AND id=$2 AND status='pending' | WHERE org_id=$1 AND id=$2 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND session_id=$3 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND status='pending' | WHERE org_id=$1 AND session_id=$2)",
       "lock": "Observed transaction/lock syntax: FOR UPDATE; s.scheduling.store.WithLockedPR. This does not establish caller ownership or lock order.",
-      "stale_result": "An idempotent replay retains its recorded disposition. Under the PR scheduler lock, a new dashboard request returns ErrReviewIneligible when effective repository policy disables reviews, and no new request joins an active session while disabled. Joining requires an open PR, matching active session, revision and effective policy ID, and no forced restart. Requests made after a policy change remain pending for dispatch under the current policy. Automatic inputs retain their policy wait and superseded-generation handling.",
+      "stale_result": "An idempotent replay retains its recorded disposition. Under the PR scheduler lock, a new dashboard request returns ErrReviewIneligible when effective repository policy disables reviews, and no new request joins an active session while disabled. Joining requires an open PR, matching active session, revision and effective policy ID, and no forced restart. Requests made after a policy change remain pending for dispatch under the current policy. Automatic inputs retain their policy wait and superseded-generation handling. Discard retired fallback deliveries before creating requests or inheriting their force flag.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -11036,12 +11036,12 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:supersedeUnsentFullPublication",
-      "source_sha256": "e7e62775af044b4f8b9a4c9ec50c1ab07fa6768b27bb598a03f8d616dcbe5e58",
+      "source_sha256": "0168f56b057e63f37a5fabc54e927ce51bcc97f8c89e300c4e1d529662d025fa",
       "operation": "Supersede a full assessment whose captured inputs can no longer be published",
       "owner": "Full review publication worker",
       "predicate": "Match the generation and input digest of an unsent assessment, or resume the matching supersession.",
       "lock": "The store controls conditional state changes and scheduler settlement for the admitted pull request.",
-      "stale_result": "An ineligible repository retires its review. A change to eligible inputs can request a replacement.",
+      "stale_result": "Retirement due to disablement or ineligibility is atomic with scheduler settlement. Changed eligible inputs retain their durable replacement fallback.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
       "evidence": [
@@ -11583,12 +11583,12 @@
     },
     {
       "id": "internal/worker/code_review_recheck_handler.go:newRunCodeReviewRecheckHandler",
-      "source_sha256": "e53e6116170d6b370fc031188d4e273171e0488b00f89805f601058c0d2e9e8e",
+      "source_sha256": "6fe90ce186bd1a2b4b2da1a0c0a4279abe4f8ed1b536b499814708da944c3569",
       "operation": "newRunCodeReviewRecheckHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewRecheckHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/worker/code_review_recheck_handler.go:failCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:registerCodeReviewRecheckDeadLetterReconciliation; internal/worker/code_review_recheck_handler.go:resumeCodeReviewRecheckPublication; internal/worker/code_review_recheck_handler.go:settleCodeReviewAssessment; stores.CodeReviewRechecks.FailTerminalJob; no independent authorization proof inferred.",
       "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: stores.CodeReviewRechecks.FailTerminalJob; stores.CodeReviewRechecks.FailTerminalJob(ctx, a.OrgID, a.ID, \"bound continuation job ended without an exact turn receipt\")",
-      "stale_result": "Observed guard/error branches: (a.Status == models.CodeReviewAssessmentSuperseded || a.Status == models.CodeReviewAssessmentFailed) && a.FailureDetail != nil && (strings.HasPrefix(*a.FailureDetail, \"full_review:\") || strings.HasPrefix(*a.FailureDetail, \"full_review_queued:\")); a.Status = (models.CodeReviewAssessmentRunning); a.Status == models.CodeReviewAssessmentCompleted || a.Status == models.CodeReviewAssessmentCancelled || a.Status == models.CodeReviewAssessmentSuperseded; a.Status == models.CodeReviewAssessmentFailed; a.Status == models.CodeReviewAssessmentPublishing || a.ResultOrigin != nil; a.Status == models.CodeRev [excerpt; see symbol source]. These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "Observed guard/error branches: (a.Status == models.CodeReviewAssessmentSuperseded || a.Status == models.CodeReviewAssessmentFailed) && a.FailureDetail != nil && (strings.HasPrefix(*a.FailureDetail, \"full_review:\") || strings.HasPrefix(*a.FailureDetail, \"full_review_queued:\")); a.Status = (models.CodeReviewAssessmentRunning); a.Status == models.CodeReviewAssessmentCompleted || a.Status == models.CodeReviewAssessmentCancelled || a.Status == models.CodeReviewAssessmentSuperseded; a.Status == models.CodeReviewAssessmentFailed; a.Status == models.CodeReviewAssessmentPublishing || a.ResultOrigin != nil; a.Status == models.CodeRev [excerpt; see symbol source]. These are syntax observations, not a proven stale-result contract. A current or historical terminal full retirement only finishes settlement. A distinct full fallback marker can start a replacement after publication guards pass.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [

@@ -1030,6 +1030,11 @@ func (s *Service) FallbackAssessmentToFull(ctx context.Context, orgID, assessmen
 		return err
 	}
 	if a.ReviewScope == models.CodeReviewScopeFull {
+		if a.FailureDetail != nil && a.Status == models.CodeReviewAssessmentSuperseded {
+			if retirement := models.FullReviewRetirementReason(*a.FailureDetail); retirement != "" {
+				return s.scheduling.store.SettleIneligibleFullReview(ctx, orgID, a.RepositoryID, a.PullRequestID, a.SessionID, &a.ID, retirement)
+			}
+		}
 		const restartLimit = 3
 		const reason = "Review cancelled after three consecutive attempts could not publish on unchanged analysis inputs. Push a new revision or explicitly request a fresh review to retry."
 		stopped, err := s.scheduling.store.StopFullReviewFallbackLoop(ctx, orgID, assessmentID, restartLimit, reason)
@@ -1044,7 +1049,7 @@ func (s *Service) FallbackAssessmentToFull(ctx context.Context, orgID, assessmen
 	if (a.ReviewScope != models.CodeReviewScopeEvidenceOnly && a.ReviewScope != models.CodeReviewScopeFull) || (a.Status != models.CodeReviewAssessmentFailed && a.Status != models.CodeReviewAssessmentCompleted && a.Status != models.CodeReviewAssessmentSuperseded) {
 		return errors.New("assessment must be terminal before a full fallback")
 	}
-	requestID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-review-full-fallback:"+assessmentID.String()))
+	requestID := models.FullReviewFallbackRequestID(assessmentID)
 	var manifest ReviewInputManifest
 	if err := json.Unmarshal(a.InputManifest, &manifest); err != nil {
 		return fmt.Errorf("decode fallback request input: %w", err)

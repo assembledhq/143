@@ -61,10 +61,8 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 				return result, true, nil
 			}
 		}
-		if staged.Request.Decision == codereviewsvc.SubmitReviewDecisionApproved && request.Decision != staged.Request.Decision {
-			if staged.NoWriteAttempted {
-				return result, false, fmt.Errorf("%w: %w", errLegacyPublicationRestored, codereviewsvc.ErrReviewIneligible)
-			}
+		downgraded := staged.Request.Decision == codereviewsvc.SubmitReviewDecisionApproved && request.Decision != staged.Request.Decision
+		if downgraded && !staged.NoWriteAttempted {
 			if !staged.FormalApprovalNotAttempted {
 				return result, false, pendingLegacyCodeReviewReceipt("live review no longer authorizes the staged approval")
 			}
@@ -80,12 +78,34 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 			}
 			return result, false, pendingLegacyCodeReviewReceipt("live review no longer authorizes the staged approval")
 		}
+		noWrite, noFormal := staged.NoWriteAttempted, staged.FormalApprovalNotAttempted
+		var replacement *legacyCodeReviewPublication
+		if downgraded {
+			// The original approval is known to have never reached GitHub.
+			// Keep its publication identity and restage only the revalidated outcome.
+			next := staged.Request
+			next.Decision, next.Body, next.Comments = request.Decision, request.Body, request.Comments
+			replacement = &legacyCodeReviewPublication{Request: next, Completion: completion}
+		}
 		request = staged.Request
+		if replacement != nil {
+			request = replacement.Request
+		}
 		err = db.RunWithCodeReviewPublicationPolicyFence(ctx, tx, job.OrgID, job.RepositoryID, func(fence db.DBTX) error {
 			if err := verifyCodeReviewPublicationPolicy(ctx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision); err != nil {
 				return err
 			}
-			if staged.NoWriteAttempted || staged.FormalApprovalNotAttempted {
+			if replacement != nil {
+				raw, err := json.Marshal(replacement)
+				if err != nil {
+					return err
+				}
+				if err := stores.CodeReviews.RestageUnsentLegacyApproval(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, raw); err != nil {
+					return err
+				}
+				// The caller uses this checkpoint to complete the original session.
+				*staged = *replacement
+			} else if noWrite || noFormal {
 				if err := stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, false, false); err != nil {
 					return err
 				}
@@ -97,8 +117,8 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 			result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
 			return submitErr
 		})
-		if staged.NoWriteAttempted || staged.FormalApprovalNotAttempted {
-			err = recordLegacySendProof(ctx, stores, job, staged.NoWriteAttempted, err)
+		if noWrite || noFormal {
+			err = recordLegacySendProof(ctx, stores, job, noWrite, err)
 		}
 		return result, false, err
 	}

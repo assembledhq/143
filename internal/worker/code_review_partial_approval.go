@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/jackc/pgx/v5"
 )
 
 // submitAssessmentPublication runs while the PR and worker lease are locked.
@@ -47,22 +49,26 @@ func hasAssessmentFormalApprovalNotAttempted(assessment models.CodeReviewAssessm
 // Reconcile exact receipts after publication eligibility changes. Restoring the
 // summary may only clear uncertainty when no formal approval POST was attempted.
 func reconcileAssessmentPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, allowRepair bool) (result codereviewsvc.SubmitReviewResult, found, restored bool, err error) {
-	if allowRepair && hasAssessmentFormalApprovalNotAttempted(assessment) && request.ExistingReviewID != 0 &&
-		request.Decision == codereviewsvc.SubmitReviewDecisionApproved && assessment.PreviousPublishedAssessmentID != nil {
+	if allowRepair && hasAssessmentFormalApprovalNotAttempted(assessment) && request.ExistingReviewID > 0 &&
+		request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
 		repairer, ok := services.CodeReviews.(interface {
 			RepairIncompleteApprovalPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 		})
 		if ok {
-			request.PreviousPublishedBody, err = previousAssessmentPublicationBody(ctx, stores, assessment, request)
+			body, authoritative, err := priorRollingPublicationBody(ctx, stores, assessment, request)
 			if err != nil {
 				return result, false, false, err
 			}
-			result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request)
-			if err != nil || found || !result.SummaryRestored {
-				return result, found, false, err
+			if authoritative {
+				request.PreviousPublishedBody = body
+				result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request)
+				if err != nil || found || !result.SummaryRestored {
+					return result, found, false, err
+				}
+				err = stores.CodeReviewAssessments.RestoreRepairedApprovalPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation,
+					assessment.InputDigest, request.PreviousOutputKey, request.ExistingReviewID, body)
+				return result, false, err == nil, err
 			}
-			err = stores.CodeReviewAssessments.RestoreRepairedApprovalPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
-			return result, false, err == nil, err
 		}
 	}
 	reconciler, ok := services.CodeReviews.(interface {
@@ -73,6 +79,33 @@ func reconcileAssessmentPublication(ctx context.Context, stores *Stores, service
 	}
 	result, found, err = reconciler.ReconcileAssessmentPublication(ctx, request)
 	return result, found, false, err
+}
+
+func priorRollingPublicationBody(ctx context.Context, stores *Stores, assessment models.CodeReviewAssessment, req codereviewsvc.SubmitReviewRequest) (string, bool, error) {
+	if assessment.PreviousPublishedAssessmentID != nil {
+		body, err := previousAssessmentPublicationBody(ctx, stores, assessment, req)
+		return body, err == nil, err
+	}
+	// A first full assessment can inherit a rolling summary from a completed
+	// legacy controller. Its job carries that controller's exact output key,
+	// review ID and body from admission. Compare with the durable source before
+	// allowing a provider mutation or releasing the assessment reservation.
+	if assessment.ReviewScope != models.CodeReviewScopeFull || req.PreviousOutputKey == "" || strings.TrimSpace(req.PreviousBody) == "" {
+		return "", false, nil
+	}
+	prior, err := stores.CodeReviews.GetByOutputKey(ctx, assessment.OrgID, req.PreviousOutputKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if prior.RepositoryID != assessment.RepositoryID || prior.PullRequestID != assessment.PullRequestID ||
+		prior.SessionID == assessment.SessionID || prior.Status != models.CodeReviewSessionStatusCompleted ||
+		int64PtrValue(prior.GitHubReviewID) != req.ExistingReviewID || stringPtrValue(prior.FinalReviewBody) != req.PreviousBody {
+		return "", false, nil
+	}
+	return req.PreviousBody, true, nil
 }
 
 // Full reviews save the published text with their GitHub receipt. Evidence-only

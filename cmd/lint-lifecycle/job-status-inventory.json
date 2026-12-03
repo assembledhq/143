@@ -511,6 +511,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.RestageUnsentLegacyApproval:sql:1",
+      "source_sha256": "5379a1f83ba5b8897bd2169a4aaad759ea4c10232c6d05d0aacd02bc47b94064",
+      "classification": "lease-owned",
+      "action_0a": "Require the exact running controller, live lease, tenant, session and output key. Only replace a provably unsent approval with the revalidated non-approval.",
+      "reason": "A no-write proof and unchanged staged head and output identity prevent a retry from replacing an ambiguous publication.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:33",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.SetLegacyCodeReviewPublicationSendProof:sql:1",
       "source_sha256": "bc0f2ea647c989bcb6847946e4715ef7b58788e7359ca1c24d13a374342bc570",
       "classification": "lease-owned",
@@ -545,7 +556,7 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.RepairMissingWakes:sql:2",
-      "source_sha256": "7362f8cc9e5805201be211e688c7c2bd9ae3172e8dafdd757619fc2d17e88613",
+      "source_sha256": "67f487177feea50f789ce261d656436ce714536db5113e4188f9791a1a22e7fd",
       "classification": "unrelated-domain",
       "action_0a": "Retain pending/running for this exact automation wake or code-review schedule/recheck controller dedupe key. These controllers cannot enter first-release awaiting_start_control; a parked child input is discovered separately by canonical session/thread control ownership. Do not widen this controller-only status set or use its absence to infer child-input drain.",
       "reason": "The jobs predicate selects a non-parkable wake/controller job, not an admitted session input.",

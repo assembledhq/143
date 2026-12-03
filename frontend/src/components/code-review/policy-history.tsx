@@ -562,6 +562,7 @@ function policyReason(version: CodeReviewPolicyVersionSummary): string {
     case "reset": return "Reset to defaults";
     case "restore": return "Restored an earlier version";
     case "manual": return "Manual edit";
+    case "mixed": return "Edited settings from multiple sources";
     default: return version.version === 1 ? "Initial policy" : "Policy update";
   }
 }

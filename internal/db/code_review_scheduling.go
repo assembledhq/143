@@ -107,7 +107,8 @@ func (s *CodeReviewStore) HasQueuedReplacement(ctx context.Context, orgID, pullR
 // MarkFallbackQueued records that the forced full request was durably admitted.
 // Repeated supervisors can safely call this after observing the same request.
 func (s *CodeReviewScheduleStore) MarkFallbackQueued(ctx context.Context, orgID, assessmentID uuid.UUID) error {
-	_, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=regexp_replace(failure_detail,'^full_review:','full_review_queued:') WHERE org_id=$1 AND id=$2 AND status IN ('failed','superseded') AND failure_detail LIKE 'full_review:%'`, orgID, assessmentID)
+	_, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=regexp_replace(failure_detail,'^full_review:','full_review_queued:') WHERE org_id=$1 AND id=$2 AND status IN ('failed','superseded') AND failure_detail LIKE 'full_review:%'
+		AND (review_scope<>'full' OR failure_detail<>ALL($3))`, orgID, assessmentID, fullReviewRetirementDetails)
 	if err != nil {
 		return err
 	}
@@ -294,10 +295,11 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  FROM code_review_revision_assessments a
  WHERE ((a.review_scope='evidence_only' AND a.status IN ('reserved','running','publishing')) OR (a.status IN ('failed','superseded')
  AND a.publication_state NOT IN ('uncertain','confirmed') AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
- AND (a.failure_detail LIKE 'full_review:%' OR a.failure_detail LIKE 'evidence_recheck:%')))
+ AND (a.failure_detail LIKE 'full_review:%' OR a.failure_detail LIKE 'evidence_recheck:%'
+ OR (a.review_scope='full' AND a.failure_detail=ANY($1) AND a.failure_detail LIKE 'full_review_queued:%'))))
  AND COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.org_id=a.org_id AND j.queue='agent' AND j.dedupe_key='code_review_recheck:'||a.id::text AND j.status IN ('pending','running'))
- ORDER BY a.created_at,a.id LIMIT 100 ON CONFLICT DO NOTHING`)
+ ORDER BY a.created_at,a.id LIMIT 100 ON CONFLICT DO NOTHING`, fullReviewRetirementDetails)
 	if err != nil {
 		return err
 	}

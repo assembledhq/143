@@ -1,11 +1,17 @@
-import type { CodeReviewPolicyConfig, RepositoryPolicyPatch, RepositoryReviewPolicy } from "./types";
+import type { CodeReviewPolicyConfig, CodeReviewPolicyEditSource, RepositoryPolicyPatch, RepositoryReviewPolicy } from "./types";
 
 export function repositoryReviewPolicyHref(repositoryID: string) {
   return `/code-reviews?tab=policy&policy_repository_id=${encodeURIComponent(repositoryID)}`;
 }
 
+type FieldEditSource = Exclude<CodeReviewPolicyEditSource, "mixed">;
+
+export interface RepositoryPolicyDraft extends Omit<RepositoryPolicyPatch, "source"> {
+  fieldSources: Record<string, FieldEditSource>;
+}
+
 export interface RepositoryPolicyDraftState {
-  patch?: RepositoryPolicyPatch;
+  patch?: RepositoryPolicyDraft;
   error?: Error;
   pending?: boolean;
 }
@@ -128,23 +134,31 @@ export function isPolicyFieldCustomized(policy: RepositoryReviewPolicy, draft: R
 
 export function updatePolicyDraft(
   policy: Pick<RepositoryReviewPolicy, "revision" | "overridden_keys">,
-  draft: RepositoryPolicyPatch | undefined,
+  draft: RepositoryPolicyDraft | undefined,
   key: string,
-  operation: { type: "set"; value: unknown; source?: RepositoryPolicyPatch["source"] } | { type: "inherit" },
-): RepositoryPolicyPatch {
+  operation: { type: "set"; value: unknown; source?: FieldEditSource } | { type: "inherit" },
+): RepositoryPolicyDraft {
   const set = { ...draft?.set };
+  const fieldSources = { ...draft?.fieldSources };
   const inherit = (draft?.inherit ?? []).filter((item) => item !== key);
-  if (operation.type === "set") set[key] = operation.value;
-  else {
+  if (operation.type === "set") {
+    set[key] = operation.value;
+    fieldSources[key] = operation.source ?? "manual";
+  } else {
     delete set[key];
-    if ((policy.overridden_keys ?? []).includes(key)) inherit.push(key);
+    delete fieldSources[key];
+    if ((policy.overridden_keys ?? []).includes(key)) {
+      inherit.push(key);
+      fieldSources[key] = "manual";
+    }
   }
-  return {
-    expected_revision: draft?.expected_revision ?? policy.revision,
-    set,
-    inherit,
-    source: operation.type === "set" ? operation.source : undefined,
-  };
+  return { expected_revision: draft?.expected_revision ?? policy.revision, set, inherit, fieldSources };
+}
+
+export function repositoryPolicyPatch({ expected_revision, set, inherit, fieldSources }: RepositoryPolicyDraft): RepositoryPolicyPatch {
+  const sources = new Set(Object.values(fieldSources));
+  const source = sources.size > 1 ? "mixed" : sources.values().next().value;
+  return { expected_revision, set, inherit, source: source === "manual" ? undefined : source };
 }
 
 export function policyDependencies(policy: RepositoryReviewPolicy, draft: RepositoryPolicyPatch | undefined) {
