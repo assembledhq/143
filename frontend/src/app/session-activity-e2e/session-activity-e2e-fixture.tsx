@@ -267,7 +267,6 @@ export function SessionActivityE2EFixture() {
             ["application-config"],
             { data: { session_activity_capsules_enabled: !capsulesEnabled, revision: "fixture-local", updated_at: new Date().toISOString() } },
           )}>Capsules: {capsulesEnabled ? "on" : "off"}</Button>
-          <Button variant="outline" onClick={() => document.documentElement.classList.toggle("dark")}>Toggle theme</Button>
         </CardContent>
       </Card>
       {apiLifecycleMode && lifecycleTranscript.isError ? (
