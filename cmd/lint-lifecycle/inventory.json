@@ -13061,6 +13061,141 @@
         "Discovered: authority-table-write, migration-sql",
         "SQL: ALTER TABLE pull_request_repair_runs ADD COLUMN head_sha text, ADD COLUMN base_sha text; UPDATE pull_request_repair_runs AS repair SET head_sha = snapshot.head_sha, base_sha = snapshot.base_sha FROM pull_request_health_snapshots AS snapshot WHERE snapshot.org_id = repair.org_id AND snapshot.pull_request_id = repair.pull_request_id AND snapshot.version = repair.health_version AND (repair.head_sha IS NULL OR repair.base_sha IS NULL); CREATE UNIQUE INDEX idx_pull_request_repair_runs_active_head ON pull_request_repair_runs (pull_request_id, action_type, head_sha) WHERE active = true AND head_sha IS NOT NULL;"
       ]
+    },
+    {
+      "id": "internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer",
+      "source_sha256": "22bcceb50f5d59a15b660258034bde11457909acadbe5025c8f41eb0e147d55a",
+      "operation": "GC reclaim of an abandoned terminal session's exact container",
+      "owner": "SessionStore in internal/db",
+      "predicate": "org/session/expected non-review container; terminal status quiet for 10 minutes; turn hold false; no queued/recovering recovery, pending/running agent job, active thread, executor, thread runtime, preview, live sandbox holder or executing automation run; clears container/node and chooses sandbox state from snapshot.",
+      "lock": "Single atomic UPDATE/CTE through DBTX; no canonical caller-supplied epoch/attempt transaction.",
+      "stale_result": "False means do not destroy; true is exact accepted container for host GC, not authority to reset successor workspace or publish checkpoint.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "0a: preserve this operation's exact container/CAS/holder predicate and require current typed WorkspaceAuthority + expected admission/workspace epochs in parent-serialized pgx.Tx. Old attempt cannot acquire/release successor hold; physical cleanup only accepted exact container after commit.",
+      "canonical_target": "MutateWorkspaceRevisionInTx",
+      "authority": "WorkspaceAuthority: sealed current RuntimeAuthority, accepted exact RecoveryAuthority with whole-workspace acknowledgement/quiescence, or explicit current review/automation/publication receipt proof; not a resource-only bypass.",
+      "fence_outcome": "Strict typed result/error: authorization rejection, stale epoch or mismatched receipt rolls back the entire operation. No terminal stale-settlement carve-out applies.",
+      "prerequisite_0a": "0a: preserve this operation's exact container/CAS/holder predicate and require current typed WorkspaceAuthority + expected admission/workspace epochs in parent-serialized pgx.Tx. Old attempt cannot acquire/release successor hold; physical cleanup only accepted exact container after commit.",
+      "evidence": [
+        "internal/db/terminal_session_container.go:24",
+        "Discovered: lifecycle-gate-update",
+        "SQL: UPDATE sessions s SET container_id = NULL, worker_node_id = NULL, sandbox_state = CASE WHEN COALESCE(s.snapshot_key, '') = '' THEN 'none' ELSE 'snapshotted' END WHERE s.org_id = @org_id AND s.id = @id AND s.container_id = @expected AND s.origin IS DISTINCT FROM 'code_review' AND s.status IN ('completed', 'failed', 'cancelled', 'skipped') AND NOT s.turn_holding_container AND COALESCE(s.recovery_state, '') NOT IN ('queued', 'recovering') AND COALESCE(s.last_activity_at, s.created_at) < clock_timestamp() - interval '10 minutes' AND NOT EXISTS ( SELECT 1 FROM jobs j WHERE j.org_id = s.org_id AND j.payload->>'session_id' = s.id::text AND j.status IN ('pending', 'running') AND j.job_type IN ('run_agent', 'continue_session', 'deliver_thread_inbox')) AND NOT EXISTS ( SELECT 1 FROM session_threads t WHERE t.org_id = s.org_id AND t.session_id = s.id AND t.status IN ('pending', 'running', 'awaiting_input')) AND NOT EXISTS ( SELECT 1 FROM session_executors e WHERE e.org_id = s.org_id AND e.session_id = s.id AND e.status IN ('starting', 'running', 'draining')) AND NOT EXISTS ( SELECT 1 FROM thread_runtimes r WHERE r.org_id = s.org_id AND r.session_id = s.id AND r.status IN ('starting', 'live', 'paused', 'draining')) AND NOT EXISTS ( SELECT 1 FROM preview_instances p WHERE p.org_id = s.org_id AND p.session_id = s.id AND p.preview_holding_container) AND NOT EXISTS ( SELECT 1 FROM session_sandbox_holders h WHERE h.org_id = s.org_id AND h.session_id = s.id AND h.status IN ('active', 'draining') AND h.expires_at > clock_timestamp()) AND NOT EXISTS ( SELECT 1 FROM automation_runs ar WHERE ar.org_id = s.org_id AND ar.session_id = s.id AND ar.dispatch_state = 'executing')"
+      ]
+    },
+    {
+      "id": "internal/services/automations/turn_store.go:TurnStore.ReleaseEndedTurnHold",
+      "source_sha256": "14fc90f3d512cab1602c61bb9bfa3b796f134da52c24e05f748734bdaac01153",
+      "operation": "TurnStore.ReleaseEndedTurnHold: indirect lifecycle caller",
+      "owner": "TurnStore in internal/services/automations",
+      "predicate": "Syntactic boundary/callee candidates: s.sessions.WithTx(tx).ReleaseTurnHold -> internal/db/session_store.go:SessionStore.ReleaseTurnHold; s.sessions.WithTx(tx).ReleaseTurnHold -> internal/services/automations/turn_store.go:TurnStore.ReleaseTurnHold; s.sessions.WithTx(tx).ReleaseTurnHold(ctx, orgID, sessionID) -> internal/db/session_store.go:SessionStore.ReleaseTurnHold; s.sessions.WithTx(tx).ReleaseTurnHold(ctx, orgID, sessionID) -> internal/services/automations/turn_store.go:TurnStore.ReleaseTurnHold; no independent authorization proof inferred.",
+      "lock": "Observed transaction/lock syntax: s.pool.Begin; s.sessions.WithTx; tx.Commit. This does not establish caller ownership or lock order.",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/automations/turn_store.go:133",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: s.sessions.WithTx -> internal/db/session_store.go:SessionStore.ReleaseTurnHold",
+        "Lock/transaction syntax: s.pool.Begin",
+        "Lock/transaction syntax: s.sessions.WithTx",
+        "Lock/transaction syntax: tx.Commit"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.ReapForCapacity",
+      "source_sha256": "d11607c0edf82fc0c98a0200ec1981345b685b995183880abd3544c2aa79ff01",
+      "operation": "SandboxGC.ReapForCapacity: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, g.cfg.PressureGracePeriod, time.Time{}, \"sandbox_gc_capacity_unreferenced\", g.cfg.PressureMaxDestroy) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, g.cfg.PressureGracePeriod, time.Time{}, \"sandbox_gc_capacity_unreferenced\", g.cfg.PressureMaxDestroy) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:170",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce",
+      "source_sha256": "740d7d7267555aef55c9c27994e9bed865c5ed8e7b8ab9f4ebb3247e7facb336",
+      "operation": "SandboxGC.ReapOnce: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, g.cfg.UnreferencedGracePeriod, time.Time{}, \"sandbox_gc_unreferenced\", 0) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, g.cfg.UnreferencedGracePeriod, time.Time{}, \"sandbox_gc_unreferenced\", 0) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:156",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.ReapStartup",
+      "source_sha256": "a01c9cd5de2142d9e66d75fc0c0f184c2a1361cc2316bc34c0c34b0d8fa877b8",
+      "operation": "SandboxGC.ReapStartup: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, 0, g.startupCutoff, \"sandbox_gc_startup_unreferenced\", 0) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce; g.reapOnce(ctx, now, 0, g.startupCutoff, \"sandbox_gc_startup_unreferenced\", 0) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:163",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: g.reapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.Run",
+      "source_sha256": "56f1be7ac29b0c6270fff8bf05c8e5b194c149692c8fa2901a46d516f2640dee",
+      "operation": "SandboxGC.Run: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: g.reapAndLog -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog; g.reapAndLog(ctx, now) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog; g.reapAndLog(ctx, time.Now()) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: g.reapAndLog -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog; g.reapAndLog(ctx, now) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog; g.reapAndLog(ctx, time.Now()) -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:125",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: g.reapAndLog -> internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.reapAndLog",
+      "source_sha256": "ea01860d01fc2c233590251283b4bfc3654766335d2f87a51cb2938d5e8898b8",
+      "operation": "SandboxGC.reapAndLog: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: g.ReapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce; g.ReapOnce(ctx, now) -> internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: g.ReapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce; g.ReapOnce(ctx, now) -> internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:150",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: g.ReapOnce -> internal/services/agent/sandbox_gc.go:SandboxGC.ReapOnce"
+      ]
+    },
+    {
+      "id": "internal/services/agent/sandbox_gc.go:SandboxGC.reapOnce",
+      "source_sha256": "a411f89c017a6612b1f525c4b9da7a46612494a422314a01ea96ae78ba45101e",
+      "operation": "SandboxGC.reapOnce: indirect lifecycle caller",
+      "owner": "SandboxGC in internal/services/agent",
+      "predicate": "Syntactic boundary/callee candidates: finalizer.FinalizeAbandonedTerminalSessionContainer -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer; finalizer.FinalizeAbandonedTerminalSessionContainer(ctx, orgID, sessionID, c.ID) -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: finalizer.FinalizeAbandonedTerminalSessionContainer -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer; finalizer.FinalizeAbandonedTerminalSessionContainer(ctx, orgID, sessionID, c.ID) -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer",
+      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
+      "evidence": [
+        "internal/services/agent/sandbox_gc.go:174",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: finalizer.FinalizeAbandonedTerminalSessionContainer -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer"
+      ]
     }
   ]
 }

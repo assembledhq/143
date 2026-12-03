@@ -126,6 +126,30 @@ func (s *TurnStore) ReleaseTurnHold(ctx context.Context, orgID, sessionID, runID
 	return true, destroyNow, containerID, nil
 }
 
+// ReleaseEndedTurnHold releases the session's turn hold for an attempt that
+// already wrote its result marker but no longer holds its job lease, under
+// the run row lock. It refuses when a newer attempt claimed the run or the
+// run was completed, so it can never release a hold another turn has taken.
+func (s *TurnStore) ReleaseEndedTurnHold(ctx context.Context, orgID, sessionID, runID, lockToken uuid.UUID) (bool, bool, string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, false, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	owned, err := s.runs.LockEndedAttempt(ctx, tx, orgID, runID, lockToken)
+	if err != nil || !owned {
+		return false, false, "", err
+	}
+	destroyNow, containerID, err := s.sessions.WithTx(tx).ReleaseTurnHold(ctx, orgID, sessionID)
+	if err != nil {
+		return false, false, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, false, "", err
+	}
+	return true, destroyNow, containerID, nil
+}
+
 // FailThreadTurn drives the turn's primary thread terminal under the
 // attempt fence, for the orchestrator's failure paths.
 func (s *TurnStore) FailThreadTurn(ctx context.Context, orgID, runID, lockToken, threadID uuid.UUID, status models.ThreadStatus, result *models.SessionResult) (bool, error) {

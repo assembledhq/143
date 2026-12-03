@@ -137,6 +137,41 @@ func (s *AutomationRunStore) LockAttempt(ctx context.Context, tx pgx.Tx, orgID, 
 	return true, nil
 }
 
+// LockEndedAttempt locks the run row of an attempt that has already ended
+// itself and reports whether it is still the run's current, uncompleted
+// attempt. "Ended" means the attempt's result marker for the current attempt
+// is committed under lockToken. Unlike LockAttempt it does not require a live
+// job lease: the attempt's own terminal session write can make the lease
+// renewal terminalize the job before the attempt's deferred teardown runs, yet
+// the session's turn hold still belongs to that attempt. A newer attempt
+// rotates attempt_lock_token and a completion moves the run out of executing,
+// so both refuse the lock; the row lock serializes this against either.
+func (s *AutomationRunStore) LockEndedAttempt(ctx context.Context, tx pgx.Tx, orgID, runID, lockToken uuid.UUID) (bool, error) {
+	if lockToken == uuid.Nil {
+		return false, errors.New("lock ended automation attempt: lock token is required")
+	}
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `
+		SELECT r.id
+		FROM automation_runs r
+		WHERE r.id = @id AND r.org_id = @org_id
+		  AND r.dispatch_state = 'executing'
+		  AND r.attempt_lock_token = @lock_token
+		  AND EXISTS (
+			SELECT 1 FROM automation_run_results m
+			WHERE m.run_id = r.id AND m.org_id = r.org_id
+			  AND m.attempt = r.attempt AND m.attempt_lock_token = @lock_token)
+		FOR UPDATE OF r`,
+		pgx.NamedArgs{"id": runID, "org_id": orgID, "lock_token": lockToken}).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock ended automation attempt: %w", err)
+	}
+	return true, nil
+}
+
 // RecordTurnBaseline replaces the run's delta baseline when the turn loses
 // the context the reservation assumed (native resume failed after a
 // checkpoint restore): the baseline becomes the last completed review.
