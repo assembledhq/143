@@ -2,7 +2,7 @@
 # sandbox-firewall.sh — apply host-level isolation and egress rules for a
 # sandbox bridge network.
 #
-# Two policies, both keyed on the bridge's subnet:
+# Two policies per sandbox bridge:
 #
 # 1. Egress: block sandbox traffic to cloud metadata (169.254/16), Tailscale
 #    CGNAT (100.64/10), and RFC1918 (10/8, 172.16/12, 192.168/16). A
@@ -172,6 +172,26 @@ else
   if [ -z "$BRIDGE_IF" ] || [ "$BRIDGE_IF" = "<no value>" ]; then
     BRIDGE_IF="br-${NETWORK_ID:0:12}"
   fi
+
+  # These rules live in the iptables filter table and rely on Docker's
+  # iptables firewall backend. Docker's nftables backend keeps its own
+  # tables, so refuse it rather than report isolation that isn't verified.
+  FIREWALL_BACKEND=$(docker info -f '{{.FirewallBackend.Driver}}' 2>/dev/null || true)
+  case "$FIREWALL_BACKEND" in
+    ""|"<no value>"|iptables*) ;;
+    *)
+      echo "ERROR: Docker firewall backend '$FIREWALL_BACKEND' is not supported; sandbox bridge isolation requires Docker's iptables backend." >&2
+      exit 1
+      ;;
+  esac
+
+  # sandbox-netpolicy.sh binds allow entries to endpoint MACs, which only
+  # protects against recycled addresses when Docker randomizes endpoint MACs
+  # (Engine 28 and later).
+  DOCKER_MAJOR=$(docker version -f '{{.Server.Version}}' 2>/dev/null | cut -d. -f1 || true)
+  if [[ "$DOCKER_MAJOR" =~ ^[0-9]+$ ]] && [ "$DOCKER_MAJOR" -lt 28 ]; then
+    echo "WARNING: Docker Engine $DOCKER_MAJOR derives endpoint MACs from IPs; upgrade to 28+ so a recycled sandbox address can't reuse a stale allow entry." >&2
+  fi
 fi
 
 # Print the rules in CHAIN (from `iptables -S` style output on stdin) whose
@@ -186,9 +206,14 @@ rules_with_tag() {
   }'
 }
 
-# DOCKER-USER is appended to FORWARD by Docker on install; create it if
-# the host is pre-Docker-17.06 or had it flushed.
+# DOCKER-USER is hooked into FORWARD by Docker when it starts. Create the
+# chain and the hook ourselves too: at boot Docker hasn't started yet, and a
+# chain nothing jumps to would let this script report isolation that no packet
+# ever sees. Docker keeps an existing jump (and moves it to the top).
 iptables -N DOCKER-USER 2>/dev/null || true
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null; then
+  iptables -I FORWARD 1 -j DOCKER-USER
+fi
 
 # The ALLOW chain belongs to sandbox-netpolicy.sh. Create it if missing.
 # Outside boot mode never flush it here: it holds the live per-session pairs,
@@ -223,9 +248,11 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
 # DOCKER-USER rules (including the pre-VIR-260 blanket same-subnet RETURN),
 # and insert the new ones at the top so Docker's own rules can't shadow them.
 #
-# The same-subnet jump comes first so intra-bridge traffic is decided by the
+# The same-bridge jump comes first so intra-bridge traffic is decided by the
 # isolation chain (ACCEPT or DROP) and never reaches the RFC1918 drops below,
 # which would otherwise drop it because the bridge subnet is itself private.
+# It matches by bridge interface (in and out on the same bridge), not by
+# subnet, so broadcast and multicast between containers are covered too.
 {
   echo "*filter"
   if [ "$BOOT" -eq 1 ]; then
@@ -241,7 +268,7 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
   if [ -n "$OLD_DOCKER_USER_RULES" ]; then
     printf '%s\n' "$OLD_DOCKER_USER_RULES" | sed 's/^-A /-D /'
   fi
-  echo "-I DOCKER-USER 1 -s $SUBNET -d $SUBNET -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
+  echo "-I DOCKER-USER 1 -i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
   position=2
   for dest in "${BLOCKED_DESTS[@]}"; do
     echo "-I DOCKER-USER $position -s $SUBNET -d $dest -m comment --comment $COMMENT_TAG -j DROP"
@@ -249,6 +276,13 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
   done
   echo "COMMIT"
 } | iptables-restore --noflush
+
+# Verify the policy is reachable from the forwarding path, not just present.
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
+  || ! iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG" | grep -q -- "-j $ISOLATION_CHAIN\$"; then
+  echo "ERROR: FORWARD does not reach the $NETWORK isolation chain; isolation is not enforced." >&2
+  exit 1
+fi
 
 # Make bridged traffic traverse iptables/ip6tables. Done after the rules are
 # in place so enabling it can't expose a window with no isolation chain.

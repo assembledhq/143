@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +36,14 @@ if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
     '{{.Id}}') cat "$dir/id" ;;
     *) exit 3 ;;
   esac
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  echo "${FAKE_DOCKER_FIREWALL_BACKEND:-iptables}"
+  exit 0
+fi
+if [ "$1" = "version" ]; then
+  echo "29.0.0"
   exit 0
 fi
 if [ "$1" = "inspect" ]; then
@@ -75,12 +84,25 @@ nf_insert() {
 
 const fakeIptablesScript = `#!/usr/bin/env bash
 set -euo pipefail
+` + fakeNetfilterLib + `
 echo "iptables $*" >> "$FAKE_LOG"
 chains="$FAKE_NF/v4"
 mkdir -p "$chains"
+touch "$chains/FORWARD"
 case "$1" in
   -N) if [ -e "$chains/$2" ]; then exit 1; fi; : > "$chains/$2" ;;
   -F) [ -e "$chains/$2" ] || exit 1; : > "$chains/$2" ;;
+  -C)
+    chain="$2"; shift 2
+    # FAKE_FORWARD_BROKEN simulates a host where nothing hooks DOCKER-USER.
+    if [ "$chain" = FORWARD ] && [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then exit 1; fi
+    grep -Fxq -- "$*" "$chains/$chain"
+    ;;
+  -I)
+    chain="$2"; pos="$3"; shift 3
+    if [ "$chain" = FORWARD ] && [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then exit 0; fi
+    nf_insert "$chains/$chain" "$pos" "$*"
+    ;;
   -S)
     [ -e "$chains/$2" ] || exit 1
     echo "-N $2"
@@ -325,9 +347,9 @@ const (
 	staticNetID     = "bbbbbbbbbbbb2222222222222222222222222222222222222222222222222222"
 )
 
-func expectedDockerUserRules(network, subnet, chain string) []string {
+func expectedDockerUserRules(network, subnet, bridge, chain string) []string {
 	tag := "143-sandbox-egress-" + network
-	rules := []string{"-s " + subnet + " -d " + subnet + " -m comment --comment " + tag + " -j " + chain}
+	rules := []string{"-i " + bridge + " -o " + bridge + " -m comment --comment " + tag + " -j " + chain}
 	for _, dest := range []string{"169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		rules = append(rules, "-s "+subnet+" -d "+dest+" -m comment --comment "+tag+" -j DROP")
 	}
@@ -429,10 +451,11 @@ func TestSandboxFirewallEnforcesIntraBridgeIsolation(t *testing.T) {
 		out, err = f.run("sandbox-firewall.sh", nil, staticEgressNet)
 		require.NoError(t, err, "run %d: firewall should apply to %s: %s", run, staticEgressNet, out)
 
-		expected := append(expectedDockerUserRules(staticEgressNet, "172.31.0.0/24", staticChain),
-			expectedDockerUserRules(sandboxNet, "172.30.0.0/24", sandboxChain)...)
+		expected := append(expectedDockerUserRules(staticEgressNet, "172.31.0.0/24", "br-bbbbbbbbbbbb", staticChain),
+			expectedDockerUserRules(sandboxNet, "172.30.0.0/24", "br-aaaaaaaaaaaa", sandboxChain)...)
 		expected = append(expected, "-j RETURN")
-		require.Equal(t, expected, f.chain("v4", "DOCKER-USER"), "run %d: DOCKER-USER should send same-bridge traffic to the isolation chain before the private-range drops, with no legacy RETURN and no duplicates", run)
+		require.Equal(t, expected, f.chain("v4", "DOCKER-USER"), "run %d: DOCKER-USER should send same-bridge traffic (matched by bridge interface, so broadcast and multicast too) to the isolation chain before the private-range drops, with no legacy RETURN and no duplicates", run)
+		require.Equal(t, []string{"-j DOCKER-USER"}, f.chain("v4", "FORWARD"), "run %d: FORWARD should jump to DOCKER-USER exactly once so the isolation chain is reachable", run)
 
 		require.Equal(t, expectedIsolationChain(sandboxNet, "172.30.0.2", sandboxChain+"-A"), f.chain("v4", sandboxChain), "run %d: sandbox bridge isolation chain should allow replies and DNS, consult the allow-list, then drop", run)
 		require.Equal(t, expectedIsolationChain(staticEgressNet, "172.31.0.2", staticChain+"-A"), f.chain("v4", staticChain), "run %d: static-egress isolation chain should use that bridge's DNS address", run)
@@ -500,6 +523,27 @@ func TestSandboxFirewallFailsClosed(t *testing.T) {
 		require.Error(t, err, "firewall must not enable default-deny without the allow-list reconciler")
 		require.Contains(t, out, "is missing or not executable", "failure should name the missing reconciler")
 		require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "no rules should change when the reconciler is missing")
+	})
+
+	t.Run("docker nftables backend", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		out, err := f.run("sandbox-firewall.sh", []string{"FAKE_DOCKER_FIREWALL_BACKEND=nftables"}, sandboxNet)
+		require.Error(t, err, "firewall must refuse Docker's nftables backend, where DOCKER-USER rules are not verified")
+		require.Contains(t, out, "requires Docker's iptables backend", "failure should name the supported backend")
+		require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "no rules should change on an unsupported backend")
+	})
+
+	t.Run("forwarding hook missing", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		out, err := f.run("sandbox-firewall.sh", []string{"FAKE_FORWARD_BROKEN=1"}, sandboxNet)
+		require.Error(t, err, "firewall must fail when FORWARD never reaches the isolation chain")
+		require.Contains(t, out, "FORWARD does not reach", "failure should say isolation is not enforced")
+		_, statErr := os.Stat(filepath.Join(f.root, "etc", "143", "sandbox-firewall", sandboxNet+".env"))
+		require.True(t, os.IsNotExist(statErr), "boot state must only be saved after a verified run")
 	})
 
 	t.Run("unknown resolver address", func(t *testing.T) {
@@ -655,6 +699,7 @@ func TestSandboxFirewallBootModeEnforcesIsolationWithoutDocker(t *testing.T) {
 		require.Equal(t, rules, f.chain("v4", chain), "boot mode should rebuild %s exactly as the last deploy left it", chain)
 	}
 	require.ElementsMatch(t, afterDeployV6, f.chain("v6", "FORWARD"), "boot mode should restore the IPv6 drops")
+	require.Equal(t, []string{"-j DOCKER-USER"}, f.chain("v4", "FORWARD"), "boot mode should hook DOCKER-USER into FORWARD itself, before Docker does")
 	require.Empty(t, f.chain("v4", sandboxChain+"-A"), "boot mode should empty allow-lists saved for the previous boot's addresses")
 	require.Empty(t, f.chain("v4", staticChain+"-A"), "boot mode should leave the static-egress allow-list empty")
 	data, err := os.ReadFile(filepath.Join(f.root, "proc-bridge", "bridge-nf-call-iptables"))
@@ -672,6 +717,75 @@ func TestSandboxFirewallBootModeEnforcesIsolationWithoutDocker(t *testing.T) {
 		require.Error(t, err, "boot mode must fail, keeping Docker from starting, when it can't enforce isolation")
 		require.Contains(t, out, "is missing; run sandbox-firewall.sh", "failure should say how to create the boot state")
 	})
+}
+
+func TestCheckSandboxIsolation(t *testing.T) {
+	t.Parallel()
+
+	const fakeSystemctl = `#!/usr/bin/env bash
+case "$1 $3" in
+  "is-enabled 143-sandbox-isolation-boot.service") [ "${FAKE_BOOT_ENABLED:-1}" = 1 ] ;;
+  "is-active 143-sandbox-netpolicy.service") [ "${FAKE_NETPOLICY_ACTIVE:-1}" = 1 ] ;;
+  *) exit 3 ;;
+esac
+`
+	setup := func(t *testing.T) *sandboxNetFixture {
+		f := newSandboxNetFixture(t)
+		require.NoError(t, os.WriteFile(filepath.Join(f.bin, "systemctl"), []byte(fakeSystemctl), 0o755), "fixture should write fake systemctl")
+		for _, network := range []string{sandboxNet, staticEgressNet} {
+			f.write(filepath.Join("etc", "143", "sandbox-firewall", network+".env"), "SUBNET=x\n")
+		}
+		f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), "now\n")
+		return f
+	}
+
+	t.Run("active", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		out, err := f.run("check-sandbox-isolation.sh", nil)
+		require.NoError(t, err, "check should pass when both bridges were verified and the watcher is live: %s", out)
+	})
+	for name, tc := range map[string]struct {
+		env    []string
+		mutate func(t *testing.T, f *sandboxNetFixture)
+		want   string
+	}{
+		"bridge never isolated": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			require.NoError(t, os.Remove(filepath.Join(f.root, "etc", "143", "sandbox-firewall", staticEgressNet+".env")), "test should drop one bridge's state")
+		}, want: "no verified sandbox-firewall.sh run for " + staticEgressNet},
+		"boot unit not enabled": {env: []string{"FAKE_BOOT_ENABLED=0"}, want: "143-sandbox-isolation-boot.service is not enabled"},
+		"watcher not running":   {env: []string{"FAKE_NETPOLICY_ACTIVE=0"}, want: "143-sandbox-netpolicy.service is not active"},
+		"watcher not syncing": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			old := time.Now().Add(-10 * time.Minute)
+			require.NoError(t, os.Chtimes(filepath.Join(f.root, "run", "sandbox-netpolicy.last-sync"), old, old), "test should age the last sync")
+		}, want: "has not synced"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			if tc.mutate != nil {
+				tc.mutate(t, f)
+			}
+			out, err := f.run("check-sandbox-isolation.sh", tc.env)
+			require.Error(t, err, "check should fail: %s", name)
+			require.Contains(t, out, tc.want, "failure should say what is missing")
+			require.Contains(t, out, "make single-node-prepare", "failure should say how to fix it")
+		})
+	}
+
+	makefile, err := os.ReadFile("../Makefile")
+	require.NoError(t, err, "test should read the Makefile")
+	upIdx := strings.Index(string(makefile), "single-node-up:")
+	require.NotEqual(t, -1, upIdx, "Makefile should define single-node-up")
+	target := string(makefile)[upIdx:]
+	target = target[:strings.Index(target, "\n\n")]
+	checkIdx := strings.Index(target, "./deploy/scripts/check-sandbox-isolation.sh")
+	composeIdx := strings.Index(target, "docker compose")
+	require.NotEqual(t, -1, checkIdx, "single-node-up should verify sandbox isolation")
+	require.Less(t, checkIdx, composeIdx, "single-node-up must verify isolation before starting the MODE=all process")
+	info, err := os.Stat("scripts/check-sandbox-isolation.sh")
+	require.NoError(t, err, "check-sandbox-isolation.sh should exist")
+	require.NotZero(t, info.Mode()&0o111, "check-sandbox-isolation.sh should be executable in git")
 }
 
 func TestSandboxIsolationChainNamesAgree(t *testing.T) {
