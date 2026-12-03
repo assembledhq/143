@@ -494,6 +494,26 @@ func testRepositoryPolicySchedule(t *testing.T, pool *pgxpool.Pool, org, repo, p
 	m, err := store.GetLatestByPullRequest(ctx, org, pr)
 	require.NoError(t, err, "read the admitted review")
 	require.Equal(t, atWake.EffectivePolicyID, &m.PolicyID, "the review should pin the repository revision selected at dispatch")
+	requester := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
+	require.NoError(t, err, "seed the reviewer making a dashboard request")
+	join := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	joined, err := service.RequestScheduledReview(ctx, join)
+	require.NoError(t, err, "an enabled repository accepts a new request for the active review")
+	require.Equal(t, models.CodeReviewRequestJoined, joined.Disposition, "the request must join the existing session")
+	_, err = store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: atWake.Revision, Reset: true}, nil, nil)
+	require.NoError(t, err, "resume inheritance from the disabled organization")
+	replay, err := service.RequestScheduledReview(ctx, join)
+	require.NoError(t, err, "retrying the accepted request returns its recorded disposition after disablement")
+	require.Equal(t, joined.SessionID, replay.SessionID, "the original receipt must identify the same active session")
+	require.Equal(t, joined.Disposition, replay.Disposition, "the original request remains joined")
+	join.RequestID = uuid.New()
+	_, err = service.RequestScheduledReview(ctx, join)
+	require.ErrorIs(t, err, ErrReviewIneligible, "a distinct request cannot join after the repository disables reviews")
+	var recorded bool
+	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_requests WHERE org_id=$1 AND source_kind='ui' AND source_identity=$2)`, org, join.RequestID.String()).Scan(&recorded)
+	require.NoError(t, err, "read the rejected request identity")
+	require.False(t, recorded, "a rejected request should leave no durable join")
 	// Consume the job inspected by this test so it releases its physical startup
 	// budget before the next tenant's lifecycle scenario.
 	var queued RunCodeReviewJobPayload
@@ -502,8 +522,6 @@ func testRepositoryPolicySchedule(t *testing.T, pool *pgxpool.Pool, org, repo, p
 	require.NoError(t, err, "read the dispatched repository review job")
 	require.Equal(t, m.PolicyID, queued.PolicyID, "job and session must reference the same policy")
 	require.Equal(t, atWake.EffectivePolicyVersion, &queued.PolicyVersion, "job must retain the version selected at dispatch")
-	_, err = store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: atWake.Revision, Reset: true}, nil, nil)
-	require.NoError(t, err, "resume inheritance from the disabled organization")
 	pinned, err := store.GetPolicyByID(ctx, org, m.PolicyID)
 	require.NoError(t, err, "retrieve the immutable policy for the historical review")
 	require.Equal(t, "Inspect accessibility", pinned.Config().ReviewInstructions, "reset must preserve the admitted review's instructions")

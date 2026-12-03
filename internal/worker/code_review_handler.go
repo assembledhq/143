@@ -314,7 +314,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 				return nil
 			}
 			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
-				return retireIneligibleFullReview(reviewLog.WithContext(ctx), stores, services, job, nil)
+				return retireIneligibleFullReview(reviewLog.WithContext(ctx), stores, services, job, nil, fullAssessmentRetirementReason(err, ""))
 			}
 			var changed *fullAssessmentQueuedIdentityChanged
 			if errors.As(err, &changed) && capturedAssessment != nil {

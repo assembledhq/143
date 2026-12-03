@@ -8,7 +8,7 @@ import { createTestQueryClient, fireEvent, renderWithProviders as renderWithBase
 import { server } from "@/test/mocks/server";
 import { queryKeys } from "@/lib/query-keys";
 import * as pollIntervals from "@/lib/poll-intervals";
-import { setActiveOrgId } from "@/lib/active-org";
+import { ORG_MEMBERSHIP_REVOKED_EVENT, setActiveOrgId } from "@/lib/active-org";
 
 beforeEach(() => setActiveOrgId("org-1"));
 
@@ -620,6 +620,70 @@ it("keeps an unflushed prompt out of a fallback workspace and offers retry only 
       source: "manual",
     },
   }]));
+});
+
+it.each([
+  { name: "membership revocation", revoked: true },
+  { name: "an ordinary permission rejection", revoked: false },
+])("offers scoped retry only for $name when PATCH returns forbidden", async ({ revoked }) => {
+  mockCodeReviewBaseHandlers();
+  toast.error.mockClear();
+  const writes: Array<{ routeOrg: string; activeOrg: string | null; prompt: string }> = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => {
+      const org = request.headers.get("X-Active-Org-ID");
+      return HttpResponse.json({ data: { ...policy, org_id: org } });
+    }),
+    http.patch<{ orgID: string }>("/api/v1/organizations/:orgID/code-review-policy", async ({ params, request }) => {
+      const body = (await request.json()) as { config: { automated_approval_policy: string } };
+      writes.push({ routeOrg: params.orgID, activeOrg: request.headers.get("X-Active-Org-ID"), prompt: body.config.automated_approval_policy });
+      return writes.length === 1
+        ? HttpResponse.json({ error: { code: "FORBIDDEN", message: "Insufficient permissions" } }, {
+          status: 403,
+          headers: revoked ? { "X-Org-Membership-Revoked": "1" } : {},
+        })
+        : HttpResponse.json({ data: { org_id: "org-1", version: 1 } });
+    }),
+  );
+  const queryClient = createTestQueryClient();
+  const resetWorkspace = vi.fn(() => {
+    setActiveOrgId(null);
+    queryClient.clear();
+  });
+  window.addEventListener(ORG_MEMBERSHIP_REVOKED_EVENT, resetWorkspace);
+  try {
+    renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" }, queryClient });
+    const getField = () => within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+    await waitFor(() => expect(getField()).toBeEnabled());
+    act(() => {
+      getField().focus();
+      fireEvent.change(getField(), { target: { value: "Workspace A pending edit." } });
+      fireEvent.blur(getField());
+    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Insufficient permissions"));
+    const originWrite = { routeOrg: "org-1", activeOrg: "org-1", prompt: "Workspace A pending edit." };
+    expect(writes).toEqual([originWrite]);
+    if (revoked) {
+      expect(resetWorkspace).toHaveBeenCalledTimes(1);
+      act(() => setActiveOrgId("org-2"));
+      await waitFor(() => expect(getField()).toBeEnabled());
+      expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+      expect(writes).toEqual([originWrite]);
+      act(() => {
+        setActiveOrgId("org-1");
+        queryClient.clear();
+      });
+      const retry = await screen.findByRole("button", { name: "Retry draft" });
+      await waitFor(() => expect(retry).toBeEnabled());
+      fireEvent.click(retry);
+      await waitFor(() => expect(writes).toEqual([originWrite, originWrite]));
+    } else {
+      expect(resetWorkspace).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+    }
+  } finally {
+    window.removeEventListener(ORG_MEMBERSHIP_REVOKED_EVENT, resetWorkspace);
+  }
 });
 
 it("retains a scoped draft when the write route is unavailable without falling back to an unscoped write", async () => {

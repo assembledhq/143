@@ -3,6 +3,8 @@ package codereview
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -11,6 +13,17 @@ import (
 // update and the separate formal-approval marker must be found before approval
 // is recorded as confirmed.
 func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
+	return s.reconcilePublication(ctx, req, false)
+}
+
+// ReconcileLegacyPublication can restore the previous rolling summary if the
+// approval was only written into its body. Call with the PR publication lock
+// held after permission to publish the staged decision has been revoked.
+func (s *GitHubSubmitter) ReconcileLegacyPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
+	return s.reconcilePublication(ctx, req, true)
+}
+
+func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitReviewRequest, restoreSummary bool) (SubmitReviewResult, bool, error) {
 	if s == nil || s.tokens == nil || req.InstallationID <= 0 || req.PullNumber <= 0 || req.OutputKey == "" || req.HeadSHA == "" {
 		return SubmitReviewResult{}, false, errors.New("incomplete assessment publication identity")
 	}
@@ -27,6 +40,9 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 	if err != nil || !found {
 		return result, found, err
 	}
+	if restoreSummary && req.ExistingReviewID != 0 && result.ID != req.ExistingReviewID {
+		return SubmitReviewResult{}, false, errors.New("publication marker belongs to an unexpected GitHub review")
+	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		if req.ExistingReviewID == 0 {
 			if result.SubmittedCommitSHA != req.HeadSHA || result.ReviewState != "APPROVED" {
@@ -36,11 +52,14 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 			result.FormalApprovalURL = &result.URL
 		} else {
 			approval, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey+":formal-approval")
-			if err != nil || !found {
+			if err != nil {
 				return result, false, err
 			}
-			if approval.SubmittedCommitSHA != req.HeadSHA || approval.ReviewState != "APPROVED" {
-				return result, false, nil
+			if !found || approval.SubmittedCommitSHA != req.HeadSHA || approval.ReviewState != "APPROVED" {
+				if restoreSummary {
+					err = s.restoreLegacyPublicationSummary(ctx, token, owner, repo, req)
+				}
+				return result, false, err
 			}
 			result.FormalApprovalID = &approval.ID
 			result.FormalApprovalURL = &approval.URL
@@ -48,4 +67,26 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 	}
 	result.Body = req.Body
 	return result, true, nil
+}
+
+// Restore only a body that still carries this attempt's marker. Restoring the
+// previous marker makes an ambiguous successful PUT harmless on retry.
+func (s *GitHubSubmitter) restoreLegacyPublicationSummary(ctx context.Context, token, owner, repo string, req SubmitReviewRequest) error {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber, req.ExistingReviewID)
+	var current githubReviewListItem
+	if _, err := s.getGitHubJSONPage(ctx, token, path, &current); err != nil {
+		return fmt.Errorf("read GitHub review summary before restoring it: %w", err)
+	}
+	if current.ID != req.ExistingReviewID || !strings.Contains(current.Body, codeReviewOutputMarker(req.OutputKey)) {
+		return nil
+	}
+	body := strings.TrimSpace(req.PreviousBody)
+	if body == "" {
+		body = "143 Code Reviewer did not publish an approval for this reassessment."
+	}
+	if req.PreviousOutputKey != "" {
+		body = withCodeReviewOutputMarker(body, req.PreviousOutputKey)
+	}
+	_, err := s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, body)
+	return err
 }

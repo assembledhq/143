@@ -503,6 +503,8 @@ func TestCodeReviewStatusCommentFooterRoutes(t *testing.T) {
 		status          models.CodeReviewSessionStatus
 		body            string
 		statusMessage   string
+		failureReason   string
+		replacement     bool
 		decision        models.CodeReviewDecision
 		acceptable      bool
 		assessment      bool
@@ -521,7 +523,10 @@ func TestCodeReviewStatusCommentFooterRoutes(t *testing.T) {
 		{name: "failed recheck has details only", status: models.CodeReviewSessionStatusFailed, body: oldMarkedBody, assessment: true, expectedContent: "143 Code Reviewer could not complete this review.", expectedLinks: "[View assessment](" + assessmentURL + ")"},
 		{name: "cancelled discards saved evidence action", status: models.CodeReviewSessionStatusCancelled, body: oldMarkedBody, expectedContent: "This 143 code review was cancelled.", expectedLinks: "[Request review](" + reviewURL + ") · [View full review](" + detailURL + ")"},
 		{name: "loop cancellation preserves reason before retry footer", status: models.CodeReviewSessionStatusCancelled, body: oldMarkedBody, statusMessage: " " + cancellationReason + " ", expectedContent: "This 143 code review was cancelled.\n\n" + cancellationReason, expectedLinks: "[Request review](" + reviewURL + ") · [View full review](" + detailURL + ")"},
-		{name: "superseded is view only", status: models.CodeReviewSessionStatusStale, body: oldMarkedBody, expectedContent: "143 Code Reviewer superseded this assessment because the pull request code changed before publication. A fresh assessment of the latest commit is queued automatically and can still approve the PR.", expectedLinks: "[View full review](" + detailURL + ")"},
+		{name: "superseded is view only", status: models.CodeReviewSessionStatusStale, body: oldMarkedBody, expectedContent: "143 Code Reviewer superseded this assessment before publication.", expectedLinks: "[View full review](" + detailURL + ")"},
+		{name: "disabled repository has no replacement", status: models.CodeReviewSessionStatusStale, failureReason: fullAssessmentPolicyDisabledReason, expectedContent: "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.", expectedLinks: "[View full review](" + detailURL + ")"},
+		{name: "generic ineligibility has no replacement", status: models.CodeReviewSessionStatusStale, failureReason: fullAssessmentIneligibleReason, expectedContent: "143 Code Reviewer stopped this review because it was no longer eligible for publication.", expectedLinks: "[View full review](" + detailURL + ")"},
+		{name: "confirmed replacement is visible", status: models.CodeReviewSessionStatusStale, failureReason: "repository review policy changed before publication", replacement: true, expectedContent: "143 Code Reviewer superseded this assessment because the repository review policy changed before publication.\n\nA replacement review was queued.", expectedLinks: "[View full review](" + detailURL + ")"},
 		{name: "active staged result remains hidden", status: models.CodeReviewSessionStatusRunning, body: oldMarkedBody, expectedContent: "143 Code Reviewer has started reviewing this pull request.", expectedLinks: "[Follow review](" + detailURL + ")"},
 		{name: "queued uses follow", status: models.CodeReviewSessionStatusQueued, expectedContent: "143 Code Reviewer has started reviewing this pull request.", expectedLinks: "[Follow review](" + detailURL + ")"},
 		{name: "active provisional strips actions", status: models.CodeReviewSessionStatusRunning, body: models.CodeReviewProvisionalReviewHeading + "\n\n" + oldMarkedBody, expectedContent: models.CodeReviewProvisionalReviewHeading + "\n\nPreserved blocker details.", expectedLinks: "[Follow review](" + detailURL + ")"},
@@ -533,6 +538,10 @@ func TestCodeReviewStatusCommentFooterRoutes(t *testing.T) {
 			t.Parallel()
 			stored := tt.body
 			metadata := models.CodeReviewSessionMetadata{Status: tt.status, StatusMessage: &tt.statusMessage, FinalReviewBody: &stored, Acceptable: &tt.acceptable}
+			metadata.FailureReason = &tt.failureReason
+			if tt.replacement {
+				metadata.SupersededBySessionID = new(uuid.New())
+			}
 			if tt.decision != "" {
 				metadata.Decision = &tt.decision
 			}

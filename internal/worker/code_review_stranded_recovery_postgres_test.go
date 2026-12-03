@@ -86,6 +86,10 @@ func (p *legacyReceiptPublisher) ReconcileAssessmentPublication(_ context.Contex
 	return p.result, p.found, p.lookupErr
 }
 
+func (p *legacyReceiptPublisher) ReconcileLegacyPublication(ctx context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	return p.ReconcileAssessmentPublication(ctx, req)
+}
+
 //nolint:paralleltest // Migrate once before parallel cases to stay within PostgreSQL's lock budget.
 func TestStrandedLegacyReceiptRecoveryPostgres(t *testing.T) {
 	if os.Getenv("TEST_DATABASE_URL") == "" {
@@ -503,6 +507,10 @@ func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
 				after, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 				require.NoError(t, err, "load superseded review")
 				require.True(t, after.Stale, "supersession should be durable")
+				require.Equal(t, fullAssessmentPolicyDisabledReason, stringPtrValue(after.FailureReason), "persist why the review was retired")
+				require.Nil(t, after.SupersededBySessionID, "disabled policy must not claim a replacement")
+				require.Equal(t, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.",
+					codeReviewStatusCommentBody(after, nil, "", ""), "render the persisted retirement without promising replacement")
 				schedule, err := db.NewCodeReviewScheduleStore(pool).Get(ctx, f.job.OrgID, f.job.PullRequestID)
 				require.NoError(t, err, "load settled legacy schedule")
 				require.Nil(t, schedule.ActiveSessionID, "disablement must release the legacy scheduler reservation")

@@ -62,7 +62,8 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	if err != nil {
 		return false, err
 	}
-	ineligible := a.Status == models.CodeReviewAssessmentSuperseded && stringPtrValue(a.FailureDetail) == fullAssessmentIneligibleDetail
+	retirementReason := fullAssessmentRetirementReason(nil, stringPtrValue(a.FailureDetail))
+	ineligible := a.Status == models.CodeReviewAssessmentSuperseded && retirementReason != ""
 	if !ineligible && (a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing)) {
 		return false, nil
 	}
@@ -77,7 +78,7 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 		return true, fmt.Errorf("staged metadata differs from original controller identity: %w", db.ErrCodeReviewAssessmentState)
 	}
 	if ineligible {
-		if err := retireIneligibleFullReview(ctx, stores, services, job, &a.ID); err != nil {
+		if err := retireIneligibleFullReview(ctx, stores, services, job, &a.ID, retirementReason); err != nil {
 			return true, err
 		}
 		return true, errCodeReviewPublicationSuperseded

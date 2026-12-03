@@ -123,3 +123,93 @@ func TestFormalApprovalMarkerMustConfirmCommitAndState(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		approval     bool
+		providerWait bool
+		oldSummary   bool
+		putStatus    int
+		wantPuts     int
+	}{
+		{name: "matching incomplete approval restores the prior review", wantPuts: 1},
+		{name: "complete approval receipt needs no correction", approval: true},
+		{name: "failed approval lookup never corrects the body", providerWait: true},
+		{name: "advanced summary is left alone", oldSummary: true},
+		{name: "ambiguous restore success is not repeated", putStatus: 503, wantPuts: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			const outputKey = "staged-approval"
+			const previousKey = "prior-review"
+			const previousBody = "This review needs human input."
+			visible := withCodeReviewOutputMarker("Approved in appearance only.", outputKey)
+			var puts, lists int
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				body := "[]"
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews"):
+					lists++
+					reviews := []githubReviewListItem{{ID: 10, Body: visible}}
+					if tt.approval {
+						reviews = append(reviews, githubReviewListItem{ID: 11, CommitID: "head", State: "APPROVED", Body: withCodeReviewOutputMarker("", outputKey+":formal-approval")})
+					}
+					raw, err := json.Marshal(reviews)
+					require.NoError(t, err, "marshal review receipts")
+					body = string(raw)
+					if tt.providerWait && lists == 2 {
+						status, body = http.StatusServiceUnavailable, `{"message":"temporarily unavailable"}`
+					}
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews/10"):
+					if tt.oldSummary {
+						visible = withCodeReviewOutputMarker("A newer result.", "newer-output")
+					}
+					raw, err := json.Marshal(githubReviewListItem{ID: 10, Body: visible})
+					require.NoError(t, err, "marshal the current body on the exact review ID")
+					body = string(raw)
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
+				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/reviews/10"):
+					puts++
+					var update map[string]string
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&update), "decode the summary correction")
+					require.Equal(t, map[string]string{"body": withCodeReviewOutputMarker(previousBody, previousKey)}, update,
+						"restore only the previous body and output marker")
+					visible = update["body"]
+					body = `{"id":10}`
+					if tt.putStatus != 0 {
+						status, body = tt.putStatus, `{"message":"temporarily unavailable"}`
+					}
+				default:
+					t.Fatalf("unexpected provider request %s %s", r.Method, r.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			submitter := NewGitHubSubmitter(&tokenStub{token: "test"}, WithGitHubSubmitterHTTPClient(client))
+			request := SubmitReviewRequest{
+				InstallationID: 1, Repository: "test/repo", PullNumber: 2, HeadSHA: "head",
+				OutputKey: outputKey, ExistingReviewID: 10, Decision: SubmitReviewDecisionApproved,
+				PreviousOutputKey: previousKey, PreviousBody: previousBody,
+			}
+			result, found, err := submitter.ReconcileLegacyPublication(t.Context(), request)
+			if tt.providerWait || tt.putStatus != 0 {
+				require.Error(t, err, "surface provider failure for worker retry before retiring the review")
+			} else {
+				require.NoError(t, err, "reconcile persisted GitHub state")
+			}
+			require.Equal(t, tt.approval, found, "only a valid formal receipt confirms approval")
+			if tt.approval {
+				require.Equal(t, int64(11), *result.FormalApprovalID, "retain the valid approval receipt")
+			}
+			if tt.putStatus != 0 {
+				_, found, err = submitter.ReconcileLegacyPublication(t.Context(), request)
+				require.NoError(t, err, "retry should observe the previously restored marker")
+				require.False(t, found, "a restored body does not imply formal approval")
+			}
+			require.Equal(t, tt.wantPuts, puts, "only the original partial approval may trigger a body correction")
+		})
+	}
+}

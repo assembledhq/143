@@ -174,11 +174,12 @@ func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing
 					superseded, err := stores.CodeReviewAssessments.GetByID(ctx, org, assessment)
 					require.NoError(t, err, "read retired assessment")
 					require.Equal(t, models.CodeReviewAssessmentSuperseded, superseded.Status, "unsent assessment must be durably superseded")
-					require.Equal(t, fullAssessmentIneligibleDetail, stringPtrValue(superseded.FailureDetail), "durable reason must prohibit fallback on replay")
+					require.Equal(t, fullAssessmentPolicyDisabledDetail, stringPtrValue(superseded.FailureDetail), "durable reason must explain disablement and prohibit fallback on replay")
 				}
 				retiredMetadata, err := stores.CodeReviews.GetBySessionID(ctx, org, session)
 				require.NoError(t, err, "read retired session metadata")
 				require.Equal(t, models.CodeReviewSessionStatusStale, retiredMetadata.Status, "disabled session must leave the active queue")
+				require.Equal(t, fullAssessmentPolicyDisabledReason, stringPtrValue(retiredMetadata.FailureReason), "controller replay must preserve the policy-disabled reason")
 				schedule, err := db.NewCodeReviewScheduleStore(pool).Get(ctx, org, pr)
 				require.NoError(t, err, "read settled scheduler")
 				require.Nil(t, schedule.ActiveSessionID, "scheduler must release the obsolete session")

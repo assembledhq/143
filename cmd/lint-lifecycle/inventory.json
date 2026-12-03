@@ -8334,12 +8334,12 @@
     },
     {
       "id": "internal/services/codereview/scheduling.go:Service.refreshSchedule",
-      "source_sha256": "c8e17c338ffb8a49812690b35cabb1d660487705ea830c2b3538aab41b1b082a",
+      "source_sha256": "d41a6cb1c4c40b6545ae73bbe5ac3ec37c1efa29b33591605f8513b05dbf502f",
       "operation": "Service.refreshSchedule: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed SQL predicates: WHERE org_id=$1 AND id=$2 | WHERE org_id=$1 AND id=$2 AND status='pending' | WHERE org_id=$1 AND id=$2 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND session_id=$3 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND status='pending' | WHERE org_id=$1 AND session_id=$2)",
       "lock": "Observed transaction/lock syntax: FOR UPDATE; s.scheduling.store.WithLockedPR. This does not establish caller ownership or lock order.",
-      "stale_result": "Observed guard/error branches: !force && snapshot.State == \"open\" && (state.PendingInput == nil || joinIntake) && latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) && (latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) && latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged; !input.ExplicitRequest && !changed && latestErr == nil && latest.StatusCode != nil && *latest.StatusCode == models.CodeReviewStatusCodeLoopDetected && latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA ==  [excerpt; see symbol source]. These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "An idempotent replay retains its recorded disposition. Under the PR scheduler lock, a new dashboard request returns ErrReviewIneligible when effective repository policy disables reviews, and no new request joins an active session while disabled. Joining also requires an open PR, matching active session and revision, and no forced restart. Automatic inputs retain their policy wait and superseded-generation handling.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -10986,12 +10986,12 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:retireIneligibleFullReview",
-      "source_sha256": "6df54d1bb7f9a656b3bec9c7bdd2d35a5a3fac573ba5b9be8874c684464be82d",
+      "source_sha256": "ee25edf8ce4aa640b429278654e136108e273ff59f06e13803729ba647d30706",
       "operation": "Retire the session of an ineligible full review",
       "owner": "Full review worker",
       "predicate": "Require durable settlement of the admitted review before reconciling its threads and parent session.",
       "lock": "Delegate scheduler effects to SettleIneligibleFullReview and its pull-request lock.",
-      "stale_result": "A replay can finish local settlement and status synchronization after an interrupted attempt.",
+      "stale_result": "A replay can finish local settlement and status synchronization after an interrupted attempt. Persist policy disablement distinctly from other eligibility failures.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
       "evidence": [
@@ -11016,12 +11016,12 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
-      "source_sha256": "2e407814f2a8e7f42b640a073d424badd17eaee4da4666971248bfdedafdd6ec",
+      "source_sha256": "085ebe25a6dddf131e5d515d609b0468ded70d9e86b7f6146824681be289bfe3",
       "operation": "Publish a saved review or reconcile its GitHub receipt",
       "owner": "Code review publication worker",
       "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",
       "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. The savepoint-scoped shared policy fences order the final policy read and GitHub send against the committed policy writer, without holding the fences during evidence capture, reconciliation, or settlement. Assessment reservation and uncertainty are durable before an external send.",
-      "stale_result": "Recover an existing receipt read-only. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
+      "stale_result": "Recover an existing receipt read-only. If only a legacy rolling approval summary was posted, restore the prior summary and marker before retirement after verifying the exact GitHub review ID and staged marker. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve the existing publication, lease and receipt boundaries when converting parent session lifecycle reconciliation.",
       "evidence": [
@@ -11036,7 +11036,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:supersedeUnsentFullPublication",
-      "source_sha256": "2795e1dd80cbf1944dc08e2136e4e3b923b44e36d51de83b93f1de01f59b212a",
+      "source_sha256": "e7e62775af044b4f8b9a4c9ec50c1ab07fa6768b27bb598a03f8d616dcbe5e58",
       "operation": "Supersede a full assessment whose captured inputs can no longer be published",
       "owner": "Full review publication worker",
       "predicate": "Match the generation and input digest of an unsent assessment, or resume the matching supersession.",
@@ -11214,7 +11214,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "25b024ba545da8e3ccf098f217fad3427d9269849fb44d0ffa7e2c2f4ee01d8f",
+      "source_sha256": "65414ba8a862c6bb7f2120fefc1aee0527b45a1c9203e4a097f2e6e2ed74d530",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
@@ -11486,7 +11486,7 @@
     },
     {
       "id": "internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment",
-      "source_sha256": "b12e92bd1d45af77f47a2b59cd4543aedaafc63c1399cc9824d77ab66154e55d",
+      "source_sha256": "3f7d46b371c4b63c16b4677ed01580f7ae31c7bba13b7fbaafae7cf5376b6479",
       "operation": "recoverStagedFullAssessment: indirect lifecycle caller",
       "owner": "recoverStagedFullAssessment in internal/worker",
       "predicate": "AST-observed guard expressions: a.CoverageComplete && a.PublicationState == models.CodeReviewPublicationConfirmed && (metadata.Status == models.CodeReviewSessionStatusFailed || metadata.Status == models.CodeReviewSessionStatusStale || metadata.Status == models.CodeReviewSessionStatusCancelled) | a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing) | errors.Is(err, pgx.ErrNoRows)",

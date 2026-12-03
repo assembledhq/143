@@ -9,6 +9,7 @@ export class ApiError extends Error {
     message: string,
     public details?: unknown,
     public status?: number,
+    public organizationMembershipRevoked = false,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -83,7 +84,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     headers,
   });
 
-  if (typeof window !== 'undefined' && res.headers.get('X-Org-Membership-Revoked') === '1') {
+  const organizationMembershipRevoked = res.headers.get('X-Org-Membership-Revoked') === '1';
+  if (typeof window !== 'undefined' && organizationMembershipRevoked) {
     maybeDispatchRevoked();
   }
 
@@ -94,6 +96,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
       body?.error?.message || res.statusText,
       body?.error?.details,
       res.status,
+      organizationMembershipRevoked,
     );
   }
 
@@ -155,7 +158,8 @@ async function uploadFile(file: File): Promise<{ url: string; file_name: string;
     body: formData,
   });
 
-  if (typeof window !== 'undefined' && res.headers.get('X-Org-Membership-Revoked') === '1') {
+  const organizationMembershipRevoked = res.headers.get('X-Org-Membership-Revoked') === '1';
+  if (typeof window !== 'undefined' && organizationMembershipRevoked) {
     maybeDispatchRevoked();
   }
 
@@ -166,6 +170,7 @@ async function uploadFile(file: File): Promise<{ url: string; file_name: string;
       body?.error?.message || res.statusText,
       body?.error?.details,
       res.status,
+      organizationMembershipRevoked,
     );
   }
 

@@ -22,6 +22,19 @@ var errFullAssessmentInputsChanged = errors.New("full assessment inputs changed 
 
 const fullAssessmentIneligibleReason = "review no longer eligible"
 const fullAssessmentIneligibleDetail = "full_review:" + fullAssessmentIneligibleReason
+const fullAssessmentPolicyDisabledReason = "repository review policy disabled"
+const fullAssessmentPolicyDisabledDetail = "full_review:" + fullAssessmentPolicyDisabledReason
+
+func fullAssessmentRetirementReason(cause error, detail string) string {
+	switch {
+	case errors.Is(cause, codereviewsvc.ErrAssessmentPolicyDisabled), detail == fullAssessmentPolicyDisabledDetail:
+		return fullAssessmentPolicyDisabledReason
+	case errors.Is(cause, codereviewsvc.ErrReviewIneligible), detail == fullAssessmentIneligibleDetail:
+		return fullAssessmentIneligibleReason
+	default:
+		return ""
+	}
+}
 
 var errFullAssessmentFreshnessInconclusive = errors.New("visual evidence temporarily unavailable during publication verification")
 
@@ -278,15 +291,16 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 			if err != nil || !errors.Is(policyErr, errFullAssessmentInputsChanged) {
 				return result, false, errors.Join(err, policyErr)
 			}
-			// Legacy jobs have no transactional send receipt. A previous attempt
-			// may have reached GitHub before crashing, so check its marker first.
+			// A previous attempt may have updated the rolling summary before
+			// GitHub issued a formal approval. Reconcile or restore that body
+			// under the PR lock before retiring the legacy review.
 			reconciler, ok := services.CodeReviews.(interface {
-				ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+				ReconcileLegacyPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 			})
 			if !ok {
-				return codereviewsvc.SubmitReviewResult{}, false, errors.New("stale code review requires read-only publication reconciliation")
+				return codereviewsvc.SubmitReviewResult{}, false, errors.New("stale legacy code review requires publication reconciliation")
 			}
-			result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, request)
+			result, found, err := reconciler.ReconcileLegacyPublication(lockCtx, request)
 			if err != nil || found {
 				return result, found, err
 			}
@@ -413,7 +427,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	if err != nil {
 		if assessment == nil && errors.Is(err, errFullAssessmentInputsChanged) {
 			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
-				if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil); settleErr != nil {
+				if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, "")); settleErr != nil {
 					return submission, submitted, settleErr
 				}
 				return submission, submitted, errCodeReviewPublicationSuperseded
@@ -460,9 +474,9 @@ func replaceLegacyReviewForChangedPolicy(ctx context.Context, stores *Stores, se
 func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, assessment models.CodeReviewAssessment, cause error) error {
 	const reason = "inputs changed before publication"
 	detail := "full_review:" + reason
-	ineligible := errors.Is(cause, codereviewsvc.ErrReviewIneligible) || stringPtrValue(assessment.FailureDetail) == fullAssessmentIneligibleDetail
-	if ineligible {
-		detail = fullAssessmentIneligibleDetail
+	retirementReason := fullAssessmentRetirementReason(cause, stringPtrValue(assessment.FailureDetail))
+	if retirementReason != "" {
+		detail = "full_review:" + retirementReason
 	}
 	current, err := stores.CodeReviewAssessments.GetByID(ctx, assessment.OrgID, assessment.ID)
 	if err != nil {
@@ -479,8 +493,8 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 	} else if current.Status != models.CodeReviewAssessmentSuperseded || current.FailureDetail == nil || *current.FailureDetail != detail {
 		return db.ErrCodeReviewAssessmentState
 	}
-	if ineligible {
-		return retireIneligibleFullReview(ctx, stores, services, job, &current.ID)
+	if retirementReason != "" {
+		return retireIneligibleFullReview(ctx, stores, services, job, &current.ID, retirementReason)
 	}
 	if _, err := stores.CodeReviews.MarkStale(ctx, current.OrgID, current.SessionID, reason); err != nil {
 		return err
@@ -498,11 +512,11 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 	return fallback.FallbackAssessmentToFull(ctx, current.OrgID, current.ID, reason)
 }
 
-func retireIneligibleFullReview(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, assessmentID *uuid.UUID) error {
+func retireIneligibleFullReview(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, assessmentID *uuid.UUID, reason string) error {
 	if stores.ThreadSendTx == nil {
 		return errors.New("ineligible full review settlement requires transaction support")
 	}
-	if err := db.NewCodeReviewScheduleStore(stores.ThreadSendTx).SettleIneligibleFullReview(ctx, job.OrgID, job.RepositoryID, job.PullRequestID, job.SessionID, assessmentID, fullAssessmentIneligibleReason); err != nil {
+	if err := db.NewCodeReviewScheduleStore(stores.ThreadSendTx).SettleIneligibleFullReview(ctx, job.OrgID, job.RepositoryID, job.PullRequestID, job.SessionID, assessmentID, reason); err != nil {
 		return err
 	}
 	logger := *zerolog.Ctx(ctx)

@@ -1126,7 +1126,7 @@ function CodeReviewsWorkspace({
         }
         return saved;
       } catch (error) {
-        if (error instanceof ApiError && error.status === 404) {
+        if (error instanceof ApiError && error.status === 404 && !error.organizationMembershipRevoked) {
           throw new ApiError("CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", "Policy saving is temporarily unavailable. Retry your draft when it is available.");
         }
         throw error;
@@ -1150,10 +1150,16 @@ function CodeReviewsWorkspace({
     onError: (error, draft) => {
       const org = organizationByConfigRef.current.get(draft);
       if (!org) return;
-      if (error instanceof ApiError && (error.code === "CODE_REVIEW_POLICY_VERSION_CONFLICT" || error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT" || error.code === "CODE_REVIEW_POLICY_ORG_MISMATCH" || error.code === "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE")) {
+      if (!(error instanceof ApiError)) return;
+      if (error.organizationMembershipRevoked || [
+        "CODE_REVIEW_POLICY_VERSION_CONFLICT",
+        "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT",
+        "CODE_REVIEW_POLICY_ORG_MISMATCH",
+        "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE",
+      ].includes(error.code)) {
         retainOrganizationDraft(org, error, draft);
       }
-      if (error instanceof ApiError && error.details && typeof error.details === "object" && "field" in error.details) {
+      if (error.details && typeof error.details === "object" && "field" in error.details) {
         setInvalidPolicyField(String((error.details as { field: unknown }).field), org);
       }
     },

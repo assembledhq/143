@@ -583,8 +583,17 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			}
 			force = force || string(before) != string(after)
 		}
+		// A replay already returned its recorded disposition. Joining an active
+		// session is a new admission and must use today's repository policy.
+		policy, err := scoped.policies.ResolveRepositoryReviewPolicy(ctx, input.OrgID, state.RepositoryID)
+		if err != nil {
+			return err
+		}
+		if requesterID != nil && !policy.Config.Enabled {
+			return ErrReviewIneligible
+		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)
-		if !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
+		if policy.Config.Enabled && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
 			latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
 			(latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) &&
 			latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged {
@@ -661,13 +670,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			state.EligibleAt = nil
 			state.RetryAt = nil
 			return nil
-		}
-		policy, err := scoped.policies.ResolveRepositoryReviewPolicy(ctx, input.OrgID, state.RepositoryID)
-		if err != nil {
-			return err
-		}
-		if requesterID != nil && !policy.Config.Enabled {
-			return ErrReviewIneligible
 		}
 		approved, err := scoped.metadata.HasApprovedByPullRequest(ctx, input.OrgID, input.PullRequestID)
 		if err != nil {

@@ -235,7 +235,19 @@ func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, prev
 		}
 		footer.ReviewNowURL = reviewNowURL
 	case models.CodeReviewSessionStatusStale:
-		paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the pull request code changed before publication. A fresh assessment of the latest commit is queued automatically and can still approve the PR.")
+		switch stringPtrValue(metadata.FailureReason) {
+		case fullAssessmentPolicyDisabledReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.")
+		case fullAssessmentIneligibleReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because it was no longer eligible for publication.")
+		case "repository review policy changed before publication":
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the repository review policy changed before publication.")
+		default:
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment before publication.")
+		}
+		if metadata.SupersededBySessionID != nil {
+			paragraphs = append(paragraphs, "A replacement review was queued.")
+		}
 	case models.CodeReviewSessionStatusCancelled:
 		paragraphs = append(paragraphs, "This 143 code review was cancelled.")
 		if message := strings.TrimSpace(stringPtrValue(metadata.StatusMessage)); message != "" {
