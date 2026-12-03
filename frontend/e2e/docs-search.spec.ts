@@ -27,10 +27,13 @@ test("searches and opens public docs without the backend API", async ({ context,
     });
   });
 
-  await page.goto("/docs");
   const indexResponse = page.waitForResponse(
     (response) => new URL(response.url()).pathname === "/docs/search-index.json",
   );
+  await page.goto("/docs");
+  // The server renders the search trigger before it can handle clicks.
+  // A selected theme shows that the docs layout has hydrated on either viewport.
+  await page.locator('[role="group"][aria-label="Theme"] button[aria-pressed="true"]').first().waitFor({ state: "attached" });
   await page.getByRole("button", { name: /^(Search|Open Search)/ }).first().click();
   const dialog = page.getByRole("dialog", { name: "Search", exact: true });
   const search = dialog.getByRole("textbox");
@@ -44,7 +47,10 @@ test("searches and opens public docs without the backend API", async ({ context,
   await expect(dialog.getByText("No results found", { exact: true })).toBeVisible();
 
   await search.fill("Private npm packages");
-  await dialog.getByRole("button", { name: /Private npm packages/ }).first().click();
+  await Promise.all([
+    page.waitForURL(/\/docs\/guides\/private-packages$/, { waitUntil: "commit" }),
+    dialog.getByRole("button", { name: /Private npm packages/ }).first().click(),
+  ]);
   await expect(page).toHaveURL(/\/docs\/guides\/private-packages$/);
   await expect(page.getByRole("heading", { name: "Private npm packages", exact: true })).toBeVisible();
   await expect(dialog).toBeHidden();
