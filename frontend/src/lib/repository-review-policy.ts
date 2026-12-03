@@ -10,23 +10,6 @@ export interface RepositoryPolicyDraftState {
   pending?: boolean;
 }
 
-export function createRepositoryPolicyDraftStore() {
-  const drafts = new Map<string, RepositoryPolicyDraftState>();
-  const listeners = new Set<() => void>();
-  return {
-    read: (scope: string) => drafts.get(scope),
-    change: (scope: string, draft: RepositoryPolicyDraftState | undefined) => {
-      if (draft) drafts.set(scope, draft);
-      else drafts.delete(scope);
-      for (const notify of listeners) notify();
-    },
-    subscribe: (notify: () => void) => {
-      listeners.add(notify);
-      return () => { listeners.delete(notify); };
-    },
-  };
-}
-
 type FieldKind = "boolean" | "number" | "outcome" | "prompt" | "list" | "requirements" | "reviewers" | "orchestrator";
 
 interface PolicyField {

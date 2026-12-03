@@ -1,6 +1,7 @@
 import { policyMerge, type PolicyPatch } from "@/lib/code-review-autosave";
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { act } from "react";
+import { act, type ReactNode } from "react";
+import { CodeReviewDraftsContext, useCodeReviewDraftSession } from "@/contexts/code-review-drafts";
 import { notifyManager } from "@tanstack/react-query";
 import { useQueryState } from "nuqs";
 import { delay, http, HttpResponse } from "msw";
@@ -37,11 +38,20 @@ vi.mock("@/components/code-review-overview", async (importOriginal) => {
 
 import CodeReviewsPage from "./page";
 
+function DashboardDrafts({ children, principal = "user-1", unauthorized = false }: {
+  children: ReactNode;
+  principal?: string | null;
+  unauthorized?: boolean;
+}) {
+  const drafts = useCodeReviewDraftSession(principal ?? undefined, unauthorized);
+  return <CodeReviewDraftsContext.Provider value={drafts}>{children}</CodeReviewDraftsContext.Provider>;
+}
+
 function renderWithProviders(
   ui: Parameters<typeof renderWithBaseProviders>[0],
   options?: Parameters<typeof renderWithBaseProviders>[1],
 ) {
-  return renderWithBaseProviders(ui, { nuqsHasMemory: true, ...options });
+  return renderWithBaseProviders(<DashboardDrafts>{ui}</DashboardDrafts>, { nuqsHasMemory: true, ...options });
 }
 
 // jsdom has no EventSource; stub the SSE hook so the live-refresh subscription
@@ -853,6 +863,104 @@ it("keeps drafts in their policy scope and saves explicit empty, false, zero and
   await choose("acme/api");
   expect(await screen.findByText("5 customized")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
+});
+
+it("restores a repository draft after workspace navigation and clears it on an account change or sign-out", async () => {
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  const write = vi.fn();
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => HttpResponse.json({
+      data: { ...policy, org_id: request.headers.get("X-Active-Org-ID"), capabilities: { repository_policy_writes: true } },
+    })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: base })),
+    http.patch("/api/v1/repositories/repo-1/code-review-policy", () => {
+      write();
+      return HttpResponse.json({ data: base });
+    }),
+  );
+  const user = userEvent.setup();
+  const queryClient = createTestQueryClient();
+  const reviews = (principal = "user-1") => <DashboardDrafts principal={principal}><CodeReviewsPage /></DashboardDrafts>;
+  const { rerender } = renderWithBaseProviders(reviews(), { searchParams: { tab: "policy", policy_repository_id: repo.id }, queryClient });
+  const customize = () => screen.findByRole("button", { name: "Customize Additional review instructions" });
+  const instructions = () => screen.getByRole("textbox", { name: "Additional review instructions" });
+  await user.click(await customize());
+  fireEvent.change(instructions(), { target: { value: "Workspace A repository draft." } });
+
+  act(() => {
+    setActiveOrgId("org-2");
+    queryClient.clear();
+    rerender(<DashboardDrafts principal={null}><h1>Sessions</h1></DashboardDrafts>);
+  });
+  expect(screen.getByRole("heading", { name: "Sessions" })).toBeInTheDocument();
+  rerender(reviews());
+  expect(await customize()).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
+
+  act(() => {
+    setActiveOrgId("org-1");
+    queryClient.clear();
+    rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+  });
+  rerender(reviews());
+  expect(await screen.findByRole("textbox", { name: "Additional review instructions" })).toHaveValue("Workspace A repository draft.");
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeEnabled();
+
+  rerender(reviews("user-2"));
+  expect(await customize()).toBeInTheDocument();
+  rerender(reviews());
+  await user.click(await customize());
+  fireEvent.change(instructions(), { target: { value: "Draft before sign-out." } });
+  rerender(<DashboardDrafts unauthorized><h1>Signed out</h1></DashboardDrafts>);
+  rerender(reviews());
+  expect(await customize()).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("retains organization retry metadata when the page unmounts and the workspace changes", async () => {
+  mockCodeReviewBaseHandlers();
+  const writes: unknown[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => HttpResponse.json({
+      data: {
+        ...policy,
+        org_id: request.headers.get("X-Active-Org-ID"),
+        config: { ...policy.config, review_instructions: "Original instructions." },
+      },
+    })),
+    http.patch<{ orgID: string }>("/api/v1/organizations/:orgID/code-review-policy", async ({ params, request }) => {
+      writes.push({ organization: params.orgID, body: await request.json() });
+      return writes.length === 1
+        ? HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Policy changed" } }, { status: 409 })
+        : HttpResponse.json({ data: { org_id: "org-1", version: 1 } });
+    }),
+  );
+  const queryClient = createTestQueryClient();
+  const reviews = <DashboardDrafts><CodeReviewsPage /></DashboardDrafts>;
+  const { rerender } = renderWithBaseProviders(reviews, { searchParams: { tab: "policy" }, queryClient });
+  await userEvent.click(await screen.findByRole("button", { name: "Clear instructions" }));
+  expect(await screen.findByRole("button", { name: "Retry draft" })).toBeEnabled();
+  act(() => {
+    setActiveOrgId("org-2");
+    queryClient.clear();
+    rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+  });
+  rerender(reviews);
+  expect(await screen.findByRole("button", { name: "Clear instructions" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+  act(() => {
+    setActiveOrgId("org-1");
+    queryClient.clear();
+    rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+  });
+  rerender(reviews);
+  await userEvent.click(await screen.findByRole("button", { name: "Retry draft" }));
+  await waitFor(() => expect(writes).toEqual(Array.from({ length: 2 }, () => ({
+    organization: "org-1",
+    body: { config: { review_instructions: "" }, expected_version: 0, source: "reset" },
+  }))));
 });
 
 it("preserves a rejected roster draft and sends the companion quorum change atomically after reconciliation", async () => {

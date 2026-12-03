@@ -12,12 +12,13 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import type { AgentModelGroup } from "@/lib/agents";
+import { useCodeReviewDrafts } from "@/contexts/code-review-drafts";
 import { getActiveOrgId } from "@/lib/active-org";
 import { api, ApiError } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 import {
   effectivePolicyValue, isPolicyFieldCustomized, policyDependencies, policyFieldGroups, policyFieldLabel, policyFields, policyValue, updatePolicyDraft,
-  type PolicyAgentChoice, type createRepositoryPolicyDraftStore,
+  type PolicyAgentChoice,
 } from "@/lib/repository-review-policy";
 import type { CodeReviewDescriptionRequirement, CodeReviewPromptExamplesResponse, RepositoryPolicyPatch, RepositoryPolicyRevision, RepositoryReviewPolicy } from "@/lib/types";
 import { PolicyAgentEditor, PolicyLines, PolicyRequirementsEditor, PolicyReviewersEditor, PolicySelect, PolicyValueSummary, policyOutcomes } from "./repository-policy-fields";
@@ -88,21 +89,21 @@ function PolicySettingInput({ field, value, unavailable, groups, examples, recom
   }
 }
 
-export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizationID, canManage, draftScope, draftStore, onOrganizationHistory, examples, recommendedPrompt, groups, connection }: {
+export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizationID, canManage, draftScope, onOrganizationHistory, examples, recommendedPrompt, groups, connection }: {
   repositoryID: string;
   repositoryName: string;
   organizationID: string;
   canManage: boolean;
   draftScope: string;
-  draftStore: ReturnType<typeof createRepositoryPolicyDraftStore>;
   onOrganizationHistory: () => void;
   examples?: CodeReviewPromptExamplesResponse;
   recommendedPrompt: string;
   groups: AgentModelGroup[];
   connection: ReactNode;
 }) {
-  const draft = useSyncExternalStore(draftStore.subscribe, () => draftStore.read(draftScope), () => undefined);
-  const onDraftChange = (next: Parameters<typeof draftStore.change>[1]) => draftStore.change(draftScope, next);
+  const drafts = useCodeReviewDrafts();
+  const draft = useSyncExternalStore(drafts.repository.subscribe, () => drafts.repository.read(draftScope), () => undefined);
+  const onDraftChange = (next: Parameters<typeof drafts.repository.change>[1]) => drafts.repository.change(draftScope, next);
   const queryClient = useQueryClient();
   const key = queryKeys.codeReviews.repositoryPolicy(repositoryID);
   const repositoryPolicy = useQuery({ queryKey: key, queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID) });
@@ -133,7 +134,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   const save = useMutation({
     mutationFn: (request: { patch: RepositoryPolicyPatch } | PreviewSelection) => {
       const activeOrganization = getActiveOrgId();
-      if (!activeOrganization || activeOrganization !== organizationID) {
+      if (!drafts.isActive() || !activeOrganization || activeOrganization !== organizationID) {
         throw new ApiError("CODE_REVIEW_POLICY_VERSION_CONFLICT", "Switch back to the organization to save this draft.");
       }
       return "patch" in request

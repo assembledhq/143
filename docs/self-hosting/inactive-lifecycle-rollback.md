@@ -152,3 +152,42 @@ refuse schema 399. Once any modern repository revision exists, including a reset
 migration 399 down refuses to alter the schema. Retain all revisions and select a
 rollback release that can resolve repository policy, apply organization changes to
 customized repositories, and authorize historical reads by scope.
+
+#### Recovering after migration 399 refuses a downgrade
+
+If `migrate down` starts at clean version 399 and reports `repository code review
+revisions are durable`, the guard aborts before changing the schema or policy
+history. The runner has already committed the target version, 398, as dirty.
+The next `migrate up` stops at preflight with `dirty migration ledger`.
+
+1. Pause migration jobs. In a read-only `psql` session on the affected database,
+   inspect the ledger, retained history and table definition.
+
+   ```sql
+   SELECT version, dirty FROM public.schema_migrations;
+   SELECT EXISTS (SELECT 1 FROM public.code_review_policies
+                  WHERE repository_overrides IS NOT NULL) AS has_modern_history;
+   \d+ public.code_review_policies
+   ```
+
+2. Expect exactly one ledger row, `398 | t`, and `has_modern_history = t`. Match
+   the table definition against [migration 399](../../migrations/000399_repository_code_review_policy.up.sql).
+   Verify the three added columns, four validated constraints and two valid
+   indexes. Confirm the old `chk_code_review_policies_active_org_scope`
+   constraint is absent. Any other error, ledger state or schema requires
+   separate investigation.
+
+3. Once these checks match, use a migration maintenance connection to restore
+   the ledger to the schema actually present. Run the update in a transaction.
+
+   ```sql
+   BEGIN;
+   LOCK TABLE public.schema_migrations IN EXCLUSIVE MODE;
+   UPDATE public.schema_migrations SET version = 399, dirty = false
+   WHERE version = 398 AND dirty RETURNING version, dirty;
+   ```
+
+   If it returns exactly one row, `399 | f`, run `COMMIT;`. Otherwise run
+   `ROLLBACK;` and investigate. Run `migrate up` from the schema-399-compatible
+   release, then verify the ledger is `399 | f` and the history check still
+   returns true before resuming migration jobs.
