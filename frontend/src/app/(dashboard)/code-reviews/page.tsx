@@ -77,7 +77,7 @@ import { AssessmentFromLink, ReviewAssessmentDialog, assessmentForReview } from 
 import { activeAssessmentState } from "@/lib/code-review-assessment-state";
 import { RecheckFromComment } from "@/components/code-review/recheck-from-comment";
 import { ScheduledReviews } from "@/components/code-review/scheduling";
-import { policyInheritanceConflictDetails } from "@/lib/repository-review-policy";
+import { PolicyInheritanceConflict } from "@/components/code-review/policy-inheritance-conflict";
 import { RepositoryPolicyEditor } from "@/components/code-review/repository-policy-editor";
 import { PolicySelect } from "@/components/code-review/repository-policy-fields";
 import { CodeReviewPolicyHistory } from "@/components/code-review/policy-history";
@@ -1052,16 +1052,24 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
   const canEditPolicy = canManageOrganizationPolicy && verifiedPolicy;
   const repositoryScopeAvailable = visiblePolicy?.capabilities?.repository_policy_writes === true ||
     visiblePolicy?.capabilities?.repository_policy_history === true;
-  const selectedPolicyRepository = repositories.find((repository) => repository.id === policyRepositoryID);
+  const policyRepositories = repositories.filter((repository) => repository.org_id === policyDraftOrg);
+  const listedPolicyRepository = policyRepositories.find((repository) => repository.id === policyRepositoryID);
+  const selectedRepositoryQuery = useQuery({
+    queryKey: ["repository", policyRepositoryID],
+    queryFn: () => api.repositories.get(policyRepositoryID!),
+    enabled: Boolean(policyRepositoryID && !repositoriesQuery.isPending && !listedPolicyRepository),
+  });
+  const selectedPolicyRepository = listedPolicyRepository ?? (selectedRepositoryQuery.data?.data.org_id === policyDraftOrg
+    && selectedRepositoryQuery.data.data.id === policyRepositoryID ? selectedRepositoryQuery.data.data : undefined);
   const policyRepositoryOptions = [
     { value: "organization", label: "Organization defaults" },
-    ...repositories.filter((repository) => repository.status !== "disconnected" || repository.id === policyRepositoryID)
+    ...policyRepositories.filter((repository) => repository.status !== "disconnected" || repository.id === policyRepositoryID)
       .map((repository) => ({ value: repository.id, label: repository.full_name })),
-    ...(policyRepositoryID && !selectedPolicyRepository ? [{ value: policyRepositoryID, label: "Selected repository" }] : []),
+    ...(policyRepositoryID && !listedPolicyRepository ? [{ value: policyRepositoryID, label: selectedPolicyRepository?.full_name ?? "Selected repository" }] : []),
   ];
   const selectedPolicyTrigger = githubTriggerStatuses.find((trigger) => trigger.repository_id === policyRepositoryID);
-  const policyRepositoryName = (id: string) => repositories.find((repository) => repository.id === id)?.full_name ??
-    githubTriggerStatuses.find((trigger) => trigger.repository_id === id)?.repository_full_name;
+  const policyRepositoryName = (id: string) => policyRepositories.find((repository) => repository.id === id)?.full_name ??
+    githubTriggerStatuses.find((trigger) => trigger.repository_id === id && trigger.trigger?.org_id === policyDraftOrg)?.repository_full_name;
   if (config && persistedPromptsRef.current.scope !== policyDraftOrg) {
     persistedPromptsRef.current = {
       scope: policyDraftOrg,
@@ -1774,10 +1782,10 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                 <p className="text-sm text-muted-foreground">Policy editing is unavailable until the server verifies this workspace.</p>
               ) : null}
               {canManageOrganizationPolicy && organizationDraftError ? <div className="space-y-2">
-                <ErrorNotice title={organizationDraftError.error.message} description={policyInheritanceConflictDetails(
-                  organizationDraftError.error.details,
-                  policyRepositoryName,
-                ) || "Your changes are available to retry on the latest version."} />
+                {organizationDraftError.error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
+                  ? <PolicyInheritanceConflict error={organizationDraftError.error} organizationID={policyDraftOrg} repositoryName={policyRepositoryName}
+                      onSelectRepository={(id) => void setPolicyRepositoryID(id)} />
+                  : <ErrorNotice title={organizationDraftError.error.message} description="Your changes are available to retry on the latest version." />}
                 <div className="flex flex-wrap gap-2">
                   <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
                     <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={() => {
@@ -1958,6 +1966,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
               initiallyOpen={organizationHistoryOpen}
               onClose={() => setOrganizationHistoryOpen(false)}
               repositoryName={policyRepositoryName}
+              onSelectRepository={(id) => void setPolicyRepositoryID(id)}
             /> : null}
             </SectionGroup>
             <CodeReviewPromptExampleDialog

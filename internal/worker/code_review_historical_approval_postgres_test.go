@@ -23,12 +23,17 @@ func TestHistoricalApprovalReceiptStopsAutomaticReviewPostgres(t *testing.T) {
 		name, providerState                       string
 		rolling, changedCommit, wrongID, approved bool
 		markerProbe, conflictingReceipt           bool
+		rollingApproval, formalProof, pending     bool
 	}{
 		{name: "standalone approval on the recorded commit stops automatic reviews", providerState: "APPROVED", approved: true},
 		{name: "standalone marker before ID was recorded stops automatic reviews", providerState: "APPROVED", approved: true, markerProbe: true},
 		{name: "standalone marker cannot replace a concurrently recorded different ID", providerState: "APPROVED", markerProbe: true, conflictingReceipt: true},
 		{name: "standalone comment does not stop automatic reviews", providerState: "COMMENTED"},
-		{name: "rolling summary state does not prove this attempt approved", providerState: "APPROVED", rolling: true},
+		{name: "known rolling non-approval stays terminal despite an old approved state", providerState: "APPROVED", rolling: true, changedCommit: true},
+		{name: "rolling approval without saved ID stays pending without formal receipt", providerState: "APPROVED", rolling: true, rollingApproval: true, markerProbe: true, pending: true},
+		{name: "rolling approval with saved ID stays pending without formal receipt", providerState: "APPROVED", rolling: true, rollingApproval: true, pending: true},
+		{name: "rolling formal approval with no saved ID stops automatic reviews", providerState: "COMMENTED", rolling: true, rollingApproval: true, markerProbe: true, formalProof: true, approved: true, changedCommit: true},
+		{name: "rolling formal approval with saved ID stops automatic reviews", providerState: "COMMENTED", rolling: true, rollingApproval: true, formalProof: true, approved: true, changedCommit: true},
 		{name: "different commit does not prove this attempt approved", providerState: "APPROVED", changedCommit: true},
 		{name: "different provider ID does not prove this attempt approved", providerState: "APPROVED", wrongID: true},
 	}
@@ -68,6 +73,22 @@ func TestHistoricalApprovalReceiptStopsAutomaticReviewPostgres(t *testing.T) {
 					},
 				},
 			}
+			if tt.rolling {
+				decision := models.CodeReviewDecisionNeedsHumanReview
+				if tt.rollingApproval {
+					decision = models.CodeReviewDecisionApproved
+				}
+				provider.result.ProviderBody = models.BuildCodeReviewFinalReviewBody(models.CodeReviewFinalReviewInput{Decision: decision})
+			}
+			if tt.formalProof {
+				provider.result.FormalApprovalID = new(receiptID + 1)
+				provider.result.FormalApprovalCommitSHA = f.job.HeadSHA
+			}
+			if tt.pending && tt.markerProbe {
+				// The actual provider reports a present-but-unconfirmed marker
+				// distinctly from a missing marker.
+				provider.found, provider.lookupErr = false, codereviewsvc.ErrHistoricalRollingApprovalUnverified
+			}
 			if tt.changedCommit {
 				provider.result.SubmittedCommitSHA = "other"
 			}
@@ -86,20 +107,25 @@ func TestHistoricalApprovalReceiptStopsAutomaticReviewPostgres(t *testing.T) {
 				_, _, err = submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
 				if tt.conflictingReceipt {
 					require.ErrorIs(t, err, db.ErrCodeReviewAssessmentState, "marker recovery cannot bind a different receipt over the one now persisted")
+				} else if tt.pending {
+					var pending *RetryableError
+					require.ErrorAs(t, err, &pending, "an observed approval summary without a formal receipt must stay pending")
 				} else {
 					require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "the confirmed legacy marker already owns the external review")
 				}
 			} else {
 				err = recoverHistoricalCodeReviewReceipt(f.ctx(), f.stores, services, zerolog.Nop(), f.job, metadata)
-				if tt.wrongID {
+				if tt.wrongID || tt.pending {
 					var pending *RetryableError
-					require.ErrorAs(t, err, &pending, "a different receipt must stay pending verification")
+					require.ErrorAs(t, err, &pending, "a different or incomplete receipt must stay pending verification")
 				} else {
 					require.NoError(t, err, "finalize verified legacy receipt without deriving an internal decision")
 				}
 			}
 			require.Empty(t, provider.requests, "historical receipt recovery must not publish")
 			require.Len(t, provider.lookups, 1, "ask the provider exactly once to verify the old receipt")
+			require.True(t, provider.lookups[0].HistoricalOutcome, "both historical entry points must request unknown-outcome verification")
+
 			if tt.markerProbe {
 				require.Zero(t, provider.lookups[0].ExpectedReviewID, "the pre-staging path discovers the receipt by its exact marker")
 			} else {
@@ -111,11 +137,18 @@ func TestHistoricalApprovalReceiptStopsAutomaticReviewPostgres(t *testing.T) {
 			require.Nil(t, recovered.Acceptable, "the local assessment remains unknown")
 			approved, err := f.stores.CodeReviews.HasApprovedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
 			require.NoError(t, err, "load durable scheduling approval independently of the local decision")
-			require.Equal(t, tt.approved, approved, "only the exact standalone approval should stop another automatic review")
+			require.Equal(t, tt.approved, approved, "only an exact formal approval should stop another automatic review")
 			if tt.conflictingReceipt {
 				require.Equal(t, new(receiptID+1), recovered.GitHubReviewID, "the competing saved receipt must remain intact")
 			}
-			if tt.wrongID || tt.conflictingReceipt {
+			if tt.pending {
+				require.Equal(t, models.CodeReviewSessionStatusRunning, recovered.Status, "an incomplete rolling approval must not be reusable as a completed review")
+				var staged bool
+				require.NoError(t, pool.QueryRow(ctx, `SELECT payload ? 'legacy_publication' FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&staged),
+					"inspect the original controller's durable payload")
+				require.False(t, staged, "pending historical approval must not stage a replacement send")
+			}
+			if tt.wrongID || tt.conflictingReceipt || tt.pending {
 				return
 			}
 			if tt.approved {

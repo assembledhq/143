@@ -177,8 +177,8 @@ export function policyDependencies(policy: RepositoryReviewPolicy, draft: Reposi
 }
 
 
-export function policyInheritanceConflictDetails(details: unknown, repositoryName: (id: string) => string | undefined) {
-  if (!details || typeof details !== "object" || !("repositories" in details) || !Array.isArray(details.repositories)) return "";
+export function policyInheritanceConflicts(details: unknown) {
+  if (!details || typeof details !== "object" || !("repositories" in details) || !Array.isArray(details.repositories)) return [];
   const affected = new Map<string, Set<string>>();
   for (const item of details.repositories as unknown[]) {
     if (!item || typeof item !== "object" || !("repository_id" in item) || typeof item.repository_id !== "string") continue;
@@ -186,8 +186,5 @@ export function policyInheritanceConflictDetails(details: unknown, repositoryNam
     if ("field" in item && typeof item.field === "string") fields.add(policyFieldLabel(item.field));
     affected.set(item.repository_id, fields);
   }
-  return [...affected].map(([id, fields]) => {
-    const name = repositoryName(id) ?? "Repository name unavailable";
-    return fields.size ? `${name} (${[...fields].join(", ")})` : name;
-  }).join(", ");
+  return [...affected].map(([id, fields]) => ({ id, fields: [...fields] }));
 }

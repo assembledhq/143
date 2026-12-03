@@ -97,6 +97,7 @@ type SubmitReviewRequest struct {
 	PreviousOutputKey         string
 	ExistingReviewID          int64
 	ExpectedReviewID          int64 `json:",omitempty"` // Stored receipt ID, including standalone publications.
+	HistoricalOutcome         bool  `json:"-"`          // Read-only receipt probe with no staged local verdict.
 	ExistingReviewURL         string
 	Decision                  SubmitReviewDecision
 	PreviousDecision          SubmitReviewDecision
@@ -115,16 +116,17 @@ type SubmitReviewComment struct {
 }
 
 type SubmitReviewResult struct {
-	ProviderBody       string  `json:"-"` // Exact body of an existing review read from GitHub.
-	SummaryRestored    bool    `json:"-"`
-	SubmittedCommitSHA string  `json:"submitted_commit_sha,omitempty"`
-	ReviewState        string  `json:"review_state,omitempty"`
-	FormalApprovalID   *int64  `json:"formal_approval_id,omitempty"`
-	FormalApprovalURL  *string `json:"formal_approval_url,omitempty"`
-	ID                 int64
-	URL                string
-	Body               string
-	Comments           []SubmitReviewPostedComment
+	ProviderBody            string  `json:"-"` // Exact body of an existing review read from GitHub.
+	SummaryRestored         bool    `json:"-"`
+	SubmittedCommitSHA      string  `json:"submitted_commit_sha,omitempty"`
+	ReviewState             string  `json:"review_state,omitempty"`
+	FormalApprovalID        *int64  `json:"formal_approval_id,omitempty"`
+	FormalApprovalURL       *string `json:"formal_approval_url,omitempty"`
+	FormalApprovalCommitSHA string  `json:"-"`
+	ID                      int64
+	URL                     string
+	Body                    string
+	Comments                []SubmitReviewPostedComment
 }
 
 type SubmitReviewPostedComment struct {

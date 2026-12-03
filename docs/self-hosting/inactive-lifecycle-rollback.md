@@ -145,9 +145,11 @@ Workers must also recover the original verdict saved before a GitHub send.
 Record that compatible release as the minimum rollback target. If an older
 worker published before saving its verdict, recovery verifies the GitHub App
 and review identity, links the existing review, and leaves the local verdict
-unknown. A verified, standalone GitHub approval for the assessed commit counts
-as a prior approval when scheduling reviews. If the receipt cannot be verified,
-inspect the pending attempt before requesting a replacement.
+unknown. A verified GitHub approval for the assessed commit counts as a prior
+approval when scheduling reviews. If an older worker updated a rolling approval
+summary, recovery also verifies the separate formal approval on that commit.
+If the receipt cannot be verified, inspect the pending attempt before requesting
+a replacement.
 
 To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
 on the serving API. Keep schema 399 and a compatible API and workers so new

@@ -11,6 +11,7 @@ import (
 	"github.com/assembledhq/143/internal/jobctx"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -143,6 +144,21 @@ func reconcileAssessmentPublication(ctx context.Context, tx db.DBTX, stores *Sto
 	}
 	result, found, err = reconciler.ReconcileAssessmentPublication(ctx, request)
 	return result, found, false, err
+}
+
+func verifiedFinalRepairEvidence(fresh codereviewsvc.AssessmentInputCaptureResult) bool {
+	gates := fresh.Manifest.Gates
+	policy := fresh.Policy.Config()
+	checksRequired := policy.RiskPolicy.RequirePassingChecks || len(policy.RiskPolicy.RequiredChecks) > 0
+	return fresh.Policy.ID != uuid.Nil && fresh.Health != nil && comparableFinalRepairManifest(fresh.Manifest) &&
+		fresh.Health.HeadSHA == fresh.Manifest.Code.HeadSHA && fresh.Health.BaseSHA == fresh.Manifest.Code.BaseSHA &&
+		gates.Complete && (!checksRequired || gates.ChecksVerified && fresh.Health.ChecksConfirmed)
+}
+
+func comparableFinalRepairManifest(manifest codereviewsvc.ReviewInputManifest) bool {
+	return manifest.InputVersion == codereviewsvc.ReviewInputManifestVersion && manifest.InputDigest != "" &&
+		manifest.Code.HeadSHA != "" && manifest.Code.BaseSHA != "" && manifest.Code.BaseRef != "" &&
+		manifest.CodeDigest != "" && manifest.ContractDigest != "" && manifest.IntentDigest != "" && manifest.RequestDigest != ""
 }
 
 func pendingFinalApprovalRepair() error {

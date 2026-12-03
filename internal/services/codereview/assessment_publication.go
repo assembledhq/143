@@ -6,6 +6,23 @@ import (
 	"strings"
 )
 
+var ErrHistoricalRollingApprovalUnverified = errors.New("historical rolling approval has no verified formal receipt")
+
+// HistoricalRollingReviewRequiresFormalApproval recognizes only the
+// renderer's fixed non-approval headings. The remainder may quote policies,
+// findings, or prior review decisions. Any other heading is handled as an
+// ambiguous rolling summary until independent formal-approval proof exists.
+func HistoricalRollingReviewRequiresFormalApproval(body string) bool {
+	heading, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
+	switch strings.TrimSpace(heading) {
+	case "❌ **143 Code Reviewer completed its review without approving this PR**",
+		"❌ **143 Code Reviewer needs human review**":
+		return false
+	default:
+		return true
+	}
+}
+
 // ReconcileAssessmentPublication is read-only. It is used when an uncertain
 // write can no longer be retried because the PR inputs changed. Both a summary
 // update and the separate formal-approval marker must be found before approval
@@ -73,7 +90,8 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 	if req.ExistingReviewID == 0 && !strings.EqualFold(result.SubmittedCommitSHA, req.HeadSHA) {
 		return result, false, nil
 	}
-	if req.Decision == SubmitReviewDecisionApproved {
+	historicalApprovalRequired := req.HistoricalOutcome && req.ExistingReviewID != 0 && HistoricalRollingReviewRequiresFormalApproval(result.ProviderBody)
+	if req.Decision == SubmitReviewDecisionApproved || historicalApprovalRequired {
 		if req.ExistingReviewID == 0 {
 			if result.ReviewState != "APPROVED" {
 				return result, false, nil
@@ -85,7 +103,10 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			if err != nil {
 				return result, false, err
 			}
-			if !found || approval.SubmittedCommitSHA != req.HeadSHA || approval.ReviewState != "APPROVED" {
+			if !found || approval.ID == result.ID || !strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA) || !strings.EqualFold(approval.ReviewState, "APPROVED") {
+				if historicalApprovalRequired {
+					return result, false, ErrHistoricalRollingApprovalUnverified
+				}
 				if restoreSummary {
 					result.SummaryRestored, err = s.restoreLegacyPublicationSummary(ctx, token, owner, repo, req)
 				}
@@ -93,6 +114,9 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			}
 			result.FormalApprovalID = &approval.ID
 			result.FormalApprovalURL = &approval.URL
+			if historicalApprovalRequired {
+				result.FormalApprovalCommitSHA = approval.SubmittedCommitSHA
+			}
 		}
 	}
 	result.Body = req.VisibleBody()

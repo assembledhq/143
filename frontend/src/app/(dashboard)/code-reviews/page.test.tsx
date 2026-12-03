@@ -1243,6 +1243,75 @@ it("retains organization retry metadata when the page unmounts and the workspace
   }))));
 });
 
+it("opens a disconnected repository from an inheritance conflict and retries the original organization draft", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const disconnected = { ...repo, id: "repo-retired", full_name: "acme/retired", status: "disconnected" };
+  const base = repositoryPolicyFixture(disconnected.id, { revision: { organization_version: 7, repository_version: 2 } });
+  let organization = { ...base.config, agent_roster: { ...base.config.agent_roster, reviewer_count: 2, require_reviewer_quorum: 1 } };
+  const quorum = "agent_roster.require_reviewer_quorum";
+  let repositoryPolicy = { ...base, organization_config: organization, overridden_keys: [quorum],
+    config: { ...organization, agent_roster: { ...organization.agent_roster, require_reviewer_quorum: 2 } } };
+  const repositoryReads: string[] = [];
+  const repositoryWrites: RepositoryPolicyPatch[] = [];
+  const organizationWrites: unknown[] = [];
+  let version = base.revision.organization_version;
+  server.use(
+    http.get("/api/v1/repositories", ({ request }) => HttpResponse.json({
+      data: new URL(request.url).searchParams.get("include_disconnected") === "true"
+        ? [repo, { ...disconnected, org_id: "org-2", full_name: "other/retired" }, disconnected] : [repo], meta: {},
+    })),
+    http.get("/api/v1/repositories/repo-retired", () => {
+      repositoryReads.push(disconnected.id);
+      return HttpResponse.json({ data: disconnected });
+    }),
+    http.get("/api/v1/repositories/repo-retired/code-review-policy", () => HttpResponse.json({ data: repositoryPolicy })),
+    http.get("/api/v1/repositories/repo-retired/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+    http.patch("/api/v1/repositories/repo-retired/code-review-policy", async ({ request }) => {
+      repositoryWrites.push(await request.json() as RepositoryPolicyPatch);
+      repositoryPolicy = { ...repositoryPolicy, overridden_keys: [], config: organization,
+        revision: { organization_version: version, repository_version: base.revision.repository_version + 1 } };
+      return HttpResponse.json({ data: repositoryPolicy });
+    }),
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({
+      data: { ...policy, policy: { version }, config: organization, capabilities: { repository_policy_writes: true } },
+    })),
+    http.patch("/api/v1/organizations/org-1/code-review-policy", async ({ request }) => {
+      organizationWrites.push(await request.json());
+      if (repositoryPolicy.overridden_keys.length) return HttpResponse.json({ error: {
+        code: "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT", message: "Repository policy conflicts",
+        details: { repositories: [{ repository_id: disconnected.id, field: quorum }] },
+      } }, { status: 409 });
+      organization = { ...organization, agent_roster: { ...organization.agent_roster, reviewer_count: 1 } };
+      return HttpResponse.json({ data: { org_id: "org-1", version: ++version } });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  await user.click(await screen.findByRole("combobox", { name: "Policy scope" }));
+  expect(screen.queryByRole("option", { name: disconnected.full_name })).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: /Reviewers & agents/i }));
+  await user.click(screen.getByRole("combobox", { name: "Number of reviewers" }));
+  await user.click(screen.getByRole("option", { name: "1" }));
+  const link = await screen.findByRole("link", { name: disconnected.full_name });
+  expect(screen.queryByRole("link", { name: "other/retired" })).not.toBeInTheDocument();
+  expect(link).toHaveAttribute("href", "/code-reviews?tab=policy&policy_repository_id=repo-retired");
+  await user.click(link);
+  expect(await screen.findByRole("heading", { name: disconnected.full_name })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Policy scope" })).toHaveTextContent(disconnected.full_name);
+  expect(repositoryReads).toContain(disconnected.id);
+  await user.click(await screen.findByRole("button", { name: "Use organization value for Reviewer quorum" }));
+  await user.click(screen.getByRole("button", { name: "Save repository changes" }));
+  await screen.findByText("0 customized");
+  expect(repositoryWrites).toEqual([{ expected_revision: base.revision, inherit: [quorum], set: {} }]);
+  await user.click(screen.getByRole("combobox", { name: "Policy scope" }));
+  await user.click(screen.getByRole("option", { name: "Organization defaults" }));
+  await user.click(await screen.findByRole("button", { name: "Retry draft" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument());
+  const expected = { expected_version: base.revision.organization_version, source: "manual", config: { agent_roster: { reviewer_count: 1 } } };
+  await waitFor(() => expect(organizationWrites).toEqual([expected, expected]));
+});
+
 it("preserves a rejected roster draft and sends the companion quorum change atomically after reconciliation", async () => {
   const user = userEvent.setup();
   mockCodeReviewBaseHandlers();

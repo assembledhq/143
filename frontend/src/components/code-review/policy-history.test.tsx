@@ -198,23 +198,29 @@ describe("CodeReviewPolicyHistory", () => {
     expect(mocks.restorePolicyVersion).not.toHaveBeenCalled();
   });
 
-  it("names the affected repository when a restore invalidates inherited settings", async () => {
+  it("links each affected repository when a restore invalidates inherited settings", async () => {
     const user = userEvent.setup();
     mocks.restorePolicyVersion.mockRejectedValueOnce(new ApiError("CODE_REVIEW_POLICY_INHERITANCE_CONFLICT", "Policy conflict", {
       repositories: [
         { repository_id: "repo-1", field: "automated_approval_policy" },
         { repository_id: "repo-1", field: "agent_roster.require_reviewer_quorum" },
+        { repository_id: "repo-2", field: "agent_roster.require_reviewer_quorum" },
       ],
     }, 409));
-    renderWithProviders(<CodeReviewPolicyHistory initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : undefined} />);
+    const select = vi.fn();
+    renderWithProviders(<CodeReviewPolicyHistory initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : "acme/worker"} onSelectRepository={select} />);
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
     await user.click(await within(history).findByRole("button", { name: /Inline comment limit changed/ }));
     await user.click(within(history).getByRole("button", { name: "Restore as new version" }));
     const confirmation = await screen.findByRole("alertdialog", { name: "Restore version 2?" });
     await user.click(within(confirmation).getByRole("button", { name: "Restore as new version" }));
-    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith("Policy version could not be restored", {
-      description: "Policy conflict. acme/api (Auto-approval guidance, Reviewer quorum)",
-    }));
+    const notice = within(await within(history).findByRole("alert"));
+    expect(notice.getByText("(Auto-approval guidance, Reviewer quorum)")).toBeInTheDocument();
+    expect(notice.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/code-reviews?tab=policy&policy_repository_id=repo-1", "/code-reviews?tab=policy&policy_repository_id=repo-2",
+    ]);
+    await user.click(notice.getByRole("link", { name: "acme/worker" }));
+    expect(select).toHaveBeenCalledWith("repo-2");
   });
 
   it("compares the page-boundary version before its predecessor is loaded", async () => {

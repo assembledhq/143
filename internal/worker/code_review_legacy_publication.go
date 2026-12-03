@@ -126,11 +126,18 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 	// Detect its marker without interpreting or altering it using a new verdict.
 	probe := request
 	probe.Decision = codereviewsvc.SubmitReviewDecisionCommentOnly
+	probe.HistoricalOutcome = true
 	probed, found, err := reader.ReconcileAssessmentPublication(ctx, probe)
+	if errors.Is(err, codereviewsvc.ErrHistoricalRollingApprovalUnverified) {
+		return result, false, pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
+	}
 	if err != nil {
 		return result, false, err
 	}
 	if found {
+		if historicalRollingReceiptNeedsFormalProof(probe, probed) {
+			return result, false, pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
+		}
 		locked := db.NewCodeReviewStore(tx)
 		if err := locked.LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
 			return result, false, err
@@ -342,7 +349,7 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 	request := codereviewsvc.SubmitReviewRequest{
 		InstallationID: repo.InstallationID, Repository: pr.GitHubRepo, PullNumber: pr.GitHubPRNumber,
 		HeadSHA: job.HeadSHA, OutputKey: job.OutputKey, ExistingReviewID: int64PtrValue(job.ExistingGitHubReviewID),
-		ExpectedReviewID: *metadata.GitHubReviewID, Decision: codereviewsvc.SubmitReviewDecisionCommentOnly,
+		ExpectedReviewID: *metadata.GitHubReviewID, Decision: codereviewsvc.SubmitReviewDecisionCommentOnly, HistoricalOutcome: true,
 	}
 	if strings.TrimSpace(request.Repository) == "" {
 		request.Repository = repo.FullName
@@ -353,11 +360,17 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 			return err
 		}
 		receipt, found, err := reader.ReconcileAssessmentPublication(lockCtx, request)
+		if errors.Is(err, codereviewsvc.ErrHistoricalRollingApprovalUnverified) {
+			return pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
+		}
 		if err != nil {
 			return err
 		}
 		if !found || receipt.ID != request.ExpectedReviewID {
 			return pendingLegacyCodeReviewReceipt("waiting to verify historical GitHub review ownership")
+		}
+		if historicalRollingReceiptNeedsFormalProof(request, receipt) {
+			return pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
 		}
 		return locked.CompleteHistoricalCodeReview(lockCtx, job.OrgID, job.SessionID, job.OutputKey, receipt.ID, receipt.URL, receipt.ProviderBody, verifiedHistoricalApprovalCommit(request, receipt))
 	})
@@ -368,12 +381,25 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 	return nil
 }
 
-// A rolling review state can belong to an older body and commit. A verified
-// standalone receipt must prove its own formal approval on the requested head.
+func historicalRollingReceiptNeedsFormalProof(request codereviewsvc.SubmitReviewRequest, receipt codereviewsvc.SubmitReviewResult) bool {
+	return request.ExistingReviewID != 0 && codereviewsvc.HistoricalRollingReviewRequiresFormalApproval(receipt.ProviderBody) &&
+		verifiedHistoricalApprovalCommit(request, receipt) == ""
+}
+
+// Rolling review state and commit can belong to the original summary. Only a
+// separate, verified formal receipt can prove approval on the requested head.
 func verifiedHistoricalApprovalCommit(request codereviewsvc.SubmitReviewRequest, receipt codereviewsvc.SubmitReviewResult) string {
-	if request.ExistingReviewID != 0 || receipt.ID <= 0 || request.HeadSHA == "" ||
-		(request.ExpectedReviewID != 0 && receipt.ID != request.ExpectedReviewID) ||
-		!strings.EqualFold(receipt.ReviewState, "APPROVED") || !strings.EqualFold(receipt.SubmittedCommitSHA, request.HeadSHA) {
+	if receipt.ID <= 0 || request.HeadSHA == "" || (request.ExpectedReviewID != 0 && receipt.ID != request.ExpectedReviewID) {
+		return ""
+	}
+	if request.ExistingReviewID != 0 {
+		if receipt.ID != request.ExistingReviewID || receipt.FormalApprovalID == nil || *receipt.FormalApprovalID <= 0 ||
+			*receipt.FormalApprovalID == receipt.ID || !strings.EqualFold(receipt.FormalApprovalCommitSHA, request.HeadSHA) {
+			return ""
+		}
+		return receipt.FormalApprovalCommitSHA
+	}
+	if !strings.EqualFold(receipt.ReviewState, "APPROVED") || !strings.EqualFold(receipt.SubmittedCommitSHA, request.HeadSHA) {
 		return ""
 	}
 	return receipt.SubmittedCommitSHA

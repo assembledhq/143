@@ -242,19 +242,21 @@ func (p *recheckApprovalRepairPublisher) RepairIncompleteApprovalPublication(_ c
 func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name      string
-		uncertain bool
-		partial   bool
-		expired   bool
-		outage    bool
-		eligible  bool
+		name       string
+		uncertain  bool
+		partial    bool
+		expired    bool
+		outage     bool
+		liveChecks string
 	}{
 		{name: "unsent approval gets superseded"},
 		{name: "uncertain approval only reconciles its receipt", uncertain: true},
 		{name: "repair a published summary when its formal approval was never attempted", partial: true},
 		{name: "an expired known partial gets one repair", partial: true, expired: true},
 		{name: "expiry stops repeating an unavailable repair", partial: true, expired: true, outage: true},
-		{name: "expired eligible approval only looks for its existing receipt", partial: true, expired: true, eligible: true},
+		{name: "expired passing checks keep the original approval read-only", partial: true, expired: true, liveChecks: "passed"},
+		{name: "expired failed required checks authorize correction under the same policy", partial: true, expired: true, liveChecks: "failed"},
+		{name: "expired missing check inventory keeps repair pending under the same policy", partial: true, expired: true, liveChecks: "unavailable"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -279,6 +281,10 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 			require.NoError(t, err, "encode the complete test policy roster")
 			_, err = pool.Exec(ctx, `UPDATE code_review_policies SET agent_roster=$3 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.job.PolicyID, roster)
 			require.NoError(t, err, "seed an editable approval policy")
+			if tt.liveChecks != "" {
+				_, err = pool.Exec(ctx, `UPDATE code_review_policies SET risk_policy=jsonb_set(risk_policy,'{require_passing_checks}','true') WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.job.PolicyID)
+				require.NoError(t, err, "capture required checks under the original policy ID")
+			}
 			editor, err := f.stores.CodeReviews.GetRepositoryReviewPolicy(ctx, f.job.OrgID, f.job.RepositoryID)
 			require.NoError(t, err, "read the original edit revision")
 			require.Equal(t, models.CodeReviewApprovalModeApproveAcceptable, editor.Config.ApprovalMode, "approval must initially be enabled")
@@ -309,8 +315,22 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 				publisher.submitErr = nil
 			}
 			if tt.expired {
-				if !tt.eligible {
+				if tt.liveChecks == "" {
 					capture.onCapture(ctx)
+				} else {
+					policy, err := f.stores.CodeReviews.GetPolicyByID(ctx, f.job.OrgID, f.job.PolicyID)
+					require.NoError(t, err, "load the original approval policy on recovery")
+					capture.result.Policy = policy
+					capture.result.Manifest.Gates.Complete = true
+					capture.result.Manifest.Gates.ChecksVerified = tt.liveChecks != "unavailable"
+					capture.result.Health = &models.PullRequestHealthResponse{
+						HeadSHA: manifest.Code.HeadSHA, BaseSHA: manifest.Code.BaseSHA, ChecksConfirmed: tt.liveChecks != "unavailable",
+						Checks: []models.PullRequestCheckSummary{{Name: "required tests", Status: models.PullRequestCheckStatus(tt.liveChecks)}},
+					}
+					if tt.liveChecks != "passed" {
+						capture.result.Manifest.GateDigest = "changed-required-check-inventory"
+						capture.result.Manifest.InputDigest = "changed-live-input"
+					}
 				}
 				capture.onCapture = nil
 				_, err := pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
@@ -323,7 +343,7 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 				publisher.repairErr = errors.New("review lookup unavailable")
 			}
 			sends := len(publisher.requests)
-			if tt.expired && !tt.outage && !tt.eligible {
+			if tt.expired && !tt.outage && tt.liveChecks == "" {
 				a, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 				require.NoError(t, err, "load the aged evidence assessment")
 				requireApprovalRepairSurvivesPublicationLockTimeout(t, pool, a, func() error {
@@ -355,9 +375,10 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 			require.Len(t, publisher.requests, sends, "the obsolete policy must authorize no further GitHub send")
 			current, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 			require.NoError(t, loadErr, "read the durable publication state")
-			if tt.eligible {
+			if tt.liveChecks == "passed" || tt.liveChecks == "unavailable" {
 				var retry *RetryableError
-				require.ErrorAs(t, err, &retry, "keep bounded eligibility preflight when repair is not authorized")
+				require.ErrorAs(t, err, &retry, "keep bounded eligibility preflight when checks pass or cannot be verified")
+				require.Equal(t, 2, capture.calls, "compare current eligibility with the original staged inputs")
 				require.Len(t, publisher.reconciliations, 1, "read original receipt without spending the next repair")
 				require.NotEqual(t, db.CodeReviewPublicationFormalApprovalFinalRepair, stringPtrValue(current.FailureDetail), "local eligibility cannot claim a corrective attempt")
 				require.Empty(t, publisher.repairs, "a still-eligible summary cannot be rolled back as superseded")

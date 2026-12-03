@@ -34,7 +34,7 @@ import { ErrorNotice } from "@/components/ui/error-notice";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
-import { policyInheritanceConflictDetails } from "@/lib/repository-review-policy";
+import { PolicyInheritanceConflict } from "./policy-inheritance-conflict";
 
 const HISTORY_PAGE_SIZE = 15;
 
@@ -48,10 +48,11 @@ type LineDiffPart = {
   text: string;
 };
 
-export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, repositoryName = () => undefined }: {
+export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, repositoryName = () => undefined, onSelectRepository }: {
   initiallyOpen?: boolean;
   onClose?: () => void;
   repositoryName?: (id: string) => string | undefined;
+  onSelectRepository?: (id: string) => void;
 } = {}) {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -145,9 +146,8 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
-      const message = error instanceof ApiError && error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
-        ? [error.message, policyInheritanceConflictDetails(error.details, repositoryName)].filter(Boolean).join(". ")
-        : error instanceof ApiError && error.status === 409
+      if (error instanceof ApiError && error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT") return;
+      const message = error instanceof ApiError && error.status === 409
         ? "The policy changed before the restore completed. Review the latest version and try again."
         : error instanceof Error ? error.message : "Try again.";
       notify.error("Policy version could not be restored", { description: message });
@@ -201,6 +201,8 @@ export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, reposi
           </SheetHeader>
 
           <div className="space-y-5 px-5 py-5">
+            {restoreMutation.error instanceof ApiError && restoreMutation.error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
+              ? <PolicyInheritanceConflict error={restoreMutation.error} organizationID={organizationId} repositoryName={repositoryName} onSelectRepository={onSelectRepository} /> : null}
             {historyQuery.isError ? (
               <ErrorNotice
                 title="Policy history could not be loaded"

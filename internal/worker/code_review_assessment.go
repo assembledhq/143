@@ -67,11 +67,18 @@ const fullAssessmentFreshnessRetryDuration = 5 * time.Minute
 // Full reviews may finish after CI changes. Their panel still covers the same
 // analysis inputs; live publication safety is checked separately below.
 func captureFreshFullAssessment(ctx context.Context, services *Services, job runCodeReviewPayload, assessment models.CodeReviewAssessment) (codereviewsvc.AssessmentInputCaptureResult, error) {
+	return captureFreshFullAssessmentForPublication(ctx, services, job, assessment, false)
+}
+
+func captureFreshFullAssessmentForPublication(ctx context.Context, services *Services, job runCodeReviewPayload, assessment models.CodeReviewAssessment, finalRepair bool) (codereviewsvc.AssessmentInputCaptureResult, error) {
 	if services == nil || services.CodeReviewInputCapture == nil {
 		return codereviewsvc.AssessmentInputCaptureResult{}, fmt.Errorf("assessment freshness capture unavailable")
 	}
 	var baseline codereviewsvc.ReviewInputManifest
 	if json.Unmarshal(assessment.InputManifest, &baseline) != nil || baseline.InputDigest != assessment.InputDigest {
+		if finalRepair {
+			return codereviewsvc.AssessmentInputCaptureResult{}, pendingFinalApprovalRepair()
+		}
 		return codereviewsvc.AssessmentInputCaptureResult{}, errFullAssessmentInputsChanged
 	}
 	fresh, err := services.CodeReviewInputCapture.CaptureAssessmentInputs(ctx, codereviewsvc.AssessmentInputCaptureRequest{
@@ -83,6 +90,9 @@ func captureFreshFullAssessment(ctx context.Context, services *Services, job run
 	}
 	if err != nil {
 		return fresh, classifyGitHubJobError(err, job.SessionID.String())
+	}
+	if finalRepair && (!comparableFinalRepairManifest(baseline) || !verifiedFinalRepairEvidence(fresh)) {
+		return fresh, pendingFinalApprovalRepair()
 	}
 	if !fullAssessmentNonVisualAnalysisUnchanged(baseline, fresh.Manifest) || fresh.Manifest.Code.HeadSHA != assessment.HeadSHA || fresh.Manifest.Code.BaseSHA != assessment.BaseSHA || fresh.Manifest.Code.BaseRef != assessment.BaseRef || fresh.Policy.ID != assessment.PolicyID {
 		return fresh, errFullAssessmentInputsChanged
@@ -342,9 +352,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 					return verifyCodeReviewPublicationPolicy(lockCtx, fence, job.OrgID, job.RepositoryID, current.PolicyID, request.Decision)
 				})
 			}
-			if freshnessErr == nil && !finalRepair {
+			if freshnessErr == nil {
 				var fresh codereviewsvc.AssessmentInputCaptureResult
-				fresh, freshnessErr = captureFreshFullAssessment(lockCtx, services, job, current)
+				fresh, freshnessErr = captureFreshFullAssessmentForPublication(lockCtx, services, job, current, finalRepair)
 				if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
 					freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
 				}
@@ -389,13 +399,13 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				}
 			}
 			err = freshnessErr
-			if err != nil && !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
+			if !finalRepair && err != nil && !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
 				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
 			if current.PublicationState == models.CodeReviewPublicationNotStarted || current.PublicationState == models.CodeReviewPublicationReserved {
 				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
-			allowRepair := errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)
+			allowRepair := errors.Is(err, errFullAssessmentInputsChanged) || !finalRepair && errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)
 			result, found, restored, reconcileErr := reconcileAssessmentPublication(lockCtx, lockDB, stores, services, current, request, allowRepair)
 			if reconcileErr != nil {
 				return codereviewsvc.SubmitReviewResult{}, false, reconcileErr

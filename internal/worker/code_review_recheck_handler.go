@@ -553,8 +553,8 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		var changedErr error
 		finalRepair := isFinalApprovalRepair(current)
 		if finalRepair {
-			// Spend the final lookup on the review itself. The current policy
-			// is sufficient to establish whether the summary needs repair.
+			// A revoked policy is enough to authorize repair. If it still
+			// matches, capture live approval inputs before deciding.
 			err := db.RunWithCodeReviewPublicationPolicyFence(lockCtx, tx, a.OrgID, a.RepositoryID, func(fence db.DBTX) error {
 				return verifyCodeReviewPublicationPolicy(lockCtx, fence, a.OrgID, a.RepositoryID, current.PolicyID, request.Decision)
 			})
@@ -562,7 +562,8 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				return err
 			}
 			changedErr = codeReviewRecheckPolicyChange(err)
-		} else {
+		}
+		if changedErr == nil {
 			var manifest codereviewsvc.ReviewInputManifest
 			if err = json.Unmarshal(current.InputManifest, &manifest); err != nil {
 				return err
@@ -580,10 +581,17 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				// Uncertain sends must still reconcile their possible receipt.
 				return captureErr
 			}
-			allowWrite = captureErr == nil && fresh.Manifest.InputDigest == a.InputDigest
+			inputsMatch := captureErr == nil && fresh.Manifest.InputDigest == a.InputDigest
+			allowWrite = !finalRepair && inputsMatch
 			if errors.Is(captureErr, codereviewsvc.ErrReviewIneligible) {
 				changedErr = errCodeReviewUnsentIneligible
-			} else if captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable) {
+			} else if finalRepair {
+				// An incomplete inventory may change the digest without
+				// proving a change to the approval gates.
+				if captureErr == nil && fresh.Manifest.Gates.ChecksVerified && verifiedFinalRepairEvidence(fresh) && !inputsMatch {
+					changedErr = errCodeReviewUnsentInputsChanged
+				}
+			} else if captureErr == nil && !inputsMatch || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable) {
 				changedErr = errCodeReviewUnsentInputsChanged
 			}
 			if changedErr != nil && current.PublicationState == models.CodeReviewPublicationReserved {

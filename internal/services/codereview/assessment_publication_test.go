@@ -268,3 +268,81 @@ func TestFormalApprovalSendBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoricalRollingReviewRequiresExactFormalApproval(t *testing.T) {
+	t.Parallel()
+	const (
+		approvedHeading = "✅ **143 Code Reviewer approved this PR**"
+		humanHeading    = "❌ **143 Code Reviewer needs human review**"
+		commentHeading  = "❌ **143 Code Reviewer completed its review without approving this PR**"
+		key             = "legacy-output"
+	)
+	tests := []struct {
+		name, heading              string
+		formalHead, formalState    string
+		formalAppID                int64
+		distinctFormalMarker       bool
+		wantFound, wantFormalProof bool
+	}{
+		{name: "human review ignores approval in history", heading: humanHeading + "\n\n" + approvedHeading, wantFound: true},
+		{name: "known comment is already terminal", heading: commentHeading, wantFound: true},
+		{name: "approval summary alone remains pending", heading: approvedHeading},
+		{name: "unrecognized summary remains pending", heading: "A historical rolling body"},
+		{name: "other app cannot confirm approval", heading: approvedHeading, formalAppID: 999, formalHead: "head", formalState: "APPROVED", distinctFormalMarker: true},
+		{name: "formal receipt for another commit remains pending", heading: approvedHeading, formalAppID: 143, formalHead: "old", formalState: "APPROVED", distinctFormalMarker: true},
+		{name: "dismissed formal receipt remains pending", heading: approvedHeading, formalAppID: 143, formalHead: "head", formalState: "DISMISSED", distinctFormalMarker: true},
+		{name: "old summary state cannot substitute for the separate marker", heading: approvedHeading, formalAppID: 143, formalHead: "head", formalState: "APPROVED"},
+		{name: "exact formal receipt confirms the rolling approval", heading: approvedHeading, formalAppID: 143, formalHead: "head", formalState: "APPROVED", distinctFormalMarker: true, wantFound: true, wantFormalProof: true},
+		{name: "formal receipt independently proves an ambiguous historical body", heading: "Previous renderer", formalAppID: 143, formalHead: "head", formalState: "APPROVED", distinctFormalMarker: true, wantFound: true, wantFormalProof: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			reviews := []githubReviewListItem{{
+				ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143},
+				Body: withCodeReviewOutputMarker(tt.heading, key), CommitID: "old-head", State: "APPROVED",
+			}}
+			if tt.formalAppID > 0 {
+				formalKey := "a-different-review:formal-approval"
+				if tt.distinctFormalMarker {
+					formalKey = key + ":formal-approval"
+				}
+				reviews = append(reviews, githubReviewListItem{
+					ID: 11, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: tt.formalAppID},
+					Body: withCodeReviewOutputMarker("", formalKey), CommitID: tt.formalHead, State: tt.formalState,
+				})
+			}
+			reviewLists := 0
+			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(&http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, r.Method, "historical verification never repairs or sends")
+				payload := []byte("[]")
+				if strings.HasSuffix(r.URL.Path, "/reviews") {
+					var err error
+					payload, err = json.Marshal(reviews)
+					require.NoError(t, err, "encode the synthetic GitHub reviews")
+					reviewLists++
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(payload))), Request: r}, nil
+			})}))
+			rec, found, err := submitter.ReconcileAssessmentPublication(t.Context(), SubmitReviewRequest{
+				InstallationID: 1, Repository: "test/repo", PullNumber: 2, HeadSHA: "head",
+				OutputKey: key, ExistingReviewID: 10, Decision: SubmitReviewDecisionCommentOnly, HistoricalOutcome: true,
+			})
+			require.Equal(t, tt.wantFound, found, "historical completion must reject unproven rolling approvals and ambiguous summaries")
+			if !tt.wantFound {
+				require.ErrorIs(t, err, ErrHistoricalRollingApprovalUnverified, "an observed incomplete marker must stay distinct from an absent marker")
+				require.Equal(t, 2, reviewLists, "look for the separate formal marker before rejecting an approval")
+				return
+			}
+			require.NoError(t, err, "verified receipt must retain its summary")
+			require.Equal(t, int64(10), rec.ID, "the tracked review remains the original rolling summary")
+			if tt.wantFormalProof {
+				require.Equal(t, new(int64(11)), rec.FormalApprovalID, "the exact separate receipt identifies the actual approval")
+				require.Equal(t, "head", rec.FormalApprovalCommitSHA, "the stored approval proof must use the formal receipt's commit")
+			} else {
+				require.Nil(t, rec.FormalApprovalID, "the summary's old approval state must not become formal proof")
+				require.Equal(t, 1, reviewLists, "known non-approval never needs a separate formal lookup")
+			}
+		})
+	}
+}

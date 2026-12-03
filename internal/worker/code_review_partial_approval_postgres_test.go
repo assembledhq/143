@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -70,6 +71,7 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 		confirmed  bool
 		racedPrior bool
 		aged       bool
+		liveChecks string
 	}{
 		{name: "comment-only policy restores and replaces proven partial approval", proof: true},
 		{name: "disabled policy restores and retires proven partial approval", proof: true, disable: true},
@@ -77,6 +79,9 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 		{name: "ambiguous first approval remains read-only"},
 		{name: "pre-POST failure cannot erase previously ambiguous approval", proof: true, racedPrior: true},
 		{name: "aged known partial retains one guarded repair despite expiry", proof: true, aged: true},
+		{name: "aged same-policy approval with a failing required check repairs", proof: true, aged: true, liveChecks: "failed"},
+		{name: "aged same-policy approval with passing checks remains read-only", proof: true, aged: true, liveChecks: "passed"},
+		{name: "aged same-policy approval with unavailable checks remains read-only", proof: true, aged: true, liveChecks: "unavailable"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -157,17 +162,26 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 				require.True(t, hasAssessmentFormalApprovalNotAttempted(before), "preflight preserves no-approval-send proof")
 				require.True(t, isFinalApprovalRepair(before), "aged proof must not authorize new approval sends")
 			}
-			config := models.DefaultCodeReviewPolicyConfig()
-			config.Enabled = !tt.disable
-			current, err := f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, config, nil)
-			require.NoError(t, err, "commit the approval restriction while the first attempt is between retries")
-			capture.result = codereviewsvc.AssessmentInputCaptureResult{Manifest: f.manifest, Policy: current}
-			if tt.disable {
-				capture.captureErr = codereviewsvc.ErrAssessmentPolicyDisabled
+			if tt.liveChecks == "" {
+				config := models.DefaultCodeReviewPolicyConfig()
+				config.Enabled = !tt.disable
+				current, err := f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, config, nil)
+				require.NoError(t, err, "commit the approval restriction while the first attempt is between retries")
+				capture.result = codereviewsvc.AssessmentInputCaptureResult{Manifest: f.manifest, Policy: current}
+				if tt.disable {
+					capture.captureErr = codereviewsvc.ErrAssessmentPolicyDisabled
+				}
+			} else {
+				f.job.FromFork = false
+				capture.result = seedFinalFullApprovalChecks(t, pool, f, tt.liveChecks)
+				if tt.liveChecks == "passed" {
+					require.NoError(t, verifyFullAssessmentApproval(ctx, f.stores.CodeReviews, f.stores, services, f.job, capture.result),
+						"prove no unrelated gate makes the passing-check approval ineligible")
+				}
 			}
 			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "load the original review controller")
-			if tt.aged {
+			if tt.aged && tt.liveChecks == "" {
 				invoke := func() error {
 					_, _, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, &before,
 						models.CodeReviewDecisionApproved, "Unconfirmed approval", []codereviewsvc.PullRequestFile{}, nil)
@@ -191,6 +205,14 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 			require.Len(t, publisher.requests, 1, "only the original publication was attempted")
 			after, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 			require.NoError(t, loadErr, "read the final assessment publication fence")
+			if tt.liveChecks == "passed" || tt.liveChecks == "unavailable" {
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "passing or unavailable evidence cannot authorize a correction")
+				require.Equal(t, 1, capture.calls, "reuse one live evidence capture under the final repair lock")
+				require.Empty(t, publisher.repairs, "do not spend the mutation on passing or uncertain checks")
+				require.Equal(t, before.FailureDetail, after.FailureDetail, "keep the original final repair deadline")
+				return
+			}
 			if !canRepair {
 				require.ErrorContains(t, err, "pending reconciliation", "ambiguous approval must remain guarded")
 				require.Empty(t, publisher.repairs, "absence of a marker cannot authorize rolling rollback of ambiguous sends")
@@ -219,6 +241,45 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+func seedFinalFullApprovalChecks(t *testing.T, pool *pgxpool.Pool, fixture strandedReviewFixture, checks string) codereviewsvc.AssessmentInputCaptureResult {
+	t.Helper()
+	ctx := t.Context()
+	body := "Fixes sample behavior. Testing: go test ./..."
+	pr := models.PullRequest{OrgID: fixture.job.OrgID, Body: &body, HeadSHA: stringPtr("head"), Status: models.PullRequestStatusOpen}
+	visual := models.CodeReviewVisualEvidenceSnapshot{Complete: true}
+	config := models.DefaultCodeReviewPolicyConfig()
+	config.ApprovalMode = models.CodeReviewApprovalModeApproveAcceptable
+	config.RiskPolicy.RequirePassingChecks = true
+	config.AgentRoster.Reviewers = []models.AgentType{models.AgentTypeCodex}
+	config.AgentRoster.ReviewerCount = 1
+	config.AgentRoster.RequireReviewerQuorum = 1
+	config.DescriptionPolicy.Requirements = []models.CodeReviewDescriptionRequirement{{
+		Key: "description", Title: "Description", Required: true, EvidenceKind: models.CodeReviewDescriptionEvidenceKindGeneral, Prompt: "Explain the change",
+	}}
+	risk, err := json.Marshal(config.RiskPolicy)
+	require.NoError(t, err, "encode approval-required checks policy")
+	_, err = pool.Exec(ctx, `UPDATE code_review_policies SET risk_policy=$3 WHERE org_id=$1 AND id=$2`, fixture.job.OrgID, fixture.job.PolicyID, risk)
+	require.NoError(t, err, "keep the originally pinned approval policy")
+	synthesis := codeReviewOrchestratorSynthesis{
+		Summary: "Code is sound", ReviewSummary: "No blocking issues", ApprovalRecommended: true,
+		DescriptionInputHash: codeReviewDescriptionInputHash(pr, visual),
+		DescriptionAssessments: []codeReviewDescriptionAssessment{{Key: "description", Status: codeReviewDescriptionAssessmentSatisfied,
+			EvidenceBasis: models.CodeReviewDescriptionEvidenceBasisPullRequestDescription, Reason: "The description explains the change"}},
+		RiskNotes: []string{}, Findings: []codeReviewOrchestratorFinding{}, HumanReviewReasons: []codeReviewOrchestratorHumanReviewReason{},
+	}
+	structured := marshalCodeReviewOrchestratorStructuredResult(codeReviewOrchestratorStructuredResult{DescriptionInputHash: synthesis.DescriptionInputHash, SynthesisValidated: true, Synthesis: synthesis})
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_agent_results(org_id,session_id,agent_provider,role,status,structured_result)
+	 VALUES($1,$2,'codex','reviewer','completed','{}'),($1,$2,'codex','orchestrator','completed',$3)`, fixture.job.OrgID, fixture.job.SessionID, []byte(structured))
+	require.NoError(t, err, "reuse an approval-capable original reviewer panel")
+	fresh := codereviewsvc.AssessmentInputCaptureResult{Manifest: fixture.manifest, Policy: codeReviewPolicyRecordForTest(config), PullRequest: pr, VisualEvidence: visual}
+	fresh.Policy.ID = fixture.job.PolicyID
+	fresh.Manifest.Gates.Complete = true
+	fresh.Manifest.Gates.ChecksVerified = checks != "unavailable"
+	fresh.Health = &models.PullRequestHealthResponse{HeadSHA: "head", BaseSHA: "base", Status: models.PullRequestStatusOpen, CanMerge: true, MergeState: models.PullRequestMergeStateClean,
+		ChecksConfirmed: checks != "unavailable", Checks: []models.PullRequestCheckSummary{{Name: "tests", Status: models.PullRequestCheckStatus(checks)}}}
+	return fresh
 }
 
 func requireApprovalRepairSurvivesPublicationLockTimeout(t *testing.T, pool *pgxpool.Pool, assessment models.CodeReviewAssessment, run func() error) {
