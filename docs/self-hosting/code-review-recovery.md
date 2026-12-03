@@ -207,6 +207,41 @@ For each affected PR, check the latest review attempt, current head SHA, saved r
 
 Do not manually reset job or assessment rows to bypass publication fencing or deduplication.
 
+### Retry failed reviews in bulk
+
+After an outage that failed many reviews (for example, a network or capacity outage that made reviewers time out), an org admin can retry them from one place: `POST /api/v1/code-reviews/bulk-retry`. Run it once the infrastructure is stable. It takes the latest failed attempt per pull request in a time window. A row is retried only when it is a retryable failure with no newer attempt or approval, on an open pull request whose head has not changed. Each retry goes through the same service checks and audit event (`code_review.retried`, with `"bulk": true`) as the per-review Retry action.
+
+| Field | Meaning |
+| --- | --- |
+| `created_after`, `created_before` | Required RFC 3339 bounds on the failed attempt's creation time; at most 31 days. End the window when the outage ended, so reviews that fail again after a retry are not picked up. |
+| `status_codes` | Optional failure codes, such as `reviewer_failed` or `worker_failed`. |
+| `reason_contains` | Optional case-insensitive substring of the failure reason or status message. |
+| `trigger_source` | Optional, such as `auto_policy` or `team_reviewer`. |
+| `limit` | Page size, 1–50 (default 25). |
+| `execute` | `false` (default) is a dry run that writes nothing. |
+| `cursor` | The previous response's `next_cursor`. |
+
+Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, or `pull_request_closed`. The skip reason is predicted from 143's pull request mirror; the retry itself refreshes from GitHub and decides. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
+
+Each call handles one page. Retries run one at a time, and the page stops starting new ones after about 8 seconds, so the response comes back within the API's write timeout. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
+
+From the browser console on the 143 app, signed in as an org admin:
+
+```js
+const body = { created_after: '2026-01-01T00:00:00Z', created_before: '2026-01-01T12:00:00Z', execute: false };
+for (let cursor = null, done = false; !done; ) {
+  const res = await fetch('/api/v1/code-reviews/bulk-retry', { method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, cursor }) });
+  const { data } = await res.json();
+  console.table(data.items.map(({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code }) =>
+    ({ github_repo, github_pr_number, session_id, outcome, skip_reason, conflict_code, status_code })));
+  if (data.stop_reason) { console.warn('stopped:', data.stop_reason); break; }
+  ({ next_cursor: cursor, done } = data);
+}
+```
+
+Review the dry run, then set `execute: true` and run it again. After a `stop_reason`, wait for capacity or the rate limit to clear, then resume from the last `next_cursor`.
+
 ### Automatic recovery of ended full-review sessions
 
 A terminal session does not by itself mean its code review finished. The review

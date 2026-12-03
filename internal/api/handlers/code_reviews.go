@@ -232,6 +232,7 @@ type CodeReviewHandler struct {
 	audit                        *db.AuditEmitter
 	memberships                  codeReviewMembershipStore
 	retryService                 codeReviewRetryService
+	bulkRetryService             codeReviewBulkRetryService
 	disputes                     codeReviewDisputeService
 	policyHistory                codeReviewPolicyHistoryService
 	conditionalRecheckCapability bool
@@ -971,6 +972,13 @@ func (h *CodeReviewHandler) Retry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *CodeReviewHandler) emitRetryAudit(r *http.Request, result codereviewsvc.RetryReviewResult, dispatchStatus string) {
+	h.emitRetryAuditWithDetails(r, result, dispatchStatus, nil)
+}
+
+// emitRetryAuditWithDetails records one retry with the same action, resource,
+// and detail keys as the single retry endpoint. extra adds caller context,
+// such as the bulk marker, without changing those keys.
+func (h *CodeReviewHandler) emitRetryAuditWithDetails(r *http.Request, result codereviewsvc.RetryReviewResult, dispatchStatus string, extra map[string]any) {
 	resourceID := result.PreviousSessionID.String()
 	newSessionID := result.SessionID
 	detailValues := map[string]any{
@@ -981,6 +989,11 @@ func (h *CodeReviewHandler) emitRetryAudit(r *http.Request, result codereviewsvc
 	}
 	if result.JobID != uuid.Nil {
 		detailValues["job_id"] = result.JobID
+	}
+	for key, value := range extra {
+		if _, reserved := detailValues[key]; !reserved {
+			detailValues[key] = value
+		}
 	}
 	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), detailValues)
 	emitUserAuditWithSession(h.audit, r, models.AuditActionCodeReviewRetried, models.AuditResourceCodeReview,
