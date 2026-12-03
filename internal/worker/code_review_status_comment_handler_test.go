@@ -28,6 +28,8 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 		lockedStatus              models.CodeReviewSessionStatus
 		lockedFinalBody           *string
 		lockedReviewID            *int64
+		lockedFailureReason       *string
+		lockedReplacement         bool
 		previousFinalBody         *string
 		previousHeadSHA           string
 		previousPublishedReview   bool
@@ -156,11 +158,31 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			expectErr:       true,
 		},
 		{
-			name:          "explains that a changed commit receives a fresh approvable assessment",
-			initialStatus: models.CodeReviewSessionStatusStale,
-			lockedStatus:  models.CodeReviewSessionStatusStale,
-			expectedBody:  "A fresh assessment of the latest commit is queued automatically and can still approve the PR.",
-			expectedCalls: []string{"upsert"},
+			name:                   "explains the changed head and recorded replacement from the locked row",
+			initialStatus:          models.CodeReviewSessionStatusStale,
+			lockedStatus:           models.CodeReviewSessionStatusStale,
+			lockedFailureReason:    statusCommentStringPtr("PR head changed before final recommendation"),
+			lockedReplacement:      true,
+			expectedBody:           "the pull request code changed before publication",
+			expectedAdditionalBody: "A replacement review was queued.",
+			expectedCalls:          []string{"upsert"},
+		},
+		{
+			name:                "disabled policy retires the review without announcing a replacement",
+			initialStatus:       models.CodeReviewSessionStatusRunning,
+			lockedStatus:        models.CodeReviewSessionStatusStale,
+			lockedFailureReason: statusCommentStringPtr(fullAssessmentPolicyDisabledReason),
+			expectedBody:        "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.",
+			expectedHiddenBody:  "A replacement review was queued.",
+			expectedCalls:       []string{"upsert"},
+		},
+		{
+			name:               "stale review without persisted provenance makes no replacement claim",
+			initialStatus:      models.CodeReviewSessionStatusStale,
+			lockedStatus:       models.CodeReviewSessionStatusStale,
+			expectedBody:       "143 Code Reviewer superseded this assessment before publication.",
+			expectedHiddenBody: "A replacement review was queued.",
+			expectedCalls:      []string{"upsert"},
 		},
 	}
 	for _, tt := range tests {
@@ -178,7 +200,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			policyID := uuid.New()
 			metadataID := uuid.New()
 			now := time.Date(2026, time.September, 25, 12, 23, 16, 0, time.UTC)
-			metadataRows := func(status models.CodeReviewSessionStatus, finalBody *string, reviewID *int64) *pgxmock.Rows {
+			metadataRows := func(status models.CodeReviewSessionStatus, finalBody *string, reviewID *int64, failureReason *string, replacement *uuid.UUID) *pgxmock.Rows {
 				var completedAt *time.Time
 				if status == models.CodeReviewSessionStatusCompleted {
 					completedAt = &now
@@ -186,16 +208,16 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 				return newCodeReviewMetadataRows().AddRow(
 					metadataID, orgID, sessionID, repositoryID, pullRequestID, policyID,
 					"base", "head", false, models.CodeReviewTriggerSourceTeamReviewer,
-					status, nil, nil, nil, nil, nil, false, nil, nil, false, nil,
-					"output-key", nil, reviewID, nil, finalBody, nil, completedAt, now,
+					status, nil, nil, nil, nil, nil, false, nil, nil, status == models.CodeReviewSessionStatusStale, replacement,
+					"output-key", nil, reviewID, nil, finalBody, failureReason, completedAt, now,
 				)
 			}
 			mock.ExpectQuery("(?s)SELECT .*FROM code_review_session_metadata").
 				WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID}).
-				WillReturnRows(metadataRows(tt.initialStatus, nil, nil))
+				WillReturnRows(metadataRows(tt.initialStatus, nil, nil, nil, nil))
 			mock.ExpectQuery("(?s)FROM code_review_session_metadata.*pull_request_id = @pull_request_id").
 				WithArgs(pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID}).
-				WillReturnRows(metadataRows(tt.initialStatus, nil, nil))
+				WillReturnRows(metadataRows(tt.initialStatus, nil, nil, nil, nil))
 			repository := models.Repository{
 				ID: repositoryID, OrgID: orgID, IntegrationID: uuid.New(), FullName: "acme/repo",
 				InstallationID: 99, Status: models.RepositoryStatusActive, Settings: json.RawMessage(`{}`),
@@ -218,9 +240,13 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			mock.ExpectExec("SELECT pg_advisory_xact_lock").
 				WithArgs(pgx.NamedArgs{"lock_key": "code_review_status_comment:" + orgID.String() + ":" + pullRequestID.String()}).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))
+			var replacement *uuid.UUID
+			if tt.lockedReplacement {
+				replacement = new(uuid.New())
+			}
 			mock.ExpectQuery("(?s)FROM code_review_session_metadata.*pull_request_id = @pull_request_id").
 				WithArgs(pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID}).
-				WillReturnRows(metadataRows(tt.lockedStatus, tt.lockedFinalBody, tt.lockedReviewID))
+				WillReturnRows(metadataRows(tt.lockedStatus, tt.lockedFinalBody, tt.lockedReviewID, tt.lockedFailureReason, replacement))
 			if !codeReviewMetadataTerminal(tt.lockedStatus) {
 				previousRows := newCodeReviewMetadataRows()
 				if tt.previousFinalBody != nil {
@@ -314,7 +340,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 				require.Contains(t, publishedBody, tt.expectedAdditionalBody, "status comment should retain the complete previous verdict during reassessment")
 			}
 			if tt.expectedHiddenBody != "" {
-				require.NotContains(t, publishedBody, tt.expectedHiddenBody, "progress should link to the existing formal result rather than duplicate it")
+				require.NotContains(t, publishedBody, tt.expectedHiddenBody, "status comment should omit content unsupported by the current durable state")
 			}
 			if tt.expectReassessmentHistory {
 				expectedEntry := "- <relative-time datetime=\"2026-09-25T12:23:16Z\">Sep 25, 2026 at 8:23 AM EDT" +

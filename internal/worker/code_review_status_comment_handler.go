@@ -235,13 +235,16 @@ func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, prev
 		}
 		footer.ReviewNowURL = reviewNowURL
 	case models.CodeReviewSessionStatusStale:
-		switch stringPtrValue(metadata.FailureReason) {
-		case fullAssessmentPolicyDisabledReason:
+		reason := stringPtrValue(metadata.FailureReason)
+		switch {
+		case reason == fullAssessmentPolicyDisabledReason:
 			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.")
-		case fullAssessmentIneligibleReason:
+		case reason == fullAssessmentIneligibleReason:
 			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because it was no longer eligible for publication.")
-		case "repository review policy changed before publication":
+		case reason == "repository review policy changed before publication":
 			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the repository review policy changed before publication.")
+		case strings.HasPrefix(reason, "PR head changed "):
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the pull request code changed before publication.")
 		default:
 			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment before publication.")
 		}
