@@ -1493,6 +1493,10 @@ func (d *DockerPreviewProvider) provisionInfra(
 			},
 			NetworkMode: container.NetworkMode(networkName),
 			Mounts:      mounts,
+			// The worker bridge allow-list trusts source addresses. Without
+			// NET_RAW a process in this container (reachable by its session's
+			// sandbox) can't forge ARP or IP to impersonate the worker.
+			CapDrop: []string{"NET_RAW"},
 		},
 		&network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{

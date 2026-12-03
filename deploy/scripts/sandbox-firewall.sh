@@ -150,6 +150,20 @@ iptables -N "$ALLOW_CHAIN" 2>/dev/null || true
 # isolation chain can drop anything.
 "$NETPOLICY_SCRIPT" sync "$NETWORK"
 
+# Drop IPv6 between ports of this bridge first, so an ip6tables failure
+# aborts before any IPv4 rule changes. Replace any previous copy of the rule
+# so reruns stay idempotent.
+# The comment tag never contains spaces, so splitting the -S output on
+# whitespace reproduces the rule's arguments exactly.
+OLD_IP6_RULES="$(ip6tables -S FORWARD | rules_with_tag "$COMMENT_TAG")"
+while IFS= read -r rule; do
+  [ -n "$rule" ] || continue
+  read -r -a rule_args <<< "${rule/#-A /-D }"
+  ip6tables "${rule_args[@]}"
+done <<< "$OLD_IP6_RULES"
+ip6tables -I FORWARD 1 -i "$BRIDGE_IF" -o "$BRIDGE_IF" \
+  -m comment --comment "$COMMENT_TAG" -j DROP
+
 # Snapshot this network's existing DOCKER-USER rules before starting the
 # transaction (iptables-restore may hold the xtables lock while it reads).
 OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG")"
@@ -180,19 +194,6 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
   done
   echo "COMMIT"
 } | iptables-restore --noflush
-
-# Drop IPv6 between ports of this bridge. Replace any previous copy of the
-# rule so reruns stay idempotent.
-# The comment tag never contains spaces, so splitting the -S output on
-# whitespace reproduces the rule's arguments exactly.
-OLD_IP6_RULES="$(ip6tables -S FORWARD | rules_with_tag "$COMMENT_TAG")"
-while IFS= read -r rule; do
-  [ -n "$rule" ] || continue
-  read -r -a rule_args <<< "${rule/#-A /-D }"
-  ip6tables "${rule_args[@]}"
-done <<< "$OLD_IP6_RULES"
-ip6tables -I FORWARD 1 -i "$BRIDGE_IF" -o "$BRIDGE_IF" \
-  -m comment --comment "$COMMENT_TAG" -j DROP
 
 # Make bridged traffic traverse iptables/ip6tables. Done after the rules are
 # in place so enabling it can't expose a window with no isolation chain.

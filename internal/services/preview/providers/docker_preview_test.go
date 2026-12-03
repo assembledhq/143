@@ -236,6 +236,7 @@ func TestProvisionInfra_UsesSandboxNetwork(t *testing.T) {
 	require.NotNil(t, handle, "provisionInfra should return a handle")
 	require.Equal(t, container.NetworkMode("143-sandbox-custom"), cli.createHostConfig.NetworkMode, "infra containers should join the sandbox container network")
 	require.Contains(t, cli.createNetworkingConfig.EndpointsConfig, "143-sandbox-custom", "network aliases should be attached to the sandbox network")
+	require.Contains(t, cli.createHostConfig.CapDrop, "NET_RAW", "infra containers must not be able to spoof the worker's bridge address")
 	require.Equal(t, "sandbox-1", cli.createConfig.Labels[infrastructureSandboxLabel], "infra containers should name their sandbox so the worker bridge allow-list lets only that sandbox reach them")
 	require.Zero(t, cli.imagePullCalls, "image is already present; ensureImage must not pull")
 }
