@@ -1,0 +1,626 @@
+package deploy_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// The sandbox bridge isolation scripts mutate host netfilter state, so these
+// tests run them against fakes for docker, iptables, iptables-restore,
+// ip6tables, modprobe, sysctl and netfilter-persistent placed first on PATH.
+// The fakes keep chain contents in files, which lets the tests assert the
+// final rule order and that reruns are idempotent.
+
+const fakeDockerScript = `#!/usr/bin/env bash
+set -euo pipefail
+echo "docker $*" >> "$FAKE_LOG"
+if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
+  dir="$FAKE_DOCKER/networks/$3"
+  shift 3
+  [ -d "$dir" ] || exit 1
+  if [ "$#" -eq 0 ]; then echo '[]'; exit 0; fi
+  [ "$1" = "-f" ] || exit 2
+  case "$2" in
+    *IPAM.Config*) cat "$dir/subnet" ;;
+    *.Containers*) if [ -f "$dir/members" ]; then cat "$dir/members"; fi ;;
+    *bridge.name*) echo "<no value>" ;;
+    '{{.Id}}') cat "$dir/id" ;;
+    *) exit 3 ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  if [ "${FAKE_DOCKER_INSPECT_FAIL:-}" = "1" ]; then exit 1; fi
+  shift
+  [ "$1" = "-f" ] || exit 2
+  shift 2
+  rc=0
+  for id in "$@"; do
+    if [ -f "$FAKE_DOCKER/containers/$id" ]; then
+      cat "$FAKE_DOCKER/containers/$id"
+    else
+      echo "error: no such object: $id" >&2
+      rc=1
+    fi
+  done
+  exit "$rc"
+fi
+exit 4
+`
+
+// Shared by the iptables fakes: delete the first exact match of $2 from file
+// $1, or insert $3 at 1-based position $2 of file $1.
+const fakeNetfilterLib = `
+nf_delete() {
+  local file="$1" rule="$2"
+  touch "$file"
+  awk -v r="$rule" '!done && $0 == r { done = 1; next } { print } END { exit done ? 0 : 1 }' "$file" > "$file.tmp" || { rm -f "$file.tmp"; echo "fake: no rule to delete: $rule" >&2; exit 7; }
+  mv "$file.tmp" "$file"
+}
+nf_insert() {
+  local file="$1" pos="$2" rule="$3"
+  touch "$file"
+  awk -v r="$rule" -v p="$pos" 'NR == p { print r; ins = 1 } { print } END { if (!ins) print r }' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+}
+`
+
+const fakeIptablesScript = `#!/usr/bin/env bash
+set -euo pipefail
+echo "iptables $*" >> "$FAKE_LOG"
+chains="$FAKE_NF/v4"
+mkdir -p "$chains"
+case "$1" in
+  -N) if [ -e "$chains/$2" ]; then exit 1; fi; : > "$chains/$2" ;;
+  -S)
+    [ -e "$chains/$2" ] || exit 1
+    echo "-N $2"
+    while IFS= read -r rule; do echo "-A $2 $rule"; done < "$chains/$2"
+    ;;
+  *) exit 5 ;;
+esac
+`
+
+const fakeIp6tablesScript = `#!/usr/bin/env bash
+set -euo pipefail
+` + fakeNetfilterLib + `
+echo "ip6tables $*" >> "$FAKE_LOG"
+chains="$FAKE_NF/v6"
+mkdir -p "$chains"
+case "$1" in
+  -S)
+    touch "$chains/$2"
+    echo "-P $2 DROP"
+    while IFS= read -r rule; do echo "-A $2 $rule"; done < "$chains/$2"
+    ;;
+  -D) chain="$2"; shift 2; nf_delete "$chains/$chain" "$*" ;;
+  -I) chain="$2"; pos="$3"; shift 3; nf_insert "$chains/$chain" "$pos" "$*" ;;
+  *) exit 5 ;;
+esac
+`
+
+const fakeIptablesRestoreScript = `#!/usr/bin/env bash
+set -euo pipefail
+` + fakeNetfilterLib + `
+[ "${1:-}" = "--noflush" ] || { echo "fake: iptables-restore must run with --noflush" >&2; exit 6; }
+chains="$FAKE_NF/v4"
+mkdir -p "$chains" "$FAKE_NF/restores"
+payload="$(cat)"
+n=$(( $(find "$FAKE_NF/restores" -type f | wc -l) + 1 ))
+printf '%s\n' "$payload" > "$FAKE_NF/restores/$n"
+echo "iptables-restore #$n" >> "$FAKE_LOG"
+while IFS= read -r line; do
+  case "$line" in
+    '*filter'|COMMIT|'') ;;
+    :*) chain="${line#:}"; chain="${chain%% *}"; : > "$chains/$chain" ;;
+    "-A "*) rest="${line#-A }"; chain="${rest%% *}"; echo "${rest#* }" >> "$chains/$chain" ;;
+    "-D "*) rest="${line#-D }"; chain="${rest%% *}"; nf_delete "$chains/$chain" "${rest#* }" ;;
+    "-I "*) rest="${line#-I }"; chain="${rest%% *}"; rest="${rest#* }"; pos="${rest%% *}"; nf_insert "$chains/$chain" "$pos" "${rest#* }" ;;
+    *) echo "fake: unexpected restore line: $line" >&2; exit 8 ;;
+  esac
+done <<< "$payload"
+`
+
+const fakeSysctlScript = `#!/usr/bin/env bash
+set -euo pipefail
+echo "sysctl $*" >> "$FAKE_LOG"
+for arg in "$@"; do
+  case "$arg" in
+    net.bridge.*=*)
+      key="${arg%%=*}"; key="${key#net.bridge.}"
+      if [ "${FAKE_SYSCTL_BROKEN:-}" != "1" ]; then
+        mkdir -p "$FAKE_BR_DIR"
+        echo "${arg#*=}" > "$FAKE_BR_DIR/$key"
+      fi
+      ;;
+  esac
+done
+`
+
+const fakeLogOnlyScript = `#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$FAKE_LOG"
+`
+
+type sandboxNetFixture struct {
+	t       *testing.T
+	root    string
+	bin     string
+	env     []string
+	logPath string
+}
+
+type fakeContainer struct {
+	id, name, composeService, sandboxSession, infraSession, infraSandbox string
+	sandbox, legacySandbox, infra                                        bool
+}
+
+func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755), "fixture should create the fake bin dir")
+	for name, body := range map[string]string{
+		"docker":               fakeDockerScript,
+		"iptables":             fakeIptablesScript,
+		"ip6tables":            fakeIp6tablesScript,
+		"iptables-restore":     fakeIptablesRestoreScript,
+		"sysctl":               fakeSysctlScript,
+		"modprobe":             fakeLogOnlyScript,
+		"netfilter-persistent": fakeLogOnlyScript,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755), "fixture should write fake %s", name)
+	}
+	f := &sandboxNetFixture{t: t, root: root, bin: bin, logPath: filepath.Join(root, "calls.log")}
+	f.env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FAKE_LOG="+f.logPath,
+		"FAKE_DOCKER="+filepath.Join(root, "docker"),
+		"FAKE_NF="+filepath.Join(root, "nf"),
+		"FAKE_BR_DIR="+filepath.Join(root, "proc-bridge"),
+		"BR_NETFILTER_SYSCTL_DIR="+filepath.Join(root, "proc-bridge"),
+		"MODULES_LOAD_FILE="+filepath.Join(root, "etc", "modules-load.d", "143-br-netfilter.conf"),
+		"SYSCTL_FILE="+filepath.Join(root, "etc", "sysctl.d", "90-143-bridge-netfilter.conf"),
+		"NETPOLICY_STATE_DIR="+filepath.Join(root, "run"),
+	)
+	return f
+}
+
+func (f *sandboxNetFixture) write(rel, content string) {
+	f.t.Helper()
+	path := filepath.Join(f.root, rel)
+	require.NoError(f.t, os.MkdirAll(filepath.Dir(path), 0o755), "fixture should create %s", filepath.Dir(rel))
+	require.NoError(f.t, os.WriteFile(path, []byte(content), 0o644), "fixture should write %s", rel)
+}
+
+func (f *sandboxNetFixture) addNetwork(name, subnet, id string, members map[string]string) {
+	f.t.Helper()
+	f.write(filepath.Join("docker", "networks", name, "subnet"), subnet+"\n")
+	f.write(filepath.Join("docker", "networks", name, "id"), id+"\n")
+	var b strings.Builder
+	for cid, ip := range members {
+		b.WriteString(cid + " " + ip + "/24\n")
+	}
+	f.write(filepath.Join("docker", "networks", name, "members"), b.String())
+}
+
+// addContainer writes the line `docker inspect -f "$(inspect_format)"`
+// would print, with "<no value>" for unset labels like real Docker.
+func (f *sandboxNetFixture) addContainer(c fakeContainer) {
+	f.t.Helper()
+	label := func(v string) string {
+		if v == "" {
+			return "<no value>"
+		}
+		return v
+	}
+	managed, typ, legacy, infraManaged := "", "", "", ""
+	if c.sandbox {
+		managed, typ = "true", "sandbox"
+	}
+	if c.legacySandbox {
+		legacy = "true"
+	}
+	if c.infra {
+		infraManaged = "v1"
+	}
+	fields := []string{
+		c.id, "/" + c.name, label(c.composeService), label(managed), label(typ), label(legacy),
+		label(c.sandboxSession), label(""), label(infraManaged), label(c.infraSession), label(c.infraSandbox),
+	}
+	f.write(filepath.Join("docker", "containers", c.id), strings.Join(fields, "|")+"\n")
+}
+
+func (f *sandboxNetFixture) setChain(family, chain string, rules ...string) {
+	f.t.Helper()
+	content := strings.Join(rules, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	f.write(filepath.Join("nf", family, chain), content)
+}
+
+func (f *sandboxNetFixture) chain(family, chain string) []string {
+	f.t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.root, "nf", family, chain))
+	require.NoError(f.t, err, "fake netfilter chain %s/%s should exist", family, chain)
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func (f *sandboxNetFixture) run(script string, extraEnv []string, args ...string) (string, error) {
+	f.t.Helper()
+	bash, err := exec.LookPath("bash")
+	require.NoError(f.t, err, "bash should be available to run deploy scripts")
+	abs, err := filepath.Abs(filepath.Join("scripts", script))
+	require.NoError(f.t, err, "test should resolve %s", script)
+	cmd := exec.Command(bash, append([]string{abs}, args...)...)
+	cmd.Env = append(append([]string{}, f.env...), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func (f *sandboxNetFixture) calls() []string {
+	f.t.Helper()
+	data, err := os.ReadFile(f.logPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(f.t, err, "test should read the fake call log")
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+func indexOfCall(calls []string, prefix string) int {
+	for i, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func sandboxChainBase(t *testing.T, network string) string {
+	t.Helper()
+	out, err := exec.Command("bash", "-c", `printf '143SBX-%s' "$(printf '%s' "$1" | cksum | awk '{print $1}')"`, "_", network).Output()
+	require.NoError(t, err, "test should compute the chain name")
+	return string(out)
+}
+
+const (
+	sandboxNet      = "143-sandbox"
+	staticEgressNet = "143-sandbox-static-egress"
+	sandboxNetID    = "aaaaaaaaaaaa1111111111111111111111111111111111111111111111111111"
+	staticNetID     = "bbbbbbbbbbbb2222222222222222222222222222222222222222222222222222"
+)
+
+func expectedDockerUserRules(network, subnet, chain string) []string {
+	tag := "143-sandbox-egress-" + network
+	rules := []string{"-s " + subnet + " -d " + subnet + " -m comment --comment " + tag + " -j " + chain}
+	for _, dest := range []string{"169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		rules = append(rules, "-s "+subnet+" -d "+dest+" -m comment --comment "+tag+" -j DROP")
+	}
+	return rules
+}
+
+func expectedIsolationChain(network, dnsIP, allowChain string) []string {
+	tag := "143-sandbox-egress-" + network
+	return []string{
+		"-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
+		"-d " + dnsIP + "/32 -p udp -m udp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
+		"-d " + dnsIP + "/32 -p tcp -m tcp --dport 53 -m comment --comment " + tag + " -j ACCEPT",
+		"-m comment --comment " + tag + " -j " + allowChain,
+		"-m comment --comment " + tag + " -j DROP",
+	}
+}
+
+// TestSandboxFirewallEnforcesIntraBridgeIsolation runs sandbox-firewall.sh
+// the way reconcile-worker-host.sh does (sandbox bridge, then static-egress
+// bridge), twice, starting from a host that still has the pre-VIR-260
+// blanket same-subnet RETURN rules. It checks the final DOCKER-USER order,
+// the isolation chains, the allow-list, the IPv6 drop and br_netfilter.
+func TestSandboxFirewallEnforcesIntraBridgeIsolation(t *testing.T) {
+	t.Parallel()
+
+	f := newSandboxNetFixture(t)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{
+		"worker1": "172.30.0.3", "sbxA": "172.30.0.10", "dbA": "172.30.0.11", "dns": "172.30.0.2",
+	})
+	f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, map[string]string{
+		"worker1": "172.31.0.3", "sbxS": "172.31.0.10",
+	})
+	f.addContainer(fakeContainer{id: "worker1", name: "143-worker-1", composeService: "worker"})
+	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "session-a"})
+	f.addContainer(fakeContainer{id: "dbA", name: "preview-db-a", infra: true, infraSession: "session-a", infraSandbox: "sbxA"})
+	f.addContainer(fakeContainer{id: "sbxS", name: "sbx-s", sandbox: true, sandboxSession: "session-s"})
+
+	sandboxTag := "143-sandbox-egress-" + sandboxNet
+	staticTag := "143-sandbox-egress-" + staticEgressNet
+	f.setChain("v4", "DOCKER-USER",
+		"-s 172.31.0.0/24 -d 172.31.0.0/24 -m comment --comment "+staticTag+" -j RETURN",
+		"-s 172.31.0.0/24 -d 10.0.0.0/8 -m comment --comment "+staticTag+" -j DROP",
+		"-s 172.30.0.0/24 -d 172.30.0.0/24 -m comment --comment "+sandboxTag+" -j RETURN",
+		"-s 172.30.0.0/24 -d 10.0.0.0/8 -m comment --comment "+sandboxTag+" -j DROP",
+		"-j RETURN",
+	)
+
+	sandboxChain := sandboxChainBase(t, sandboxNet)
+	staticChain := sandboxChainBase(t, staticEgressNet)
+	require.NotEqual(t, sandboxChain, staticChain, "each bridge needs its own isolation chain")
+	require.LessOrEqual(t, len(staticChain+"-A"), 28, "iptables chain names are limited to 28 characters")
+
+	for run := 1; run <= 2; run++ {
+		out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+		require.NoError(t, err, "run %d: firewall should apply to %s: %s", run, sandboxNet, out)
+		if run == 1 {
+			// Only the sandbox bridge has been converted; its legacy RETURN
+			// must be gone while the static-egress bridge's rules (whose tag
+			// has the sandbox tag as a prefix) must be untouched.
+			userRules := f.chain("v4", "DOCKER-USER")
+			require.Contains(t, userRules, "-s 172.31.0.0/24 -d 172.31.0.0/24 -m comment --comment "+staticTag+" -j RETURN", "converting one bridge must not delete another bridge's rules")
+			require.NotContains(t, userRules, "-s 172.30.0.0/24 -d 172.30.0.0/24 -m comment --comment "+sandboxTag+" -j RETURN", "the blanket same-subnet RETURN must be removed")
+		}
+		out, err = f.run("sandbox-firewall.sh", nil, staticEgressNet)
+		require.NoError(t, err, "run %d: firewall should apply to %s: %s", run, staticEgressNet, out)
+
+		expected := append(expectedDockerUserRules(staticEgressNet, "172.31.0.0/24", staticChain),
+			expectedDockerUserRules(sandboxNet, "172.30.0.0/24", sandboxChain)...)
+		expected = append(expected, "-j RETURN")
+		require.Equal(t, expected, f.chain("v4", "DOCKER-USER"), "run %d: DOCKER-USER should send same-bridge traffic to the isolation chain before the private-range drops, with no legacy RETURN and no duplicates", run)
+
+		require.Equal(t, expectedIsolationChain(sandboxNet, "172.30.0.2", sandboxChain+"-A"), f.chain("v4", sandboxChain), "run %d: sandbox bridge isolation chain should allow replies and DNS, consult the allow-list, then drop", run)
+		require.Equal(t, expectedIsolationChain(staticEgressNet, "172.31.0.2", staticChain+"-A"), f.chain("v4", staticChain), "run %d: static-egress isolation chain should use that bridge's DNS address", run)
+
+		require.ElementsMatch(t, []string{
+			"-s 172.30.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT",
+			"-s 172.30.0.10/32 -d 172.30.0.11/32 -m comment --comment 143-netpolicy-preview -j ACCEPT",
+		}, f.chain("v4", sandboxChain+"-A"), "run %d: allow-list should hold the worker and the sandbox's own preview database only", run)
+		require.Equal(t, []string{"-s 172.31.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT"}, f.chain("v4", staticChain+"-A"), "run %d: static-egress allow-list should only trust the worker", run)
+
+		require.ElementsMatch(t, []string{
+			"-i br-aaaaaaaaaaaa -o br-aaaaaaaaaaaa -m comment --comment " + sandboxTag + " -j DROP",
+			"-i br-bbbbbbbbbbbb -o br-bbbbbbbbbbbb -m comment --comment " + staticTag + " -j DROP",
+		}, f.chain("v6", "FORWARD"), "run %d: IPv6 between bridge ports should be dropped exactly once per bridge", run)
+	}
+
+	for _, key := range []string{"bridge-nf-call-iptables", "bridge-nf-call-ip6tables"} {
+		data, err := os.ReadFile(filepath.Join(f.root, "proc-bridge", key))
+		require.NoError(t, err, "firewall should set net.bridge.%s", key)
+		require.Equal(t, "1", strings.TrimSpace(string(data)), "net.bridge.%s should be enabled", key)
+	}
+	modules, err := os.ReadFile(filepath.Join(f.root, "etc", "modules-load.d", "143-br-netfilter.conf"))
+	require.NoError(t, err, "firewall should persist br_netfilter loading")
+	require.Equal(t, "br_netfilter\n", string(modules), "br_netfilter should load at boot")
+	sysctlConf, err := os.ReadFile(filepath.Join(f.root, "etc", "sysctl.d", "90-143-bridge-netfilter.conf"))
+	require.NoError(t, err, "firewall should persist the bridge netfilter sysctls")
+	require.Contains(t, string(sysctlConf), "net.bridge.bridge-nf-call-iptables = 1", "bridge netfilter sysctl should survive reboot")
+
+	// Within one run: allow-list populated, then isolation swapped in, then
+	// bridged traffic routed through iptables, then rules saved.
+	calls := f.calls()
+	first := calls[:indexOfCall(calls, "netfilter-persistent")+1]
+	allowRestore := indexOfCall(first, "iptables-restore #1")
+	isolationRestore := indexOfCall(first, "iptables-restore #2")
+	modprobe := indexOfCall(first, "modprobe br_netfilter")
+	require.NotEqual(t, -1, allowRestore, "firewall should populate the allow-list via sandbox-netpolicy.sh")
+	require.Less(t, allowRestore, isolationRestore, "allow-list must be populated before default-deny is swapped in")
+	require.Less(t, isolationRestore, modprobe, "br_netfilter must be enabled only after the isolation rules exist")
+	require.Less(t, modprobe, indexOfCall(first, "netfilter-persistent save"), "rules should be saved after they are complete")
+	restore, err := os.ReadFile(filepath.Join(f.root, "nf", "restores", "2"))
+	require.NoError(t, err, "test should read the isolation restore payload")
+	require.Contains(t, string(restore), "-D DOCKER-USER -s 172.30.0.0/24 -d 172.30.0.0/24 -m comment --comment "+sandboxTag+" -j RETURN", "the legacy RETURN should be removed in the same transaction that installs isolation")
+}
+
+func TestSandboxFirewallFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("br_netfilter not effective", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		out, err := f.run("sandbox-firewall.sh", []string{"FAKE_SYSCTL_BROKEN=1"}, sandboxNet)
+		require.Error(t, err, "firewall must fail when bridged traffic would bypass iptables")
+		require.Contains(t, out, "bridge-nf-call-iptables is not 1", "failure should explain that isolation is not enforced")
+	})
+
+	t.Run("allow-list reconciler missing", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		out, err := f.run("sandbox-firewall.sh", []string{"NETPOLICY_SCRIPT=" + filepath.Join(f.root, "missing.sh")}, sandboxNet)
+		require.Error(t, err, "firewall must not enable default-deny without the allow-list reconciler")
+		require.Contains(t, out, "is missing or not executable", "failure should name the missing reconciler")
+		require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "no rules should change when the reconciler is missing")
+	})
+
+	t.Run("unknown resolver address", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork("custom", "10.40.0.0/16", sandboxNetID, nil)
+		out, err := f.run("sandbox-firewall.sh", nil, "custom")
+		require.Error(t, err, "firewall should refuse to guess the DNS address outside the /24 convention")
+		require.Contains(t, out, "set SANDBOX_DNS_IP", "failure should say how to supply the resolver address")
+	})
+}
+
+// TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra checks the per-session
+// rules: a sandbox reaches the infrastructure that names it or shares its
+// session, never another session's, and only the worker is trusted.
+func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
+	t.Parallel()
+
+	f := newSandboxNetFixture(t)
+	const (
+		prepared = "cccccccccccc3333333333333333333333333333333333333333333333333333"
+	)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{
+		"workerBlue": "172.30.0.3", "workerGreen": "172.30.0.4", "dns": "172.30.0.2",
+		"sbxA": "172.30.0.10", "dbA": "172.30.0.11", "redisA": "172.30.0.12",
+		"sbxB": "172.30.0.20", "dbB": "172.30.0.21",
+		prepared: "172.30.0.30", "dbPrepared": "172.30.0.31",
+		"legacySbx": "172.30.0.40", "dbLegacy": "172.30.0.41",
+		"unlabelledSbx": "172.30.0.50", "unlabelledInfra": "172.30.0.51",
+		"gone": "172.30.0.60",
+	})
+	f.addContainer(fakeContainer{id: "workerBlue", name: "143-worker-1", composeService: "worker"})
+	f.addContainer(fakeContainer{id: "workerGreen", name: "143-green-worker-1", composeService: "worker"})
+	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "session-a"})
+	f.addContainer(fakeContainer{id: "dbA", name: "preview-db-a", infra: true, infraSession: "session-a", infraSandbox: "sbxA"})
+	f.addContainer(fakeContainer{id: "redisA", name: "preview-redis-a", infra: true, infraSession: "session-a"})
+	f.addContainer(fakeContainer{id: "sbxB", name: "sbx-b", sandbox: true, sandboxSession: "session-b"})
+	f.addContainer(fakeContainer{id: "dbB", name: "preview-db-b", infra: true, infraSession: "session-b", infraSandbox: "sbxB"})
+	// A prepared sandbox without a session label, referenced by short ID.
+	f.addContainer(fakeContainer{id: prepared, name: "sbx-prepared", sandbox: true})
+	f.addContainer(fakeContainer{id: "dbPrepared", name: "preview-db-p", infra: true, infraSession: "session-p", infraSandbox: prepared[:12]})
+	f.addContainer(fakeContainer{id: "legacySbx", name: "sbx-legacy", legacySandbox: true, sandboxSession: "session-l"})
+	f.addContainer(fakeContainer{id: "dbLegacy", name: "preview-db-l", infra: true, infraSession: "session-l"})
+	// Neither side has a session: "<no value>" must not count as a match.
+	f.addContainer(fakeContainer{id: "unlabelledSbx", name: "sbx-u", sandbox: true})
+	f.addContainer(fakeContainer{id: "unlabelledInfra", name: "preview-db-u", infra: true})
+	// "gone" exited between network inspect and docker inspect.
+
+	out, err := f.run("sandbox-netpolicy.sh", nil, "render", sandboxNet)
+	require.NoError(t, err, "render should succeed: %s", out)
+
+	chain := sandboxChainBase(t, sandboxNet) + "-A"
+	var rules []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.HasPrefix(line, "-A ") {
+			rules = append(rules, strings.TrimPrefix(line, "-A "+chain+" "))
+		}
+	}
+	trusted := func(ip string) string { return "-s " + ip + "/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT" }
+	pair := func(src, dst string) string {
+		return "-s " + src + "/32 -d " + dst + "/32 -m comment --comment 143-netpolicy-preview -j ACCEPT"
+	}
+	require.ElementsMatch(t, []string{
+		trusted("172.30.0.3"),
+		trusted("172.30.0.4"),
+		pair("172.30.0.10", "172.30.0.11"), // label names the sandbox
+		pair("172.30.0.10", "172.30.0.12"), // same session, no sandbox label
+		pair("172.30.0.20", "172.30.0.21"),
+		pair("172.30.0.30", "172.30.0.31"), // prepared sandbox, short-ID label
+		pair("172.30.0.40", "172.30.0.41"), // legacy sandbox labels
+	}, rules, "allow-list should contain only the worker generations and each sandbox's own preview infrastructure")
+	require.True(t, strings.HasPrefix(out, "*filter\n:"+chain+" - [0:0]\n"), "render should replace the whole chain atomically")
+	require.True(t, strings.HasSuffix(strings.TrimSpace(out), "COMMIT"), "render should end the transaction")
+}
+
+func TestSandboxNetpolicyLeavesChainWhenDockerUnreadable(t *testing.T) {
+	t.Parallel()
+
+	f := newSandboxNetFixture(t)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"sbxA": "172.30.0.10"})
+	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "session-a"})
+	chain := sandboxChainBase(t, sandboxNet) + "-A"
+	f.setChain("v4", chain, "-s 172.30.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT")
+
+	out, err := f.run("sandbox-netpolicy.sh", []string{"FAKE_DOCKER_INSPECT_FAIL=1"}, "sync", sandboxNet)
+	require.Error(t, err, "sync should report failure when Docker can't be read")
+	require.Contains(t, out, "leaving its allow-list unchanged", "failure should say the chain was kept")
+	require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "a failed read must not replace the chain with a partial one")
+	require.Equal(t, []string{"-s 172.30.0.3/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT"}, f.chain("v4", chain), "existing allow-list should be preserved")
+
+	out, err = f.run("sandbox-netpolicy.sh", nil, "sync", "does-not-exist")
+	require.NoError(t, err, "a missing network should be skipped, not fail the whole sync: %s", out)
+}
+
+func TestSandboxIsolationChainNamesAgree(t *testing.T) {
+	t.Parallel()
+
+	const fn = `sandbox_chain_base() {
+  printf '143SBX-%s' "$(printf '%s' "$1" | cksum | awk '{print $1}')"
+}`
+	for _, script := range []string{"sandbox-firewall.sh", "sandbox-netpolicy.sh"} {
+		data, err := os.ReadFile(filepath.Join("scripts", script))
+		require.NoError(t, err, "test should read %s", script)
+		require.Contains(t, string(data), fn, "%s must derive chain names exactly like the other isolation script", script)
+	}
+}
+
+func TestSandboxNetpolicyLabelKeysMatchGo(t *testing.T) {
+	t.Parallel()
+
+	netpolicy, err := os.ReadFile("scripts/sandbox-netpolicy.sh")
+	require.NoError(t, err, "test should read sandbox-netpolicy.sh")
+	sandboxProvider, err := os.ReadFile("../internal/services/agent/providers/docker.go")
+	require.NoError(t, err, "test should read the Docker sandbox provider")
+	previewCleanup, err := os.ReadFile("../internal/services/preview/providers/docker_preview_cleanup.go")
+	require.NoError(t, err, "test should read the preview infrastructure labels")
+
+	for _, tc := range []struct {
+		shellVar, goSource, goDecl string
+		goFile                     []byte
+	}{
+		{"LABEL_SANDBOX_MANAGED", "docker.go", `SandboxLabelManaged               = "com.assembledhq.143.managed"`, sandboxProvider},
+		{"LABEL_SANDBOX_TYPE", "docker.go", `SandboxLabelType                  = "com.assembledhq.143.type"`, sandboxProvider},
+		{"LABEL_SANDBOX_SESSION", "docker.go", `SandboxLabelSessionID             = "com.assembledhq.143.session_id"`, sandboxProvider},
+		{"LABEL_SANDBOX_LEGACY", "docker.go", `sandboxLabelLegacySandbox   = "143.sandbox"`, sandboxProvider},
+		{"LABEL_SANDBOX_SESSION_LEGACY", "docker.go", `sandboxLabelLegacySessionID = "143.session_id"`, sandboxProvider},
+		{"LABEL_INFRA_MANAGED", "docker_preview_cleanup.go", `PreviewInfrastructureManagedLabel = "com.143.preview.infrastructure"`, previewCleanup},
+		{"LABEL_INFRA_SESSION", "docker_preview_cleanup.go", `infrastructureSessionLabel         = "com.143.preview.session-id"`, previewCleanup},
+		{"LABEL_INFRA_SANDBOX", "docker_preview_cleanup.go", `infrastructureSandboxLabel = "com.143.preview.sandbox-id"`, previewCleanup},
+	} {
+		name, value, _ := strings.Cut(tc.goDecl, "=")
+		value = strings.TrimSpace(value)
+		decl := regexp.MustCompile(`(?m)^\s*(const\s+)?` + regexp.QuoteMeta(strings.TrimSpace(name)) + `\s*=\s*` + regexp.QuoteMeta(value) + `\s*$`)
+		require.True(t, decl.MatchString(string(tc.goFile)), "%s should still declare %s = %s; update sandbox-netpolicy.sh with it", tc.goSource, strings.TrimSpace(name), value)
+		require.Contains(t, string(netpolicy), tc.shellVar+"="+value, "sandbox-netpolicy.sh %s must match the Go label %s", tc.shellVar, value)
+	}
+}
+
+// TestSandboxIsolationOnEveryWorkerPath pins the wiring: every path that
+// creates or repairs a worker's sandbox bridges goes through
+// reconcile-worker-host.sh, which applies isolation to both bridges and runs
+// the allow-list service, and the deploy ships the reconciler script.
+func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
+	t.Parallel()
+
+	read := func(path string) string {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err, "test should read %s", path)
+		return string(data)
+	}
+	reconcile := read("scripts/reconcile-worker-host.sh")
+	deploySh := read("scripts/deploy.sh")
+	provision := read("scripts/provision.sh")
+	cloudInit := read("cloud-init/worker.yml")
+
+	require.Contains(t, cloudInit, "/opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox", "cloud-init should create and isolate the bridges through the reconciler")
+	require.Contains(t, cloudInit, "cp -r /tmp/143-repo/deploy /opt/143/deploy", "cloud-init should stage every deploy script, including sandbox-netpolicy.sh")
+	require.Contains(t, provision, "/opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox", "provision should create and isolate the bridges through the reconciler")
+	require.Contains(t, provision, `scp "${SCP_OPTS[@]}" -r "$PROJECT_DIR/deploy" root@"$HOST":/opt/143/`, "provision should stage every deploy script")
+	require.Contains(t, provision, "/opt/143/deploy/scripts/sandbox-netpolicy.sh", "provision should make the allow-list reconciler executable")
+	require.Contains(t, deploySh, "/opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox", "deploys should repair isolation through the reconciler")
+
+	ensureIdx := strings.Index(reconcile, `ensure_bridge "$STATIC_EGRESS_NETWORK" "$STATIC_EGRESS_SUBNET"`)
+	sandboxFwIdx := strings.Index(reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$SANDBOX_NETWORK"`)
+	staticFwIdx := strings.Index(reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$STATIC_EGRESS_NETWORK"`)
+	serviceIdx := strings.Index(reconcile, "systemctl restart 143-sandbox-netpolicy.service")
+	require.NotEqual(t, -1, ensureIdx, "reconciler should create the static-egress bridge")
+	require.Less(t, ensureIdx, sandboxFwIdx, "isolation must be applied after the bridges exist")
+	require.Less(t, sandboxFwIdx, staticFwIdx, "both bridges must get isolation rules")
+	require.Less(t, staticFwIdx, serviceIdx, "the allow-list watcher should start once isolation is in place")
+	require.Contains(t, reconcile, "ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK", "the watcher should cover both bridges")
+	require.Contains(t, reconcile, "Restart=always", "the watcher should restart if the Docker event stream drops")
+	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy.service", "the watcher should start on boot")
+	require.Contains(t, reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]`, "reconciler should fail loudly if the allow-list script is missing")
+
+	require.Contains(t, deploySh, `"$PROJECT_DIR/deploy/scripts/sandbox-netpolicy.sh"`, "deploys should ship the allow-list reconciler")
+	require.Contains(t, deploySh, "mv /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh", "deploys should promote the staged reconciler with the other host scripts")
+	require.Contains(t, deploySh, "chmod +x /opt/143/deploy/scripts/sandbox-netpolicy.sh", "deploys should keep the reconciler executable")
+	require.Contains(t, extractFingerprintListVar(t, deploySh, "WORKER_HOST_RUNTIME_FINGERPRINT_FILES"), "sandbox-netpolicy.sh", "changing the reconciler should require a maintenance deploy like the firewall")
+
+	info, err := os.Stat("scripts/sandbox-netpolicy.sh")
+	require.NoError(t, err, "sandbox-netpolicy.sh should exist")
+	require.NotZero(t, info.Mode()&0o111, "sandbox-netpolicy.sh should be executable in git")
+}

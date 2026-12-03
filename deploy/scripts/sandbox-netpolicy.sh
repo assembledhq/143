@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# sandbox-netpolicy.sh — keep each sandbox bridge's ALLOW chain in step with
+# the containers on it.
+#
+# sandbox-firewall.sh default-denies traffic between containers on a sandbox
+# bridge and jumps to this script's ALLOW chain for the exceptions that depend
+# on which containers are running:
+#
+#   - trusted control plane: the worker (compose service "worker", including
+#     overlapping blue/green generations and `docker compose run` helpers)
+#     may open connections to anything on the bridge, e.g. to proxy previews
+#     to a sandbox's dev server;
+#   - preview infrastructure: a sandbox may open connections to the preview
+#     infrastructure containers (postgres, redis, ...) that belong to it. A
+#     container belongs to a sandbox when its com.143.preview.sandbox-id
+#     label names that sandbox, or when both carry the same session id.
+#
+# Nothing else is allowed, so one session's sandbox cannot reach another
+# session's sandbox or preview infrastructure. Replies to allowed connections
+# are handled by the conntrack rule in sandbox-firewall.sh.
+#
+# Each sync reads the network membership and labels from Docker, renders the
+# full chain and replaces it in one iptables-restore transaction. If Docker
+# can't be read the chain is left as it is.
+#
+# Usage:
+#   sandbox-netpolicy.sh sync  [network...]   one-shot reconcile
+#   sandbox-netpolicy.sh watch [network...]   reconcile on every network
+#                                              connect/disconnect event and at
+#                                              least every RESYNC_SECONDS
+#   sandbox-netpolicy.sh render <network>      print the chain (debugging)
+# Default networks: 143-sandbox 143-sandbox-static-egress.
+#
+# Installed as the 143-sandbox-netpolicy systemd service by
+# reconcile-worker-host.sh; sandbox-firewall.sh also runs `sync` before it
+# enables isolation.
+
+set -euo pipefail
+
+RESYNC_SECONDS="${RESYNC_SECONDS:-30}"
+STATE_DIR="${NETPOLICY_STATE_DIR:-/run/143}"
+DEFAULT_NETWORKS=(143-sandbox 143-sandbox-static-egress)
+
+# Label keys. Keep in sync with internal/services/agent/providers/docker.go
+# (sandbox labels) and internal/services/preview/providers/
+# docker_preview_cleanup.go (preview infrastructure labels);
+# TestSandboxNetpolicyLabelKeysMatchGo enforces it.
+LABEL_COMPOSE_SERVICE="com.docker.compose.service"
+LABEL_SANDBOX_MANAGED="com.assembledhq.143.managed"
+LABEL_SANDBOX_TYPE="com.assembledhq.143.type"
+LABEL_SANDBOX_LEGACY="143.sandbox"
+LABEL_SANDBOX_SESSION="com.assembledhq.143.session_id"
+LABEL_SANDBOX_SESSION_LEGACY="143.session_id"
+LABEL_INFRA_MANAGED="com.143.preview.infrastructure"
+LABEL_INFRA_SESSION="com.143.preview.session-id"
+LABEL_INFRA_SANDBOX="com.143.preview.sandbox-id"
+TRUSTED_COMPOSE_SERVICE="worker"
+
+# Must match sandbox_chain_base in sandbox-firewall.sh.
+sandbox_chain_base() {
+  printf '143SBX-%s' "$(printf '%s' "$1" | cksum | awk '{print $1}')"
+}
+
+log() {
+  printf '%s sandbox-netpolicy: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
+}
+
+inspect_format() {
+  local fmt='{{.Id}}|{{.Name}}'
+  local key
+  for key in "$LABEL_COMPOSE_SERVICE" "$LABEL_SANDBOX_MANAGED" "$LABEL_SANDBOX_TYPE" \
+    "$LABEL_SANDBOX_LEGACY" "$LABEL_SANDBOX_SESSION" "$LABEL_SANDBOX_SESSION_LEGACY" \
+    "$LABEL_INFRA_MANAGED" "$LABEL_INFRA_SESSION" "$LABEL_INFRA_SANDBOX"; do
+    fmt+="|{{index .Config.Labels \"$key\"}}"
+  done
+  printf '%s' "$fmt"
+}
+
+# render_chain NETWORK: print the iptables-restore payload for NETWORK's
+# ALLOW chain. Returns 2 when the network does not exist and 1 when Docker
+# could not be read, so callers never install a chain built from partial
+# state.
+render_chain() {
+  local network="$1"
+  local allow_chain members ids attrs
+  allow_chain="$(sandbox_chain_base "$network")-A"
+
+  if ! members="$(docker network inspect "$network" \
+      -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}}{{"\n"}}{{end}}' 2>/dev/null)"; then
+    if ! docker network inspect "$network" >/dev/null 2>&1; then
+      return 2
+    fi
+    return 1
+  fi
+  members="$(printf '%s\n' "$members" | awk 'NF == 2')"
+
+  attrs=""
+  if [ -n "$members" ]; then
+    ids="$(printf '%s\n' "$members" | awk '{print $1}')"
+    # Containers can exit between the two calls; inspect still prints the
+    # ones that exist. An empty result for a non-empty member list means
+    # Docker itself failed.
+    # shellcheck disable=SC2086 # ids are hex container IDs
+    attrs="$(docker inspect -f "$(inspect_format)" $ids 2>/dev/null || true)"
+    if [ -z "$attrs" ]; then
+      return 1
+    fi
+  fi
+
+  echo "*filter"
+  echo ":$allow_chain - [0:0]"
+  {
+    printf '%s\n' "$members" | sed 's/^/M /'
+    printf '%s\n' "$attrs" | sed 's/^/A|/'
+  } | awk -v chain="$allow_chain" -v trusted_service="$TRUSTED_COMPOSE_SERVICE" '
+    function valid_ip(ip) {
+      return ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
+    }
+    $1 == "M" {
+      ip = $3
+      sub(/\/.*/, "", ip)
+      if (valid_ip(ip)) member_ip[$2] = ip
+      next
+    }
+    /^A\|/ {
+      n = split($0, f, "|")
+      # Docker renders a missing label as "<no value>". Treat it as unset, or
+      # every unlabelled container would share one "session".
+      for (k = 2; k <= n; k++) if (f[k] == "<no value>") f[k] = ""
+      id = f[2]
+      if (!(id in member_ip)) next
+      name[id] = f[3]
+      service = f[4]; managed = f[5]; type = f[6]; legacy = f[7]
+      session = f[8] != "" ? f[8] : f[9]
+      if (service == trusted_service) trusted[id] = 1
+      if ((managed == "true" && type == "sandbox") || legacy == "true") {
+        sandbox[id] = 1
+        sandbox_session[id] = session
+      } else if (f[10] != "") {
+        infra[id] = 1
+        infra_session[id] = f[11]
+        infra_sandbox[id] = f[12]
+      }
+      next
+    }
+    function owns(i, s,    ref) {
+      ref = infra_sandbox[i]
+      if (ref != "" && (ref == s || (length(ref) >= 12 && index(s, ref) == 1) || name[s] == "/" ref || name[s] == ref)) return 1
+      if (infra_session[i] != "" && infra_session[i] == sandbox_session[s]) return 1
+      return 0
+    }
+    END {
+      for (id in trusted) {
+        printf "-A %s -s %s/32 -m comment --comment 143-netpolicy-trusted -j ACCEPT\n", chain, member_ip[id]
+      }
+      for (i in infra) {
+        for (s in sandbox) {
+          if (owns(i, s)) {
+            printf "-A %s -s %s/32 -d %s/32 -m comment --comment 143-netpolicy-preview -j ACCEPT\n", chain, member_ip[s], member_ip[i]
+          }
+        }
+      }
+    }
+  ' | sort -u
+  echo "COMMIT"
+}
+
+sync_network() {
+  local network="$1"
+  local payload rc=0
+  payload="$(render_chain "$network")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2)
+      log "network $network does not exist; skipping"
+      return 0
+      ;;
+    *)
+      log "could not read $network from Docker; leaving its allow-list unchanged"
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$payload" | iptables-restore --noflush
+}
+
+sync_all() {
+  local network failed=0
+  for network in "$@"; do
+    sync_network "$network" || failed=1
+  done
+  if [ "$failed" -eq 0 ]; then
+    mkdir -p "$STATE_DIR"
+    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STATE_DIR/sandbox-netpolicy.last-sync"
+  fi
+  return "$failed"
+}
+
+watch_networks() {
+  local filters=(--filter type=network --filter event=connect --filter event=disconnect)
+  local network rc drained
+  for network in "$@"; do
+    filters+=(--filter "network=$network")
+  done
+
+  # Subscribe before the first sync so no event between the two is missed.
+  exec 3< <(docker events "${filters[@]}" --format '{{.Action}}')
+  sync_all "$@" || log "initial sync failed; retrying"
+  while :; do
+    if read -r -t "$RESYNC_SECONDS" -u 3 _; then
+      # Coalesce a burst of events (a container start connects several
+      # endpoints) into one sync, without starving under constant churn.
+      drained=0
+      while [ "$drained" -lt 50 ] && read -r -t 0.2 -u 3 _; do
+        drained=$((drained + 1))
+      done
+    else
+      rc=$?
+      if [ "$rc" -le 128 ]; then
+        log "docker events stream ended; exiting so systemd restarts the watcher"
+        exit 1
+      fi
+    fi
+    sync_all "$@" || log "sync failed; retrying"
+  done
+}
+
+main() {
+  local cmd="${1:-}"
+  [ "$#" -gt 0 ] && shift
+  local networks=("$@")
+  if [ "${#networks[@]}" -eq 0 ]; then
+    networks=("${DEFAULT_NETWORKS[@]}")
+  fi
+  case "$cmd" in
+    sync)
+      sync_all "${networks[@]}"
+      ;;
+    watch)
+      watch_networks "${networks[@]}"
+      ;;
+    render)
+      render_chain "${networks[0]}"
+      ;;
+    *)
+      echo "Usage: $0 {sync|watch|render} [network...]" >&2
+      exit 64
+      ;;
+  esac
+}
+
+main "$@"

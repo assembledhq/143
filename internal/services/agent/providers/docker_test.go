@@ -754,7 +754,7 @@ func TestDockerProvider_EnsureNetwork(t *testing.T) {
 			require.Equal(t, "bridge", options.Driver)
 			require.Equal(t, "143", options.Labels["managed-by"])
 			require.NotContains(t, options.Options, "com.docker.network.bridge.enable_icc",
-				"sandbox network must leave bridge ICC at Docker's default so sandboxes can reach sandbox-dns")
+				"sandbox network must leave bridge ICC at Docker's default; production isolation comes from sandbox-firewall.sh, which works with ICC on or off")
 			return network.CreateResponse{ID: "net-id"}, nil
 		}
 		p := NewDockerProvider(mock, newTestLogger(), WithRuntime("runc"))

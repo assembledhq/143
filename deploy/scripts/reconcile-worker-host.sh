@@ -313,8 +313,10 @@ ensure_static_egress_dns() {
 }
 
 # Ensure the shared sandbox bridges exist with pinned subnets. The subnets let
-# sandbox-dns claim stable addresses in docker-compose.worker.yml. Leave bridge
-# ICC at Docker's default so gVisor sandboxes can reach sandbox-dns.
+# sandbox-dns claim stable addresses in docker-compose.worker.yml. Bridge ICC
+# stays at Docker's default (Docker can't change it on an existing network);
+# sandbox-firewall.sh enforces default-deny between containers on the bridge
+# and sandbox-netpolicy.sh keeps the per-session exceptions current.
 ensure_bridge "$SANDBOX_NETWORK" "$SANDBOX_SUBNET"
 ensure_bridge "$STATIC_EGRESS_NETWORK" "$STATIC_EGRESS_SUBNET"
 
@@ -337,6 +339,14 @@ sweep_stopped_worker_run_containers
 # sandbox-firewall.sh still applies the live rules below.
 apt-get install -y --no-install-recommends iptables-persistent >/dev/null 2>&1 || true
 
+if [ ! -x "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]; then
+  echo "ERROR: $DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh is missing or not executable." >&2
+  exit 1
+fi
+
+# sandbox-firewall.sh populates each bridge's allow-list (sandbox-netpolicy.sh
+# sync) before it swaps in default-deny isolation, so live previews keep
+# working across the cutover.
 if [ -x "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" ]; then
   "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$SANDBOX_NETWORK"
   "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$STATIC_EGRESS_NETWORK"
@@ -344,6 +354,27 @@ else
   echo "ERROR: $DEPLOY_SCRIPT_DIR/sandbox-firewall.sh is missing or not executable." >&2
   exit 1
 fi
+
+# Keep the allow-lists current as sandboxes, preview infrastructure and
+# worker generations come and go. Restarting picks up a changed script.
+cat > /etc/systemd/system/143-sandbox-netpolicy.service <<UNIT
+[Unit]
+Description=143 sandbox bridge allow-list (worker and per-session preview access)
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable 143-sandbox-netpolicy.service >/dev/null
+systemctl restart 143-sandbox-netpolicy.service
 
 if [ -x "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" ]; then
   "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" /etc/143/sandbox-resolv.conf 172.30.0.2

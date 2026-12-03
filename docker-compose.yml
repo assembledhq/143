@@ -145,7 +145,10 @@ networks:
   # traffic by default. Containers on 143-sandbox can reach each other on
   # any port, so a preview running AI-generated code could probe sibling
   # previews. This is acceptable for single-user self-hosted deployments
-  # (the common case for this project). Multi-tenant deployments should
+  # (the common case for this project). Production workers enforce
+  # default-deny between containers on the bridge with
+  # deploy/scripts/sandbox-firewall.sh and sandbox-netpolicy.sh. Other
+  # multi-tenant deployments should
   # either run a 143 server per tenant, supply a per-org network via
   # DockerPreviewProvider's WithPreviewNetwork option, or front Docker with
   # an orchestrator that enforces NetworkPolicies (Kubernetes, Nomad, etc.).
