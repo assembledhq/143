@@ -86,6 +86,10 @@ func (p *legacyReceiptPublisher) ReconcileAssessmentPublication(_ context.Contex
 	return p.result, p.found, p.lookupErr
 }
 
+func (p *legacyReceiptPublisher) ReconcileLegacyPublication(ctx context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	return p.ReconcileAssessmentPublication(ctx, req)
+}
+
 //nolint:paralleltest // Migrate once before parallel cases to stay within PostgreSQL's lock budget.
 func TestStrandedLegacyReceiptRecoveryPostgres(t *testing.T) {
 	if os.Getenv("TEST_DATABASE_URL") == "" {
@@ -454,6 +458,102 @@ func TestWorkspaceStoppedRaceKeepsDeadLetterGuardPostgres(t *testing.T) {
 			m, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "read state after final-attempt race")
 			require.Equal(t, models.CodeReviewSessionStatusRunning, m.Status, "workspace race must not trigger unguarded terminal mutation")
+		})
+	}
+}
+
+func leaseLegacyReviewController(t *testing.T, pool *pgxpool.Pool, f strandedReviewFixture) {
+	t.Helper()
+	tag, err := pool.Exec(f.ctx(), `UPDATE jobs SET lease_expires_at=now()+interval '1 hour' WHERE org_id=$1 AND id=$2 AND lock_token=$3`, f.job.OrgID, f.jobID, f.token)
+	require.NoError(t, err, "establish a live lease for the original publication controller")
+	require.EqualValues(t, 1, tag.RowsAffected(), "the fixture must own its original controller")
+}
+
+func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
+	t.Parallel()
+	pool := fullRecoveryPostgresPoolWithMaxConns(t, context.Background(), 5)
+	tests := []struct {
+		name                        string
+		disabled, receipt, recorded bool
+	}{
+		{name: "unchanged inherited policy sends"},
+		{name: "disabled repository suppresses unsent decision", disabled: true},
+		{name: "disabled repository retains a marker from before publication staging", disabled: true, receipt: true},
+		{name: "recorded pre-staging receipt requires ownership verification", disabled: true, receipt: true, recorded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := seedStrandedReview(t, pool, "idle")
+			ctx := f.ctx()
+			leaseLegacyReviewController(t, pool, f)
+			parent, err := f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, models.DefaultCodeReviewPolicyConfig(), nil)
+			require.NoError(t, err, "materialize the complete baseline policy")
+			f.job.PolicyID, f.job.PolicyVersion = parent.ID, parent.Version
+			_, err = pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+			require.NoError(t, err, "legacy review should have no assessment")
+			_, err = pool.Exec(ctx, `INSERT INTO code_review_requests(org_id,repository_id,pull_request_id,source_kind,source_identity,mode,input_hash,target_generation,session_id,status)
+				VALUES($1,$2,$3,'fixture','legacy-publish','review_now','input',1,$4,'joined')`, f.job.OrgID, f.job.RepositoryID, f.job.PullRequestID, f.job.SessionID)
+			require.NoError(t, err, "attach a request that joined the legacy review")
+			_, err = pool.Exec(ctx, `UPDATE code_review_session_metadata SET policy_id=$3 WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID, parent.ID)
+			require.NoError(t, err, "attach the baseline snapshot to the admitted review")
+			if tt.disabled {
+				_, err = f.stores.CodeReviews.EditRepositoryReviewPolicy(ctx, f.job.OrgID, f.job.RepositoryID, models.CodeReviewRepositoryPolicyEdit{
+					ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: parent.Version},
+					Set:              map[string]json.RawMessage{"enabled": json.RawMessage("false")},
+				}, nil, nil)
+				require.NoError(t, err, "disable the target repository before publication")
+			}
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "load the admitted review")
+			if tt.recorded {
+				metadata, err = f.stores.CodeReviews.RecordGitHubReview(ctx, f.job.OrgID, f.job.SessionID, 77, "https://example.invalid/review/77", "Original provider body.")
+				require.NoError(t, err, "seed the historical local receipt from an older controller")
+			}
+			pub := &legacyReceiptPublisher{found: tt.receipt, result: codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", SubmittedCommitSHA: "head", ProviderBody: "Verified historical GitHub body"}}
+			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionCommentOnly, FinalReviewBody: "saved review"}
+			submission, submitted, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: pub}, f.job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
+			require.Equal(t, !tt.disabled, submitted, "only a current policy can produce a new send")
+			require.Len(t, pub.lookups, 1, "a controller without staged publication checks for an existing marker")
+			require.Equal(t, !tt.disabled, len(pub.requests) == 1, "an obsolete review should never write to GitHub")
+			if tt.disabled && !tt.receipt {
+				require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "unsent work should be superseded")
+				after, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "load superseded review")
+				require.True(t, after.Stale, "supersession should be durable")
+				require.Equal(t, fullAssessmentPolicyDisabledReason, stringPtrValue(after.FailureReason), "persist why the review was retired")
+				require.Nil(t, after.SupersededBySessionID, "disabled policy must not claim a replacement")
+				require.Equal(t, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.",
+					codeReviewStatusCommentBody(after, nil, "", "", false), "render the persisted retirement without promising replacement")
+				schedule, err := db.NewCodeReviewScheduleStore(pool).Get(ctx, f.job.OrgID, f.job.PullRequestID)
+				require.NoError(t, err, "load settled legacy schedule")
+				require.Nil(t, schedule.ActiveSessionID, "disablement must release the legacy scheduler reservation")
+				var status string
+				err = pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID).Scan(&status)
+				require.NoError(t, err, "load the legacy request after settlement")
+				require.Equal(t, "failed", status, "disablement must terminally settle the legacy request")
+			} else if tt.receipt {
+				if tt.recorded {
+					require.Equal(t, int64(77), pub.lookups[0].ExpectedReviewID, "verify the exact locally recorded provider receipt")
+				}
+				require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "settle the pre-staging receipt as verified historical work")
+				require.Nil(t, submission.GitHubReviewID, "a historical marker cannot prove the new decision")
+				historical, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "load the historical outcome")
+				require.Nil(t, historical.Decision, "do not assign a recomputed verdict to historical work")
+				require.Equal(t, &pub.result.URL, historical.GitHubReviewURL, "keep the verified historical review link")
+				require.Equal(t, &pub.result.ProviderBody, historical.FinalReviewBody, "retain the verified provider body for a future rolling rollback")
+				require.True(t, isHistoricalCodeReviewPublication(historical), "status sync must treat the historical body as read-only")
+				_, err = f.stores.CodeReviews.GetLatestCompletedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
+				require.ErrorIs(t, err, pgx.ErrNoRows, "historical receipts must not be reused as completed verdicts")
+				rolling, err := f.stores.CodeReviews.GetLatestSubmittedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
+				require.NoError(t, err, "later review publication must preserve rolling review provenance")
+				require.Equal(t, historical.FinalReviewBody, rolling.FinalReviewBody, "future summary repair must restore the verified historical body")
+				require.Contains(t, codeReviewStatusCommentBody(historical, nil, "", "", false), "[View GitHub review]("+pub.result.URL+")", "status should link to the verified historical review")
+			} else {
+				require.NoError(t, err, "the enabled review can publish its staged verdict")
+				require.NotNil(t, submission.GitHubReviewID, "a completed publication has a receipt")
+			}
 		})
 	}
 }

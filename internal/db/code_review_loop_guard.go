@@ -45,7 +45,7 @@ func stopFullReviewFallbackLoop(ctx context.Context, tx pgx.Tx, a models.CodeRev
    s.revision_context->'request_context'->>'source' AS source,1 AS depth,ARRAY[a.id] AS path
  FROM code_review_revision_assessments a JOIN sessions s ON s.org_id=a.org_id AND s.id=a.session_id
  WHERE a.org_id=$1 AND a.id=$2 AND a.pull_request_id=$3 AND a.review_scope='full'
- AND a.status IN ('failed','superseded') AND a.failure_detail LIKE 'full_review:%'
+ AND a.status IN ('failed','superseded') AND a.failure_detail LIKE 'full_review:%' AND a.failure_detail<>ALL($5)
  AND a.publication_state IN ('not_started','reserved') AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
  UNION ALL
  SELECT a.id,a.previous_assessment_id,a.session_id,a.head_sha,a.base_sha,a.base_ref,a.code_digest,a.contract_digest,a.intent_digest,
@@ -54,11 +54,11 @@ func stopFullReviewFallbackLoop(ctx context.Context, tx pgx.Tx, a models.CodeRev
  JOIN sessions s ON s.org_id=a.org_id AND s.id=a.session_id
  WHERE c.depth<$4 AND c.source='assessment_fallback' AND NOT a.id=ANY(c.path)
  AND a.review_scope='full' AND a.status IN ('failed','superseded')
- AND (a.failure_detail LIKE 'full_review_queued:%' OR a.failure_detail LIKE 'full_review:%')
+ AND (a.failure_detail LIKE 'full_review_queued:%' OR a.failure_detail LIKE 'full_review:%') AND a.failure_detail<>ALL($5)
  AND a.head_sha=c.head_sha AND a.base_sha=c.base_sha AND a.base_ref=c.base_ref
  AND a.code_digest=c.code_digest AND a.contract_digest=c.contract_digest AND a.intent_digest=c.intent_digest
  AND a.publication_state IN ('not_started','reserved') AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
- ) SELECT session_id FROM attempts ORDER BY depth`, a.OrgID, a.ID, a.PullRequestID, limit)
+ ) SELECT session_id FROM attempts ORDER BY depth`, a.OrgID, a.ID, a.PullRequestID, limit, fullReviewRetirementDetails)
 	if err != nil {
 		return false, err
 	}

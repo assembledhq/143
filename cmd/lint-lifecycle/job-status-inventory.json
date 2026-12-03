@@ -423,6 +423,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_publication_recovery.go:CodeReviewAssessmentStore.CheckFinalApprovalRepairLease:sql:1",
+      "source_sha256": "c484581571047047a7aa81c7c36167eaf9e9b274c2b53f2906511d3c10b50c37",
+      "classification": "lease-owned",
+      "action_0a": "Require the exact tenant, running controller job, matching lock token and an unexpired lease immediately before a final publication repair.",
+      "reason": "The caller holds the PR publication lock and the job row. A stale lease cannot claim a corrective GitHub write.",
+      "evidence": [
+        "internal/db/code_review_publication_recovery.go:91",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_recheck_dispatch.go:CodeReviewRecheckStore.Claim:sql:1",
       "source_sha256": "dfa060535504635dc34dcef0de07fc44c1fc581976faffd0164dd596490eab3f",
       "classification": "lease-owned",
@@ -556,7 +567,7 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.RepairMissingWakes:sql:2",
-      "source_sha256": "7362f8cc9e5805201be211e688c7c2bd9ae3172e8dafdd757619fc2d17e88613",
+      "source_sha256": "67f487177feea50f789ce261d656436ce714536db5113e4188f9791a1a22e7fd",
       "classification": "unrelated-domain",
       "action_0a": "Retain pending/running for this exact automation wake or code-review schedule/recheck controller dedupe key. These controllers cannot enter first-release awaiting_start_control; a parked child input is discovered separately by canonical session/thread control ownership. Do not widen this controller-only status set or use its absence to infer child-input drain.",
       "reason": "The jobs predicate selects a non-parkable wake/controller job, not an admitted session input.",
@@ -567,10 +578,10 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.RepairMissingWakes:sql:3",
-      "source_sha256": "c8da83008835b59d29e9f5d0dc7f588def62fa6cda5f5ca4bd15ac1ccb0080b5",
+      "source_sha256": "10c9df769205772a0cd2f2d0d7f37be5bbcbaaac70872de114f328082f6898a0",
       "classification": "nonterminal-consumer",
       "action_0a": "The j.status session-scoped no-active-work clause must include exact current parked input controls before reissuing full-review work. Keep active.status pending/running for the exact original full-review controller dedupe key, which is non-parkable first release. Preserve assessment publication uncertainty, PR ownership and physical drain; stale parked intent closes through SupersedeUnlaunchedIntentInTx rather than disappearing from this query.",
-      "reason": "This one SQL block has two different jobs roles: parkable child input drain and non-parkable controller dedupe.",
+      "reason": "This one SQL block has two different jobs roles: parkable child input drain and non-parkable controller dedupe. Re-enqueue an overdue full review while it can still verify its receipt, preserving the proof that formal approval has not been sent.",
       "evidence": [
         "internal/db/code_review_scheduling.go:275",
         "active . status in ( 'pending' , 'running' )",
@@ -598,6 +609,17 @@
       "evidence": [
         "internal/db/code_review_scheduling.go:316",
         "j . status in ( 'succeeded' , 'failed' , 'cancelled' , 'dead_letter' )"
+      ]
+    },
+    {
+      "id": "internal/db/code_review_scheduling.go:CodeReviewStore.HasQueuedReplacement:sql:1",
+      "source_sha256": "29457128c520ea24308ebb48fb5928659ff34812caa1fa44a59a5b174ca4ba51",
+      "classification": "observation",
+      "action_0a": "Show pending replacement work only for the exact source session and pull request. A status comment does not own the starter or change its state.",
+      "reason": "A pending or running reassessment starter can confirm a replacement before it has a session ID.",
+      "evidence": [
+        "internal/db/code_review_scheduling.go:94",
+        "status in ( 'pending' , 'running' )"
       ]
     },
     {

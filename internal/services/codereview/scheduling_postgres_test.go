@@ -113,6 +113,8 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 		name string
 		run  func(*testing.T, *pgxpool.Pool, uuid.UUID, uuid.UUID, uuid.UUID, *schedulingSnapshotFixture)
 	}{
+		{"repository policy is selected at intake and dispatch", testRepositoryPolicySchedule},
+		{"policy change keeps new same-head review requests pending", testSchedulingJoinAfterPolicyChange},
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
@@ -213,13 +215,19 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 			testRecheckCaptureClockFences(t, p, org, repo, pr, snapshot, "success newer request")
 		}},
 		{"unsent evidence refresh admits another evidence turn", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
-			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, false)
+			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, false, "")
 		}},
 		{"uncertain evidence publication cannot refresh", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
-			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, true, false)
+			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, true, false, "")
 		}},
 		{"intent drift refresh reassesses evidence", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
-			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, true)
+			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, true, "")
+		}},
+		{"repository disabled during evidence replacement capture", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, false, "capture")
+		}},
+		{"repository disabled before pending evidence replacement wake", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testRefreshUnsentEvidenceAssessment(t, p, org, repo, pr, snapshot, false, false, "wake")
 		}},
 		{"equivalent automatic event joins active review", testSchedulingEquivalentAutomaticJoin},
 		{"title drift webhook", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
@@ -453,6 +461,127 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 			tt.run(t, pool, org, repo, pr, snapshot)
 		})
 	}
+}
+
+func testRepositoryPolicySchedule(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	store := db.NewCodeReviewStore(pool)
+	defaults := models.DefaultCodeReviewPolicyConfig()
+	defaults.Enabled = false
+	parent, err := store.SavePolicy(ctx, org, defaults, nil)
+	require.NoError(t, err, "save disabled organization default")
+	enabled, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: parent.Version},
+		Set:              map[string]json.RawMessage{"enabled": json.RawMessage("true")},
+	}, nil, nil)
+	require.NoError(t, err, "enable reviews for this repository alone")
+	service := NewService(store, store, db.NewSessionStore(pool), db.NewJobStore(pool), zerolog.Nop(), Config{})
+	service.SetScheduling(db.NewCodeReviewScheduleStore(pool), snapshot)
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_pr_state(org_id,repository_id,pull_request_id,state) VALUES($1,$2,$3,'idle')`, org, repo, pr)
+	require.NoError(t, err, "mark the pull request as previously monitored")
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow}
+	result, err := service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "repository enablement admits the request")
+	require.Equal(t, models.CodeReviewRequestQueued, result.Disposition, "a request for the enabled repository should queue")
+	atWake, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: enabled.Revision, Set: map[string]json.RawMessage{"review_instructions": json.RawMessage(`"Inspect accessibility"`)},
+	}, nil, nil)
+	require.NoError(t, err, "save a new policy between intake and wake")
+	var wakeID uuid.UUID
+	lease := uuid.New()
+	err = pool.QueryRow(ctx, `UPDATE jobs SET status='running',lock_token=$3,lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND job_type=$2 AND status='pending' RETURNING id`, org, models.JobTypeReconcileCodeReviewSchedule, lease).Scan(&wakeID)
+	require.NoError(t, err, "claim the queued wake")
+	require.NoError(t, service.ReconcileSchedule(jobctx.WithLockToken(jobctx.WithJobID(ctx, wakeID), lease), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}), "dispatch the repository's review")
+	m, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the admitted review")
+	require.Equal(t, atWake.EffectivePolicyID, &m.PolicyID, "the review should pin the repository revision selected at dispatch")
+	requester := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
+	require.NoError(t, err, "seed the reviewer making a dashboard request")
+	join := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	joined, err := service.RequestScheduledReview(ctx, join)
+	require.NoError(t, err, "an enabled repository accepts a new request for the active review")
+	require.Equal(t, models.CodeReviewRequestJoined, joined.Disposition, "the request must join the existing session")
+	_, err = store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: atWake.Revision, Reset: true}, nil, nil)
+	require.NoError(t, err, "resume inheritance from the disabled organization")
+	replay, err := service.RequestScheduledReview(ctx, join)
+	require.NoError(t, err, "retrying the accepted request returns its recorded disposition after disablement")
+	require.Equal(t, joined.SessionID, replay.SessionID, "the original receipt must identify the same active session")
+	require.Equal(t, joined.Disposition, replay.Disposition, "the original request remains joined")
+	join.RequestID = uuid.New()
+	_, err = service.RequestScheduledReview(ctx, join)
+	require.ErrorIs(t, err, ErrReviewIneligible, "a distinct request cannot join after the repository disables reviews")
+	var recorded bool
+	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_requests WHERE org_id=$1 AND source_kind='ui' AND source_identity=$2)`, org, join.RequestID.String()).Scan(&recorded)
+	require.NoError(t, err, "read the rejected request identity")
+	require.False(t, recorded, "a rejected request should leave no durable join")
+	// Consume the job inspected by this test so it releases its physical startup
+	// budget before the next tenant's lifecycle scenario.
+	var queued RunCodeReviewJobPayload
+	err = pool.QueryRow(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type='run_code_review'
+		AND payload->>'session_id'=$2 RETURNING payload`, org, m.SessionID.String()).Scan(&queued)
+	require.NoError(t, err, "read the dispatched repository review job")
+	require.Equal(t, m.PolicyID, queued.PolicyID, "job and session must reference the same policy")
+	require.Equal(t, atWake.EffectivePolicyVersion, &queued.PolicyVersion, "job must retain the version selected at dispatch")
+	pinned, err := store.GetPolicyByID(ctx, org, m.PolicyID)
+	require.NoError(t, err, "retrieve the immutable policy for the historical review")
+	require.Equal(t, "Inspect accessibility", pinned.Config().ReviewInstructions, "reset must preserve the admitted review's instructions")
+}
+
+func testSchedulingJoinAfterPolicyChange(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	service, claim, originalID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	original, err := store.MarkRunning(ctx, org, originalID)
+	require.NoError(t, err, "start the original session on the unchanged head")
+	requester := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
+	require.NoError(t, err, "create the dashboard requester")
+	earlier := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	joined, err := service.RequestScheduledReview(ctx, earlier)
+	require.NoError(t, err, "accept an equivalent request before the edit")
+	require.Equal(t, &originalID, joined.SessionID, "the earlier request belongs to the original policy session")
+
+	revised, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: 1},
+		Set:              map[string]json.RawMessage{"review_instructions": json.RawMessage(`"Check accessibility."`)},
+	}, nil, nil)
+	require.NoError(t, err, "commit an enabled repository revision before the original publication settles")
+	later := earlier
+	later.RequestID = uuid.New()
+	for range 2 {
+		queued, err := service.RequestScheduledReview(ctx, later)
+		require.NoError(t, err, "accept and replay a distinct same-head request after the edit")
+		require.Equal(t, models.CodeReviewRequestQueued, queued.Disposition, "the new request stays queued until a matching session exists")
+		require.Nil(t, queued.SessionID, "the superseded policy cannot satisfy the new request")
+	}
+	service.cfg.TeamSlugs = []string{"reviewers"}
+	delivery := ReviewRequestedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, GitHubRepo: "test/repo", GitHubPRNumber: snapshot.snapshot.Number,
+		HeadSHA: original.HeadSHA, BaseSHA: original.BaseSHA, RequestedTeam: "reviewers", DeliveryID: uuid.NewString()}
+	intake, err := service.HandleReviewRequested(ctx, delivery)
+	require.NoError(t, err, "hydrate a reviewer-picker delivery while the old policy session remains active")
+	require.Equal(t, ReviewRequestedResult{Processed: true, Deferred: true}, intake, "GitHub intake must keep both pending requests off the old session")
+
+	completeSchedulingTeamReview(t, pool, org, originalID)
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}), "dispatch the still-pending requests after the original controller drains")
+	next, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the replacement session")
+	require.NotEqual(t, originalID, next.SessionID, "new requests receive a distinct session on the same commit")
+	require.Equal(t, original.HeadSHA, next.HeadSHA, "new and old sessions cover the same commit")
+	require.Equal(t, revised.EffectivePolicyID, &next.PolicyID, "the new session pins the current repository policy")
+	completeSchedulingTeamReview(t, pool, org, next.SessionID)
+	replay, err := service.RequestScheduledReview(ctx, earlier)
+	require.NoError(t, err, "replay the earlier request after both reviews complete")
+	require.Equal(t, &originalID, replay.SessionID, "old completion retains the original request identity")
+	require.Equal(t, models.CodeReviewRequestReused, replay.Disposition, "the earlier joined request is satisfied by its original review")
+	replay, err = service.RequestScheduledReview(ctx, later)
+	require.NoError(t, err, "replay the later dashboard request after completion")
+	require.Equal(t, &next.SessionID, replay.SessionID, "the dashboard request resolves to the new session")
+	require.Equal(t, models.CodeReviewRequestReused, replay.Disposition, "current-policy review satisfies the later request")
+	intake, err = service.HandleReviewRequested(ctx, delivery)
+	require.NoError(t, err, "redeliver the same reviewer-picker request after completion")
+	require.Equal(t, ReviewRequestedResult{Processed: true, Reused: true, SessionID: next.SessionID}, intake, "the GitHub delivery retains its completed new-policy session")
 }
 
 type assessmentAdmissionNoCapture struct{}

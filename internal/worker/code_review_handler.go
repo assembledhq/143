@@ -53,6 +53,7 @@ type runCodeReviewPayload struct {
 	TriggeringDisputeID     *uuid.UUID                          `json:"triggering_dispute_id,omitempty"`
 
 	RepositoryGuidance *models.CodeReviewRepositoryGuidance `json:"-"`
+	LegacyPublication  *legacyCodeReviewPublication         `json:"legacy_publication,omitempty"`
 }
 
 const codeReviewRawOutputInlineLimit = 32 * 1024
@@ -189,6 +190,12 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			}
 			return err
 		}
+		if job.LegacyPublication != nil {
+			err := resumeLegacyCodeReviewPublication(reviewLog.WithContext(ctx), stores, services, logger, job)
+			if !errors.Is(err, errLegacyPublicationRevalidate) {
+				return err
+			}
+		}
 		metadata, err := stores.CodeReviews.MarkRunning(ctx, job.OrgID, job.SessionID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -233,9 +240,15 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			}
 			return fmt.Errorf("mark code review running: %w", err)
 		}
+		if job.LegacyPublication == nil && metadata.GitHubReviewID != nil {
+			return recoverHistoricalCodeReviewReceipt(ctx, stores, services, logger, job, metadata)
+		}
 		policy, err := stores.CodeReviews.GetPolicyByID(ctx, job.OrgID, job.PolicyID)
 		if err != nil {
 			return fmt.Errorf("load captured code review policy: %w", err)
+		}
+		if policy.RepositoryID != nil && *policy.RepositoryID != job.RepositoryID {
+			return errors.New("captured code review policy belongs to another repository")
 		}
 		pr, err := stores.PullRequests.GetByID(ctx, job.OrgID, job.PullRequestID)
 		if err != nil {
@@ -310,6 +323,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			if errors.Is(err, errCodeReviewSchedulingSuperseded) {
 				return nil
 			}
+			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+				return retireIneligibleFullReview(reviewLog.WithContext(ctx), stores, services, job, nil, fullAssessmentRetirementReason(err, ""))
+			}
 			var changed *fullAssessmentQueuedIdentityChanged
 			if errors.As(err, &changed) && capturedAssessment != nil {
 				// Cancellation can arrive during the network capture. Retain the
@@ -377,7 +393,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			provisionalBody := models.BuildCodeReviewProvisionalBody(models.CodeReviewFinalReviewInput{
 				RiskReasons:          stableRisk.ReasonDetails,
 				SessionURL:           codeReviewSessionURL(services.FrontendURL, job.SessionID),
-				PolicySettingsURL:    codeReviewPolicySettingsURL(services.FrontendURL),
+				PolicySettingsURL:    codeReviewPolicySettingsURL(services.FrontendURL, job.RepositoryID),
 				SizeLimitOverrideURL: codeReviewSizeLimitOverrideURL(policy.Config(), codeReviewAvailableReviewNowURL(services, job.SessionID)),
 				HeadSHA:              job.HeadSHA,
 				AssessedAt:           time.Now().UTC(),
@@ -550,7 +566,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			Policy:                policy.Config(),
 			Job:                   job,
 			SessionURL:            codeReviewSessionURL(services.FrontendURL, job.SessionID),
-			PolicySettingsURL:     codeReviewPolicySettingsURL(services.FrontendURL),
+			PolicySettingsURL:     codeReviewPolicySettingsURL(services.FrontendURL, job.RepositoryID),
 			EvidenceRecheckURL:    evidenceRecheckURL,
 			ReviewNowURL:          codeReviewAvailableReviewNowURL(services, job.SessionID),
 			PullRequest:           pr,
@@ -586,7 +602,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			// lock below. Local-only completion still needs its own final check.
 			if err := verifyFullAssessmentWithoutPublisher(ctx, services, job, *assessment); err != nil {
 				if errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) {
-					if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, *assessment); recoveryErr != nil {
+					if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, job, *assessment, err); recoveryErr != nil {
 						return recoveryErr
 					}
 					return nil
@@ -600,8 +616,19 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if _, err := stores.CodeReviews.SetOperationalPhase(ctx, job.OrgID, job.SessionID, models.CodeReviewPhasePublishing); err != nil {
 			return fmt.Errorf("set code review publishing phase: %w", err)
 		}
+		var additions, deletions *int
+		if changedFilesAvailable {
+			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
+			additions = &additionCount
+			deletions = &deletionCount
+		}
+		completion := db.CompleteCodeReviewParams{
+			SessionID: job.SessionID, Decision: decision.Decision, Acceptable: decision.Acceptable,
+			FinalReviewBody: body, Additions: additions, Deletions: deletions,
+			RiskReasonDetails: decision.RiskReasonDetails, SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+		}
 		publicationStage := observability.BeginStage(true, reviewLog, "github_publication")
-		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, &completion)
 		publicationStage.End(codeReviewStageOutcome(ctx, err))
 		if err != nil {
 			if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -609,29 +636,11 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			}
 			return err
 		}
-		finalReviewBody := body
-		if strings.TrimSpace(submission.FinalReviewBody) != "" {
-			finalReviewBody = submission.FinalReviewBody
+		if job.LegacyPublication != nil {
+			completion = job.LegacyPublication.Completion
 		}
-		var additions, deletions *int
-		if changedFilesAvailable {
-			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
-			additions = &additionCount
-			deletions = &deletionCount
-		}
+		setCodeReviewCompletionReceipt(&completion, submission)
 		removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-		completion := db.CompleteCodeReviewParams{
-			SessionID:                job.SessionID,
-			Decision:                 decision.Decision,
-			Acceptable:               decision.Acceptable,
-			GitHubReviewID:           submission.GitHubReviewID,
-			GitHubReviewURL:          submission.GitHubReviewURL,
-			FinalReviewBody:          finalReviewBody,
-			Additions:                additions,
-			Deletions:                deletions,
-			RiskReasonDetails:        decision.RiskReasonDetails,
-			SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-		}
 		completionStage := observability.BeginStage(true, reviewLog, "review_completion_persist")
 		var completionErr error
 		if assessment != nil {
@@ -1069,7 +1078,7 @@ func prepareCodeReviewPreflight(ctx context.Context, stores *Stores, services *S
 	}
 	assessment, captured, err := prepareFullAssessment(ctx, stores, services, job, metadata)
 	if err != nil {
-		if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+		if errors.Is(err, codereviewsvc.ErrReviewIneligible) && !errors.Is(err, codereviewsvc.ErrAssessmentPolicyDisabled) {
 			// Capture deliberately avoids closed-PR lifecycle cleanup because it
 			// also runs under the publication lock. Preserve the ordinary startup
 			// sync's self-healing transition when this capture is ineligible.
@@ -1223,21 +1232,29 @@ type codeReviewCapturedIdentityReplacement interface {
 }
 
 func supersedeCodeReviewForCapturedIdentity(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, captured codereviewsvc.AssessmentInputCaptureResult, changed *fullAssessmentQueuedIdentityChanged) error {
-	if services == nil || services.CodeReviewLifecycle == nil {
-		return fmt.Errorf("queue captured-identity replacement: lifecycle service unavailable")
+	pr, snapshot := captured.PullRequest, captured.Snapshot
+	return supersedeCodeReviewAfterReplacement(ctx, stores, services, logger, job, metadata, pr, codereviewsvc.ReviewChangedInput{
+		GitHubRepo: pr.GitHubRepo, GitHubPRNumber: snapshot.Number, GitHubPRURL: snapshot.HTMLURL,
+		PullRequestTitle: snapshot.Title, PullRequestAuthor: snapshot.AuthorLogin, BaseSHA: snapshot.BaseSHA, HeadSHA: snapshot.HeadSHA,
+		FromFork: snapshot.FromFork,
+	}, changed.Fields, changed.Error())
+}
+
+func supersedeCodeReviewAfterReplacement(
+	ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload,
+	metadata models.CodeReviewSessionMetadata, pr models.PullRequest, input codereviewsvc.ReviewChangedInput, changedFields []string, reason string,
+) error {
+	if services == nil {
+		return capturedIdentityHandoffRetry(errors.New("recovery scheduler unavailable"))
 	}
 	replacement, ok := services.CodeReviewLifecycle.(codeReviewCapturedIdentityReplacement)
 	if !ok {
-		return fmt.Errorf("queue captured-identity replacement: recovery scheduler unavailable")
+		return capturedIdentityHandoffRetry(errors.New("recovery scheduler unavailable"))
 	}
-	pr, snapshot := captured.PullRequest, captured.Snapshot
-	queued, err := replacement.QueueCapturedIdentityReplacement(ctx, codereviewsvc.ReviewChangedInput{
-		OrgID: job.OrgID, RepositoryID: job.RepositoryID, PullRequestID: job.PullRequestID, PriorSessionID: job.SessionID,
-		GitHubRepo: pr.GitHubRepo, GitHubPRNumber: snapshot.Number, GitHubPRURL: snapshot.HTMLURL,
-		PullRequestTitle: snapshot.Title, PullRequestAuthor: snapshot.AuthorLogin, BaseSHA: snapshot.BaseSHA, HeadSHA: snapshot.HeadSHA,
-		FromFork: snapshot.FromFork, RequestedReviewerLogin: job.RequestedReviewerLogin, RequestedTeamSlug: job.RequestedTeamSlug,
-		RequestContext: job.RequestContext, TriggerSource: metadata.TriggerSource, TriggeringDisputeID: job.TriggeringDisputeID,
-	})
+	input.OrgID, input.RepositoryID, input.PullRequestID, input.PriorSessionID = job.OrgID, job.RepositoryID, job.PullRequestID, job.SessionID
+	input.RequestedReviewerLogin, input.RequestedTeamSlug = job.RequestedReviewerLogin, job.RequestedTeamSlug
+	input.RequestContext, input.TriggerSource, input.TriggeringDisputeID = job.RequestContext, metadata.TriggerSource, job.TriggeringDisputeID
+	queued, err := replacement.QueueCapturedIdentityReplacement(ctx, input)
 	if err != nil {
 		// The obsolete controller still owns recovery until intent is durable.
 		// Queue/provider outages must not exhaust its ordinary attempt budget
@@ -1245,7 +1262,7 @@ func supersedeCodeReviewForCapturedIdentity(ctx context.Context, stores *Stores,
 		return capturedIdentityHandoffRetry(err)
 	}
 	if !queued.Processed {
-		return fmt.Errorf("captured-identity replacement was not durably accepted: %s", queued.IgnoredReason)
+		return capturedIdentityHandoffRetry(fmt.Errorf("replacement was not durably accepted: %s", queued.IgnoredReason))
 	}
 	if queued.IgnoredReason == "source_review_retired" {
 		source, err := stores.CodeReviews.GetBySessionID(ctx, job.OrgID, job.SessionID)
@@ -1261,12 +1278,12 @@ func supersedeCodeReviewForCapturedIdentity(ctx context.Context, stores *Stores,
 	if cancelled, err := stopCodeReviewIfParentSessionCancelled(ctx, stores, services, logger, job, pr); cancelled || err != nil {
 		return err
 	}
-	if _, err := stores.CodeReviews.MarkActiveReviewStale(ctx, job.OrgID, job.SessionID, changed.Error()); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := stores.CodeReviews.MarkActiveReviewStale(ctx, job.OrgID, job.SessionID, reason); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return capturedIdentityHandoffRetry(fmt.Errorf("retire superseded captured-identity review: %w", err))
 	}
 	reconcileCodeReviewSessionStale(ctx, stores, logger, job)
 	enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
-	logger.Info().Str("session_id", job.SessionID.String()).Strs("changed_fields", changed.Fields).
+	logger.Info().Str("session_id", job.SessionID.String()).Strs("changed_fields", changedFields).
 		Bool("replacement_reused", queued.Reused).Msg("superseded queued code review after source identity changed")
 	return nil
 }
@@ -3922,7 +3939,7 @@ func codeReviewStableFailureReviewBody(services *Services, job runCodeReviewPayl
 		Acceptable:           decision.Acceptable,
 		RiskReasons:          decision.RiskReasonDetails,
 		SessionURL:           codeReviewSessionURL(services.FrontendURL, job.SessionID),
-		PolicySettingsURL:    codeReviewPolicySettingsURL(services.FrontendURL),
+		PolicySettingsURL:    codeReviewPolicySettingsURL(services.FrontendURL, job.RepositoryID),
 		ReviewNowURL:         codeReviewAvailableReviewNowURL(services, job.SessionID),
 		SizeLimitOverrideURL: codeReviewSizeLimitOverrideURL(policy, codeReviewAvailableReviewNowURL(services, job.SessionID)),
 		OverriddenSizeLimits: decision.OverriddenSizeLimits,
@@ -3976,7 +3993,7 @@ func completeCodeReviewAfterStableDeterministicFailure(
 		}
 		if err := verifyFullAssessmentWithoutPublisher(ctx, services, job, *assessment); err != nil {
 			if errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) {
-				if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, *assessment); recoveryErr != nil {
+				if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, job, *assessment, err); recoveryErr != nil {
 					return recoveryErr
 				}
 				return nil
@@ -3984,8 +4001,14 @@ func completeCodeReviewAfterStableDeterministicFailure(
 			return fmt.Errorf("refresh early-stop assessment before publication: %w", err)
 		}
 	}
+	additions, deletions := codeReviewLineChanges(changedFiles)
+	completion := db.CompleteCodeReviewParams{
+		SessionID: job.SessionID, Decision: decision.Decision, Acceptable: decision.Acceptable,
+		FinalReviewBody: body, Additions: &additions, Deletions: &deletions,
+		RiskReasonDetails: decision.RiskReasonDetails, SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+	}
 	publicationStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "github_publication")
-	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, &completion)
 	publicationStage.End(codeReviewStageOutcome(ctx, err))
 	if err != nil {
 		if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -3993,24 +4016,11 @@ func completeCodeReviewAfterStableDeterministicFailure(
 		}
 		return err
 	}
-	finalReviewBody := body
-	if strings.TrimSpace(submission.FinalReviewBody) != "" {
-		finalReviewBody = submission.FinalReviewBody
+	if job.LegacyPublication != nil {
+		completion = job.LegacyPublication.Completion
 	}
-	additions, deletions := codeReviewLineChanges(changedFiles)
+	setCodeReviewCompletionReceipt(&completion, submission)
 	removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-	completion := db.CompleteCodeReviewParams{
-		SessionID:                job.SessionID,
-		Decision:                 decision.Decision,
-		Acceptable:               decision.Acceptable,
-		GitHubReviewID:           submission.GitHubReviewID,
-		GitHubReviewURL:          submission.GitHubReviewURL,
-		FinalReviewBody:          finalReviewBody,
-		Additions:                &additions,
-		Deletions:                &deletions,
-		RiskReasonDetails:        decision.RiskReasonDetails,
-		SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-	}
 	completionStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "review_completion_persist")
 	var completionErr error
 	if assessment != nil {
@@ -4192,12 +4202,12 @@ func codeReviewSessionURL(frontendURL string, sessionID uuid.UUID) string {
 	return base + "/sessions/" + sessionID.String()
 }
 
-func codeReviewPolicySettingsURL(frontendURL string) string {
+func codeReviewPolicySettingsURL(frontendURL string, repositoryID uuid.UUID) string {
 	base := strings.TrimRight(strings.TrimSpace(frontendURL), "/")
-	if base == "" {
+	if base == "" || repositoryID == uuid.Nil {
 		return ""
 	}
-	return base + "/code-reviews?tab=policy"
+	return base + "/code-reviews?tab=policy&policy_repository_id=" + repositoryID.String()
 }
 
 // A fresh capture already contains the exact reviewed diff. Resumed and legacy
@@ -5214,11 +5224,7 @@ func codeReviewRecommendedHumanReviewers(reasons []models.CodeReviewRiskReason) 
 	return out
 }
 
-func submitCodeReviewToGitHub(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile) (codeReviewSubmission, bool, error) {
-	return submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, nil, nil, false)
-}
-
-func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), onSubmitError func(context.Context, error) error, requirePublicationReceipt bool) (codeReviewSubmission, bool, error) {
+func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, publish func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), requirePublicationReceipt bool) (codeReviewSubmission, bool, error) {
 	if services == nil || services.CodeReviews == nil {
 		return codeReviewSubmission{}, false, nil
 	}
@@ -5280,27 +5286,21 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 		RequirePublicationReceipt: requirePublicationReceipt,
 	}
 	var result codereviewsvc.SubmitReviewResult
-	var reconciled bool
+	var reconciled, historical bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
-		if preSubmit != nil {
-			var preSubmitErr error
-			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, submitRequest)
-			if preSubmitErr != nil {
-				return preSubmitErr
-			}
-			if reconciled {
-				return nil
-			}
-		}
 		var submitErr error
-		result, submitErr = services.CodeReviews.SubmitReview(lockCtx, submitRequest)
-		if submitErr != nil && onSubmitError != nil {
-			return onSubmitError(lockCtx, submitErr)
+		result, reconciled, submitErr = publish(lockCtx, tx, submitRequest)
+		if errors.Is(submitErr, errLegacyHistoricalPublicationRecorded) {
+			historical = true
+			return nil
 		}
 		return submitErr
 	})
 	if err != nil {
 		return codeReviewSubmission{}, false, classifyGitHubJobError(fmt.Errorf("submit code review to GitHub: %w", err), job.SessionID.String())
+	}
+	if historical {
+		return codeReviewSubmission{}, false, errLegacyHistoricalPublicationRecorded
 	}
 	finalReviewBody := strings.TrimSpace(result.Body)
 	if finalReviewBody == "" {

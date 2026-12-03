@@ -219,7 +219,7 @@ func (s *Service) RequestScheduledReview(ctx context.Context, req ScheduleReques
 	}
 	state, err = s.GetSchedule(ctx, req.OrgID, req.PullRequestID)
 	disposition := models.CodeReviewRequestQueued
-	if result.Reused {
+	if result.Reused && result.SessionID != uuid.Nil {
 		disposition = models.CodeReviewRequestJoined
 	}
 	if result.Reused && !result.Deferred {
@@ -320,6 +320,36 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 	result := ReviewRequestedResult{Processed: true, Deferred: true}
 	err := s.scheduling.store.WithLockedPR(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
 		scoped := s.transactionalService(tx)
+		var pending scheduledReviewIntent
+		if state.PendingInput != nil {
+			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
+				return err
+			}
+		}
+		// Prune retired fallback authority before it can force a generation,
+		// revoke another controller or overwrite a new explicit request.
+		if pending.Input.RequestContext != nil && pending.Input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, pending.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				pending = scheduledReviewIntent{}
+				if !input.ExplicitRequest && input.ChangeReason == "" && input.HeadSHA == "" && input.ChangeKey == "" {
+					return nil // wake that was hydrating only the retired intent
+				}
+			}
+		}
+		if input.RequestContext != nil && input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				result = ReviewRequestedResult{Processed: true, Reused: true, IgnoredReason: "source_review_retired"}
+				return nil
+			}
+		}
 		// Legacy full-review joins have no assessment link. Settle them before
 		// replay or generation advancement can retarget their recorded session.
 		if err := db.SettleCompletedFullReviewJoins(ctx, tx, input.OrgID, input.PullRequestID); err != nil {
@@ -446,12 +476,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		}
 		if latestErr == nil {
 			if err := adoptLegacyScheduledSession(ctx, tx, state, latest, snapshot.BaseRef, now); err != nil {
-				return err
-			}
-		}
-		var pending scheduledReviewIntent
-		if state.PendingInput != nil {
-			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
 				return err
 			}
 		}
@@ -583,10 +607,19 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			}
 			force = force || string(before) != string(after)
 		}
+		// A replay already returned its recorded disposition. Joining an active
+		// session is a new admission and must use today's repository policy.
+		policy, err := scoped.policies.ResolveRepositoryReviewPolicy(ctx, input.OrgID, state.RepositoryID)
+		if err != nil {
+			return err
+		}
+		if requesterID != nil && !policy.Config.Enabled {
+			return ErrReviewIneligible
+		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)
-		if !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
-			latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
-			(latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) &&
+		if policy.Config.Enabled && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
+			activeFull && policy.Policy != nil && latest.PolicyID == policy.Policy.ID &&
+			(state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
 			latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged {
 			active, err := db.HasActiveCodeReviewSession(ctx, tx, input.OrgID, input.PullRequestID, latest.SessionID, codeReviewJobEnqueueGracePeriod)
 			if err != nil {
@@ -661,13 +694,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			state.EligibleAt = nil
 			state.RetryAt = nil
 			return nil
-		}
-		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
-		if err != nil {
-			return err
-		}
-		if requesterID != nil && !policy.Config.Enabled {
-			return ErrReviewIneligible
 		}
 		approved, err := scoped.metadata.HasApprovedByPullRequest(ctx, input.OrgID, input.PullRequestID)
 		if err != nil {
@@ -925,6 +951,15 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		if err := json.Unmarshal(current.PendingInput, &intent); err != nil {
 			return err
 		}
+		if intent.Input.RequestContext != nil && intent.Input.RequestContext.Source == "assessment_fallback" {
+			discarded, err := db.DiscardRetiredFullReviewFallback(ctx, tx, current, intent.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if discarded {
+				return finish()
+			}
+		}
 		// Evidence admission owns these deliberately unhydrated intents. Its
 		// active/context wait must survive this full-review dispatch phase.
 		if intent.Mode == models.CodeReviewRecheck && !intent.Force {
@@ -949,7 +984,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 			return wait(now)
 		}
 		scoped := s.transactionalService(tx)
-		policy, err := scoped.policies.ResolvePolicy(ctx, wake.OrgID)
+		policy, err := scoped.policies.EnsureRepositoryReviewPolicy(ctx, wake.OrgID, current.RepositoryID)
 		if err != nil {
 			return err
 		}
@@ -998,7 +1033,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		if source == "" {
 			source = models.CodeReviewTriggerSourceAutoPolicy
 		}
-		opts := reviewStartOptions{triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
+		opts := reviewStartOptions{admissionPolicy: &policy, triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
 		submitted, err := scoped.metadata.GetLatestSubmittedByPullRequest(ctx, in.OrgID, in.PullRequestID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
