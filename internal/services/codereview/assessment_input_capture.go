@@ -19,6 +19,10 @@ import (
 
 var ErrAssessmentReuseUnavailable = errors.New("assessment inputs cannot establish reusable coverage")
 
+// ErrAssessmentPolicyDisabled identifies the local ineligibility check before
+// any GitHub work. Closed pull requests still require normal lifecycle sync.
+var ErrAssessmentPolicyDisabled = fmt.Errorf("repository review policy disabled: %w", ErrReviewIneligible)
+
 type AssessmentInputCaptureRequest struct {
 	Fresh                                                       bool
 	OrgID, RepositoryID, PullRequestID, SessionID, AssessmentID uuid.UUID
@@ -130,12 +134,12 @@ func (s *AssessmentInputCaptureService) CaptureAssessmentInputs(ctx context.Cont
 	metadata.AssessmentID = in.AssessmentID
 	metadata.PullRequestID = in.PullRequestID
 	ctx = telemetry.WithRequestMetadata(ctx, metadata)
-	resolved, err := s.policies.ResolvePolicy(ctx, in.OrgID)
+	resolved, err := s.policies.ResolveRepositoryReviewPolicy(ctx, in.OrgID, in.RepositoryID)
 	if err != nil {
 		return result, err
 	}
 	if resolved.Policy == nil || !resolved.Config.Enabled {
-		return result, ErrReviewIneligible
+		return result, ErrAssessmentPolicyDisabled
 	}
 	org, err := s.orgs.GetByID(ctx, in.OrgID)
 	if err != nil {

@@ -19,8 +19,8 @@ import (
 )
 
 type PolicyStore interface {
-	ResolvePolicy(ctx context.Context, orgID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
-	SavePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID) (models.CodeReviewPolicyRecord, error)
+	ResolveRepositoryReviewPolicy(ctx context.Context, orgID, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
+	EnsureRepositoryReviewPolicy(ctx context.Context, orgID, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
 }
 
 type MetadataStore interface {
@@ -251,6 +251,7 @@ type SyncReviewStatusCommentJobPayload struct {
 }
 
 type reviewStartOptions struct {
+	admissionPolicy         *models.CodeReviewResolvedPolicy
 	automaticRecovery       bool
 	triggerSource           models.CodeReviewTriggerSource
 	forceReassessment       bool
@@ -1025,17 +1026,17 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 		}
 	}
 
-	resolved, err := s.policies.ResolvePolicy(ctx, input.OrgID)
-	if err != nil {
-		return ReviewRequestedResult{}, fmt.Errorf("resolve code review policy: %w", err)
+	resolved := opts.admissionPolicy
+	if resolved == nil {
+		current, err := s.policies.EnsureRepositoryReviewPolicy(ctx, input.OrgID, input.RepositoryID)
+		if err != nil {
+			return ReviewRequestedResult{}, fmt.Errorf("resolve repository code review policy for admission: %w", err)
+		}
+		resolved = &current
 	}
 	policy := resolved.Policy
 	if policy == nil {
-		record, err := s.policies.SavePolicy(ctx, input.OrgID, resolved.Config, nil)
-		if err != nil {
-			return ReviewRequestedResult{}, fmt.Errorf("materialize default code review policy: %w", err)
-		}
-		policy = &record
+		return ReviewRequestedResult{}, errors.New("code review admission requires a persisted policy")
 	}
 	if !resolved.Config.Enabled {
 		return ReviewRequestedResult{IgnoredReason: "policy_disabled", TriggerSource: source}, nil

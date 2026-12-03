@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/assembledhq/143/internal/crypto"
 	"github.com/assembledhq/143/internal/db"
+	"github.com/assembledhq/143/internal/models"
 	"github.com/assembledhq/143/internal/services/packagecredentials"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,14 +52,14 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 		tc.name = "source revert " + tc.name
 		tc.source = true
 		if tc.name == "source revert different schema" {
-			tc.mutation = "UPDATE schema_migrations SET version=399"
+			tc.mutation = "UPDATE schema_migrations SET version=400"
 		}
 		tc.refusal = strings.ReplaceAll(tc.refusal, "392", "393")
 		if strings.Contains(tc.name, "dirty ledger") {
 			tc.refusal = "dirty migration ledger"
 		}
 		if tc.name == "source revert different schema" {
-			tc.refusal = "schema through 398 only"
+			tc.refusal = "schema through 399 only"
 		}
 		tests = append(tests, tc)
 	}
@@ -140,11 +142,66 @@ func seedInactiveRollbackCredential(t *testing.T, ctx context.Context, conn *pgx
 
 func TestInactiveBinaryRollbackRejectsUnreviewedSchema(t *testing.T) {
 	t.Parallel()
-	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398} {
+	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398, 399} {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			t.Parallel()
 			err := verifyInactiveBinaryRollback(context.Background(), "invalid://must-not-connect", schema)
 			require.EqualError(t, err, "inactive binary rollback supports only explicitly pinned schema 392 or 393", "unreviewed schema must be refused before connecting")
 		})
 	}
+}
+
+func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
+	t.Parallel()
+
+	migration, conn := newContentMigrationPostgres(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion-1), "install the actual predecessor schema 398")
+	requireCallerIntentMigrationLedger(t, ctx, migration, conn, repositoryPolicySchemaVersion-1, false)
+
+	org, integration, repo := uuid.New(), uuid.New(), uuid.New()
+	_, err := conn.Exec(ctx, `INSERT INTO organizations(id,name) VALUES($1,'Synthetic rollback tenant')`, org)
+	require.NoError(t, err, "seed fixture tenant")
+	_, err = conn.Exec(ctx, `INSERT INTO integrations(id,org_id,provider) VALUES($1,$2,'github')`, integration, org)
+	require.NoError(t, err, "seed fixture integration")
+	_, err = conn.Exec(ctx, `INSERT INTO repositories(id,org_id,integration_id,github_id,full_name,clone_url,installation_id)
+		VALUES($1,$2,$3,143,'synthetic/policy','https://example.invalid/policy.git',1)`, repo, org, integration)
+	require.NoError(t, err, "seed fixture repository")
+	legacy := uuid.New()
+	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(id,org_id,repository_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,review_instructions,automated_approval_policy)
+		VALUES($1,$2,$3,8,false,'comment_only','{}','{}','{}','Legacy guidance','Legacy approval guidance')`, legacy, org, repo)
+	require.NoError(t, err, "seed retained legacy repository history before schema 399")
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "upgrade the populated schema 398")
+	require.NoError(t, migration.Steps(-1), "the real migration runner may revert schema 399 before any modern revision")
+	requireCallerIntentMigrationLedger(t, ctx, migration, conn, repositoryPolicySchemaVersion-1, false)
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "reapply schema 399 with the real migration runner")
+
+	store := db.NewCodeReviewStore(conn)
+	retired, err := store.GetPolicyByID(ctx, org, legacy)
+	require.NoError(t, err, "read retained legacy row after both upgrades")
+	require.Equal(t, 8, retired.Version, "historical version must survive the schema round trip")
+	require.Nil(t, retired.RepositoryOverrides, "historical version must remain legacy")
+
+	policy, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		Set: map[string]json.RawMessage{"enabled": json.RawMessage("false")},
+	}, nil, nil)
+	require.NoError(t, err, "materialize an override under the expanded schema")
+	require.Equal(t, 9, policy.Revision.RepositoryVersion, "first modern edit should allocate above retained legacy history")
+	_, err = store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: policy.Revision, Reset: true,
+	}, nil, nil)
+	require.NoError(t, err, "retain the override and reset as inactive history")
+
+	rawURL := conn.Config().ConnString()
+	require.NoError(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "the policy-aware runtime must continue serving its retained history")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "expected clean migration 393", "the older binary procedure must refuse schema 399")
+	require.NoError(t, migration.Force(393), "simulate an inconsistent legacy ledger in the isolated fixture")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "retained repository review policy revisions", "a misleading legacy ledger must not bypass the history guard")
+	require.NoError(t, migration.Force(repositoryPolicySchemaVersion), "restore fixture ledger before executing the real guarded down")
+	require.ErrorContains(t, migration.Steps(-1), "repository code review revisions are durable", "real down command must refuse even if all repositories inherit again")
+	var count int
+	err = conn.QueryRow(ctx, `SELECT count(*) FROM code_review_policies WHERE org_id=$1 AND repository_overrides IS NOT NULL`, org).Scan(&count)
+	require.NoError(t, err, "guarded down should preserve the expanded schema and retained rows")
+	require.Equal(t, 2, count, "both the original edit and reset should remain intact")
 }

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +20,7 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
+		organizationPolicyScopeHints
 		Config          json.RawMessage                   `json:"config"`
 		ExpectedVersion *int                              `json:"expected_version"`
 		Source          models.CodeReviewPolicyEditSource `json:"source"`
@@ -27,9 +29,15 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "config and a nonnegative expected_version are required")
 		return
 	}
+	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
+		return
+	}
 	var supplied map[string]json.RawMessage
 	if err := json.Unmarshal(req.Config, &supplied); err != nil {
 		writeError(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "config must be an object")
+		return
+	}
+	if rejectRepositoryPolicyConfigScope(w, r, supplied) {
 		return
 	}
 	if _, present := supplied["scheduling_policy"]; present {
@@ -74,6 +82,9 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
+		if writePolicyInheritanceConflict(w, r, err) {
+			return
+		}
 		var validation *models.CodeReviewPolicyValidationError
 		if errors.As(err, &validation) {
 			writeErrorWithDetails(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "invalid policy", map[string]string{"field": validation.Field}, err)
@@ -83,7 +94,40 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, 200, models.SingleResponse[models.CodeReviewPolicyRecord]{Data: record})
-	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"source": req.Source, "version": record.Version})
+	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"scope": "organization", "source": req.Source, "version": record.Version, "changed_keys": record.ChangedKeys, "repository_versions": record.PropagatedRepositoryVersions})
 	id := record.ID.String()
 	emitUserAudit(h.audit, r, models.AuditActionCodeReviewPolicyUpdated, models.AuditResourceCodeReviewPolicy, &id, details)
+}
+
+// Preserve legacy decoding of unrelated fields while rejecting misplaced
+// repository settings at the organization endpoint.
+type organizationPolicyScopeHints struct {
+	RepositoryID       json.RawMessage `json:"repository_id"`
+	PolicyRepositoryID json.RawMessage `json:"policy_repository_id"`
+	Scope              json.RawMessage `json:"scope"`
+}
+
+func rejectRepositoryPolicyScope(w http.ResponseWriter, r *http.Request, hints organizationPolicyScopeHints) bool {
+	query := r.URL.Query()
+	nonNull := func(raw json.RawMessage) bool {
+		value := bytes.TrimSpace(raw)
+		return len(value) > 0 && !bytes.Equal(value, []byte("null"))
+	}
+	var bodyScope string
+	scopeHint := nonNull(hints.Scope) && (json.Unmarshal(hints.Scope, &bodyScope) != nil || bodyScope != "organization")
+	for _, scope := range query["scope"] {
+		scopeHint = scopeHint || scope != "organization"
+	}
+	if !nonNull(hints.RepositoryID) && !nonNull(hints.PolicyRepositoryID) && !scopeHint &&
+		!query.Has("repository_id") && !query.Has("policy_repository_id") {
+		return false
+	}
+	writeError(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "use the repository policy endpoint for repository scope")
+	return true
+}
+
+func rejectRepositoryPolicyConfigScope(w http.ResponseWriter, r *http.Request, supplied map[string]json.RawMessage) bool {
+	return rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{
+		RepositoryID: supplied["repository_id"], PolicyRepositoryID: supplied["policy_repository_id"], Scope: supplied["scope"],
+	})
 }

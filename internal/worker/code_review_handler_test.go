@@ -1634,7 +1634,7 @@ func TestCodeReviewPromptPolicyRouting(t *testing.T) {
 
 	empty := cfg
 	empty.ReviewInstructions = ""
-	require.NotContains(t, codeReviewReviewerPrompt(agentsvc.CodeReviewInputTarget{}, models.PullRequest{}, empty, nil, models.CodeReviewVisualEvidenceSnapshot{}, nil, codeReviewPullRequestContext{}), "<organization_review_instructions>", "empty instructions should omit the organization section")
+	require.NotContains(t, codeReviewReviewerPrompt(agentsvc.CodeReviewInputTarget{}, models.PullRequest{}, empty, nil, models.CodeReviewVisualEvidenceSnapshot{}, nil, codeReviewPullRequestContext{}), "<effective_review_instructions>", "empty instructions should omit the organization section")
 }
 
 func TestCodeReviewOrchestratorPromptIncludesMentionContext(t *testing.T) {
@@ -4612,15 +4612,15 @@ func TestCodeReviewPolicySettingsURL(t *testing.T) {
 		expected    string
 	}{
 		{name: "empty frontend URL omits link", expected: ""},
-		{name: "trims trailing slash", frontendURL: "https://143.dev/", expected: "https://143.dev/code-reviews?tab=policy"},
-		{name: "uses base URL", frontendURL: "https://app.143.dev", expected: "https://app.143.dev/code-reviews?tab=policy"},
+		{name: "trims trailing slash", frontendURL: "https://143.dev/", expected: "https://143.dev/code-reviews?tab=policy&policy_repository_id=00000000-0000-4000-8000-000000000001"},
+		{name: "uses base URL", frontendURL: "https://app.143.dev", expected: "https://app.143.dev/code-reviews?tab=policy&policy_repository_id=00000000-0000-4000-8000-000000000001"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			actual := codeReviewPolicySettingsURL(tt.frontendURL)
+			actual := codeReviewPolicySettingsURL(tt.frontendURL, uuid.MustParse("00000000-0000-4000-8000-000000000001"))
 
 			require.Equal(t, tt.expected, actual, "codeReviewPolicySettingsURL should build stable policy links")
 		})
@@ -5947,11 +5947,11 @@ func codeReviewPolicyRowsForTest(t *testing.T, orgID, policyID uuid.UUID, config
 	return pgxmock.NewRows([]string{
 		"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 		"review_instructions", "automated_approval_policy", "description_policy", "risk_policy",
-		"agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+		"agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 	}).AddRow(
 		policyID, orgID, nil, true, 1, config.Enabled, config.ApprovalMode,
 		config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy,
-		agentRoster, config.InlineCommentLimit, nil, createdAt, []byte("{}"), []byte("{}"),
+		agentRoster, config.InlineCommentLimit, nil, createdAt, []byte("{}"), []byte("{}"), nil, nil, nil,
 	)
 }
 

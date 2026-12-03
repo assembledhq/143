@@ -662,7 +662,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			state.RetryAt = nil
 			return nil
 		}
-		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
+		policy, err := scoped.policies.ResolveRepositoryReviewPolicy(ctx, input.OrgID, state.RepositoryID)
 		if err != nil {
 			return err
 		}
@@ -949,7 +949,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 			return wait(now)
 		}
 		scoped := s.transactionalService(tx)
-		policy, err := scoped.policies.ResolvePolicy(ctx, wake.OrgID)
+		policy, err := scoped.policies.EnsureRepositoryReviewPolicy(ctx, wake.OrgID, current.RepositoryID)
 		if err != nil {
 			return err
 		}
@@ -998,7 +998,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		if source == "" {
 			source = models.CodeReviewTriggerSourceAutoPolicy
 		}
-		opts := reviewStartOptions{triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
+		opts := reviewStartOptions{admissionPolicy: &policy, triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
 		submitted, err := scoped.metadata.GetLatestSubmittedByPullRequest(ctx, in.OrgID, in.PullRequestID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

@@ -74,12 +74,12 @@ func (s *Service) requestAssessmentReview(ctx context.Context, req ScheduleReque
 			return ScheduleRequestResult{}, lookupErr
 		}
 	}
-	resolved, err := s.policies.ResolvePolicy(ctx, req.OrgID)
+	resolved, err := s.policies.ResolveRepositoryReviewPolicy(ctx, req.OrgID, state.RepositoryID)
 	if err != nil {
 		return ScheduleRequestResult{}, err
 	}
 	if !resolved.Config.Enabled {
-		return ScheduleRequestResult{}, ErrReviewIneligible
+		return s.rejectDisabledEvidenceAdmission(ctx, req, kind, state, recovering)
 	}
 	if req.Mode == models.CodeReviewRecheck && !resolved.Config.ContinuationPolicy.Effective().Enabled {
 		return s.requestLegacyAssessmentReview(ctx, req, state.RepositoryID, requestContext, recovering)
@@ -107,6 +107,9 @@ func (s *Service) requestAssessmentReview(ctx context.Context, req ScheduleReque
 		OrgID: req.OrgID, RepositoryID: state.RepositoryID, PullRequestID: req.PullRequestID,
 		SessionID: baseline.SessionID, AssessmentID: uuid.New(), RequestContext: requestContext,
 	})
+	if errors.Is(captureErr, ErrAssessmentPolicyDisabled) {
+		return s.rejectDisabledEvidenceAdmission(ctx, req, kind, state, recovering)
+	}
 	if errors.Is(captureErr, ErrReviewIneligible) {
 		cancelClosed := recovering && captured.Snapshot.State != "" && captured.Snapshot.State != "open"
 		return s.rejectIneligibleAssessmentCapture(ctx, req, state.RepositoryID, ordinaryHash, kind, state, cancelClosed, captureErr)
@@ -164,6 +167,9 @@ func (s *Service) requestAssessmentReview(ctx context.Context, req ScheduleReque
 		return s.requestFullAssessmentReview(ctx, req, state.RepositoryID, requestContext, true, recovering)
 	}
 	result, err := s.admitCapturedAssessment(ctx, req, captured, baseline, latest, plan, ordinaryHash, kind, requestContext, state)
+	if errors.Is(err, ErrReviewIneligible) {
+		return s.rejectDisabledEvidenceAdmission(ctx, req, kind, state, recovering)
+	}
 	if errors.Is(err, errRecheckNeedsFull) {
 		return s.requestFullAssessmentReview(ctx, req, state.RepositoryID, requestContext, true, recovering)
 	}
@@ -503,9 +509,12 @@ func (s *Service) admitCapturedAssessment(ctx context.Context, req ScheduleReque
 		if err != nil || currentBaseline.Status != models.CodeReviewAssessmentCompleted {
 			return fmt.Errorf("%w: full baseline changed", errRecheckAdmissionChanged)
 		}
-		resolved, err := db.NewCodeReviewStore(tx).ResolvePolicy(ctx, req.OrgID)
+		resolved, err := db.NewCodeReviewStore(tx).ResolveRepositoryReviewPolicy(ctx, req.OrgID, state.RepositoryID)
 		if err != nil {
 			return err
+		}
+		if !resolved.Config.Enabled {
+			return ErrReviewIneligible
 		}
 		if resolved.Policy == nil || resolved.Policy.ID != captured.Policy.ID || resolved.Policy.Version != captured.Policy.Version || !resolved.Config.ContinuationPolicy.Effective().Enabled {
 			return errRecheckNeedsFull
@@ -813,6 +822,45 @@ func settleCapturedAssessmentPending(ctx context.Context, tx pgx.Tx, state *mode
 	return nil
 }
 
+// A fresh request reports ineligibility directly. A wake already owns a
+// persisted request and must settle it instead of retrying a disabled policy.
+func (s *Service) rejectDisabledEvidenceAdmission(ctx context.Context, req ScheduleRequestInput, kind string, expected models.CodeReviewPRState, recovering bool) (ScheduleRequestResult, error) {
+	if !recovering {
+		return ScheduleRequestResult{}, ErrReviewIneligible
+	}
+	err := s.scheduling.store.WithLockedPR(ctx, req.OrgID, expected.RepositoryID, req.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+		if state.PendingRequestID == nil || !captureFailureTargetMatches(state, expected) {
+			return nil
+		}
+		record, err := db.NewCodeReviewScheduleStore(tx).GetRequestByIdentity(ctx, req.OrgID, kind, req.RequestID.String())
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil || record.ID != *state.PendingRequestID || record.Status != "pending" {
+			return err
+		}
+		resolved, err := db.NewCodeReviewStore(tx).ResolveRepositoryReviewPolicy(ctx, req.OrgID, state.RepositoryID)
+		if err != nil || resolved.Config.Enabled {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE code_review_requests SET status='cancelled' WHERE org_id=$1 AND id=$2 AND status='pending'`, req.OrgID, record.ID); err != nil {
+			return err
+		}
+		clearAssessmentPendingRequest(state, record.ID)
+		switch {
+		case state.State == models.CodeReviewScheduleClosed:
+		case state.ActiveAssessmentID != nil || state.ActiveSessionID != nil:
+			state.State, state.WaitReason = models.CodeReviewScheduleRunning, models.CodeReviewWaitActive
+		default:
+			state.State, state.WaitReason = models.CodeReviewSchedulePaused, models.CodeReviewWaitPolicy
+		}
+		return nil
+	})
+	// Reconciliation rechecks the locked state after this call. If a newer
+	// target won the race, its own pending intent and wake stay intact.
+	return ScheduleRequestResult{}, err
+}
+
 func (s *Service) rejectIneligibleAssessmentCapture(ctx context.Context, req ScheduleRequestInput, repoID uuid.UUID, hash, kind string, expected models.CodeReviewPRState, cancelClosed bool, cause error) (ScheduleRequestResult, error) {
 	var record db.CodeReviewRequestRecord
 	err := s.scheduling.store.WithLockedPR(ctx, req.OrgID, repoID, req.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
@@ -958,7 +1006,7 @@ func (s *Service) RefreshUnsentEvidenceAssessment(ctx context.Context, orgID, as
 	requestID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-review-evidence-refresh:"+assessmentID.String()))
 	_, err = s.requestAssessmentReview(ctx, ScheduleRequestInput{OrgID: orgID, PullRequestID: a.PullRequestID, RequestID: requestID, Mode: models.CodeReviewRecheck,
 		RequestContext: normalizeReviewRequestContext(&ReviewRequestContext{Source: "assessment_refresh", Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory})})
-	if errors.Is(err, ErrRecheckUnavailable) {
+	if errors.Is(err, ErrRecheckUnavailable) || errors.Is(err, ErrReviewIneligible) {
 		return s.scheduling.store.MarkEvidenceRefreshFailed(ctx, orgID, assessmentID)
 	}
 	if err != nil {

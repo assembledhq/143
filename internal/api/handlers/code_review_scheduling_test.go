@@ -47,11 +47,14 @@ func (s *scheduleHandlerStub) RequestScheduledReview(_ context.Context, input co
 func TestCodeReviewPolicyReportsHistoryCapability(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name    string
-		enabled bool
+		name        string
+		enabled     bool
+		writes      bool
+		repoHistory bool
 	}{
 		{name: "hidden until rollout is enabled"},
-		{name: "available when rollout is enabled", enabled: true},
+		{name: "available when rollout is enabled", enabled: true, writes: true},
+		{name: "repository history remains available after rollback", repoHistory: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -61,8 +64,10 @@ func TestCodeReviewPolicyReportsHistoryCapability(t *testing.T) {
 			require.NoError(t, err, "initialize the policy store")
 			defer mock.Close()
 			expectCodeReviewResolvedPolicy(t, mock, orgID, models.DefaultCodeReviewPolicyConfig())
+			mock.ExpectQuery("SELECT EXISTS").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(tt.repoHistory))
 			handler := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
 			handler.SetReviewHistoryCapability(tt.enabled)
+			handler.SetRepositoryPolicyWritesCapability(tt.writes)
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/code-review-policies", nil)
 			req = req.WithContext(middleware.WithOrgID(req.Context(), orgID))
 			rr := httptest.NewRecorder()
@@ -70,7 +75,7 @@ func TestCodeReviewPolicyReportsHistoryCapability(t *testing.T) {
 			require.Equal(t, http.StatusOK, rr.Code, "the policy response should expose available review actions")
 			var response models.SingleResponse[models.CodeReviewResolvedPolicy]
 			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response), "decode the policy response")
-			require.Equal(t, map[string]bool{"scheduling": false, "conditional_recheck": false, "automatic_evidence_recheck": false, "review_history": tt.enabled}, response.Data.Capabilities, "history availability should match the installation flag")
+			require.Equal(t, map[string]bool{"scheduling": false, "conditional_recheck": false, "automatic_evidence_recheck": false, "review_history": tt.enabled, "repository_policy_history": tt.repoHistory, "repository_policy_writes": tt.writes}, response.Data.Capabilities, "history availability should match the installation flag")
 			require.NoError(t, mock.ExpectationsWereMet(), "the capability response should only read the tenant policy")
 		})
 	}

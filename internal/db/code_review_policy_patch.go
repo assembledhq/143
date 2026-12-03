@@ -11,5 +11,5 @@ import (
 // PatchPolicy shares the policy lock, validation, and version insertion with
 // legacy PUT, internal writers, and restore.
 func (s *CodeReviewStore) PatchPolicy(ctx context.Context, orgID uuid.UUID, patch json.RawMessage, expectedVersion int, userID *uuid.UUID) (models.CodeReviewPolicyRecord, error) {
-	return s.savePolicy(ctx, orgID, models.CodeReviewPolicyConfig{}, userID, &expectedVersion, patch)
+	return s.savePolicy(ctx, orgID, models.CodeReviewPolicyConfig{}, userID, &expectedVersion, patch, false, false)
 }

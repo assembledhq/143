@@ -2,6 +2,7 @@ import { policyMerge, type PolicyPatch } from "@/lib/code-review-autosave";
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import { act } from "react";
 import { notifyManager } from "@tanstack/react-query";
+import { useQueryState } from "nuqs";
 import { delay, http, HttpResponse } from "msw";
 import { createTestQueryClient, fireEvent, renderWithProviders as renderWithBaseProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
@@ -72,6 +73,8 @@ import type {
   ListResponse,
   OpenCodeModelInfo,
   Repository,
+  RepositoryPolicyPatch,
+  RepositoryReviewPolicy,
   SingleResponse,
   User,
 } from "@/lib/types";
@@ -445,7 +448,8 @@ function mockCodeReviewBaseHandlers(
         data: reviewAnalytics,
       } satisfies SingleResponse<CodeReviewAnalytics>),
     ),
-    http.get("/api/v1/code-reviews/session-1", () => HttpResponse.json({ data: review })),
+    http.get("/api/v1/code-reviews/session-1", () => HttpResponse.json({ data: { ...review, policy_snapshot: { available: false } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: { ...policy, capabilities: {} } })),
     http.get("/api/v1/code-reviews/session-1/evidence", () =>
       HttpResponse.json({
         data: evidence,
@@ -519,6 +523,355 @@ function mockCodeReviewBaseHandlers(
     getCurrentConfig: () => currentConfig,
   };
 }
+
+function repositoryPolicyFixture(repositoryID: string, overrides: Partial<RepositoryReviewPolicy> = {}): RepositoryReviewPolicy {
+  const config = {
+    ...policy.config,
+    scheduling_policy: { automatic_re_review: true, quiet_period_seconds: 60, minimum_interval_seconds: 0 },
+    continuation_policy: { enabled: true, automatic_evidence_rechecks: false },
+  };
+  return {
+    repository_id: repositoryID,
+    config,
+    organization_config: config,
+    overridden_keys: [],
+    revision: { organization_version: 7, repository_version: 0 },
+    effective_policy_id: "org-policy",
+    effective_policy_version: 7,
+    capabilities: { scheduling: true, conditional_recheck: true, repository_policy_writes: true },
+    ...overrides,
+  };
+}
+
+it("flushes a pending organization prompt when URL scope changes without a focus event", async () => {
+  const saved: string[] = [];
+  mockCodeReviewBaseHandlers(undefined, (config) => { saved.push(config.automated_approval_policy); });
+  const base = repositoryPolicyFixture(repo.id);
+  server.use(http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: base })));
+  function UrlScopeChange() {
+    const [, setScope] = useQueryState("policy_repository_id");
+    return <button type="button" onClick={() => void setScope(repo.id)}>Change URL scope</button>;
+  }
+  renderWithProviders(<><CodeReviewsPage /><UrlScopeChange /></>, { searchParams: { tab: "policy" } });
+  const getField = () => within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+  await waitFor(() => expect(getField()).toBeEnabled());
+  await act(async () => {
+    const field = getField();
+    field.focus();
+    fireEvent.change(field, { target: { value: "Prompt typed immediately before leaving." } });
+    expect(saved).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Change URL scope" }));
+  });
+  expect(await screen.findByRole("heading", { name: "acme/api" })).toBeInTheDocument();
+  await waitFor(() => expect(saved).toEqual(["Prompt typed immediately before leaving."]));
+});
+
+it("resolves blank approval guidance with the outcome in a single repository write", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  let current = {
+    ...base,
+    config: { ...base.config, automated_approval_policy: "" },
+    overridden_keys: ["automated_approval_policy"],
+    revision: { organization_version: 7, repository_version: 4 },
+  };
+  const bodies: RepositoryPolicyPatch[] = [];
+  server.use(
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: current })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+    http.patch("/api/v1/repositories/repo-1/code-review-policy", async ({ request }) => {
+      bodies.push(await request.json() as RepositoryPolicyPatch);
+      current = { ...current, config: { ...base.config, approval_mode: "approve_acceptable" }, overridden_keys: ["approval_mode"],
+        revision: { ...current.revision, repository_version: 5 } };
+      return HttpResponse.json({ data: current });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  await user.click(await screen.findByRole("button", { name: "Customize Review outcome" }));
+  await user.click(screen.getByRole("combobox", { name: "Review outcome" }));
+  await user.click(await screen.findByRole("option", { name: "Approve acceptable changes" }));
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Edit approval guidance" }));
+  const guidance = await screen.findByRole("textbox", { name: "Auto-approval guidance" });
+  await waitFor(() => expect(guidance).toHaveFocus());
+  await act(async () => { fireEvent.change(guidance, { target: { value: "Ask for focused tests." } }); });
+  expect(screen.getByText("Customize Review outcome.")).toBeInTheDocument();
+  expect(screen.getByText("Update Auto-approval guidance.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeEnabled();
+  await act(async () => { fireEvent.change(guidance, { target: { value: "" } }); });
+  await user.click(screen.getByRole("button", { name: "Use organization guidance" }));
+  await user.click(screen.getByRole("button", { name: "Save repository changes" }));
+  await waitFor(() => expect(bodies).toEqual([{
+    expected_revision: { organization_version: 7, repository_version: 4 },
+    set: { approval_mode: "approve_acceptable" },
+    inherit: ["automated_approval_policy"],
+  }]));
+});
+
+it("allows releasing existing scheduling pins after scheduling is withdrawn", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  server.use(
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: {
+      ...base, capabilities: { ...base.capabilities, scheduling: false },
+      overridden_keys: ["scheduling_policy.quiet_period_seconds"], revision: { ...base.revision, repository_version: 1 },
+    } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  expect(await screen.findByRole("button", { name: "Edit Wait after changes (seconds)" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Customize Minimum interval between reviews (seconds)" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Use organization value for Wait after changes (seconds)" }));
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeEnabled();
+});
+
+it("keeps drafts in their policy scope and saves explicit empty, false, zero and equal values together", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const initial = repositoryPolicyFixture(repo.id);
+  const config = { ...initial.config, risk_policy: { ...initial.config.risk_policy, blocked_path_patterns: ["  migrations/**  "] } };
+  const base = { ...initial, config, organization_config: config };
+  const bodies: RepositoryPolicyPatch[] = [];
+  let releaseSave!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseSave = resolve; });
+  let repositoryA = base;
+  server.use(
+    http.get("/api/v1/repositories", () => HttpResponse.json({
+      data: [repo, { ...repo, id: "repo-2", full_name: "acme/mobile" }], meta: {},
+    })),
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_writes: true } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: repositoryA })),
+    http.get("/api/v1/repositories/repo-2/code-review-policy", () => HttpResponse.json({ data: repositoryPolicyFixture("repo-2") })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+    http.patch("/api/v1/repositories/repo-1/code-review-policy", async ({ request }) => {
+      bodies.push(await request.json() as RepositoryPolicyPatch);
+      await pending;
+      repositoryA = {
+        ...base,
+        revision: { organization_version: 7, repository_version: 1 },
+        overridden_keys: Object.keys(bodies[0].set),
+        config: {
+          ...base.config, enabled: false,
+          scheduling_policy: { ...base.config.scheduling_policy, quiet_period_seconds: 0 },
+          risk_policy: { ...base.config.risk_policy, eligible_authors: [] },
+        },
+      };
+      return HttpResponse.json({ data: repositoryA });
+    }),
+  );
+  const choose = async (name: string) => {
+    await user.click(await screen.findByRole("combobox", { name: "Policy scope" }));
+    await user.click(await screen.findByRole("option", { name }));
+  };
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", repository: "repo-2" } });
+  await choose("acme/api");
+  await user.click(await screen.findByRole("button", { name: "Customize Additional review instructions" }));
+  await user.click(screen.getByRole("button", { name: "Customize Code reviews enabled" }));
+  await user.click(screen.getByRole("switch", { name: "Code reviews enabled" }));
+  await user.click(screen.getByRole("button", { name: "Customize Wait after changes (seconds)" }));
+  await act(async () => { fireEvent.change(screen.getByRole("spinbutton", { name: "Wait after changes (seconds)" }), { target: { value: "0" } }); });
+  await user.click(screen.getByRole("button", { name: "Customize Eligible GitHub authors" }));
+  await user.clear(screen.getByRole("textbox", { name: "Eligible GitHub authors" }));
+  await user.click(screen.getByRole("button", { name: "Customize Blocked path patterns" }));
+  await choose("acme/mobile");
+  expect(await screen.findByRole("heading", { name: "acme/mobile" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
+  await choose("acme/api");
+  expect(await screen.findByRole("spinbutton", { name: "Wait after changes (seconds)" })).toHaveValue(0);
+  await user.click(screen.getByRole("button", { name: "Save repository changes" }));
+  await waitFor(() => expect(bodies).toEqual([{
+    expected_revision: base.revision,
+    set: {
+      review_instructions: "",
+      enabled: false,
+      "scheduling_policy.quiet_period_seconds": 0,
+      "risk_policy.eligible_authors": [],
+      "risk_policy.blocked_path_patterns": ["  migrations/**  "],
+    },
+    inherit: [],
+  }]));
+  await choose("acme/mobile");
+  await act(async () => releaseSave());
+  await choose("acme/api");
+  expect(await screen.findByText("5 customized")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save repository changes" })).not.toBeInTheDocument();
+});
+
+it("preserves a rejected roster draft and sends the companion quorum change atomically after reconciliation", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  const config = { ...base.config, agent_roster: {
+    ...base.config.agent_roster,
+    reviewers: ["codex", "claude_code"],
+    reviewer_count: 2,
+    require_reviewer_quorum: 2,
+  } };
+  let current: RepositoryReviewPolicy = { ...base, config, organization_config: config };
+  const bodies: RepositoryPolicyPatch[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_writes: true } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: current })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+    http.patch("/api/v1/repositories/repo-1/code-review-policy", async ({ request }) => {
+      bodies.push(await request.json() as RepositoryPolicyPatch);
+      if (bodies.length === 1) {
+        current = { ...current, revision: { organization_version: 8, repository_version: 0 } };
+        return HttpResponse.json({ error: {
+          code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "The policy changed.", details: { current_revision: current.revision },
+        } }, { status: 409 });
+      }
+      current = { ...current, revision: { organization_version: 8, repository_version: 1 },
+        overridden_keys: Object.keys(bodies[1].set),
+        config: { ...config, agent_roster: { ...config.agent_roster, reviewer_count: 1, require_reviewer_quorum: 1 } },
+      };
+      return HttpResponse.json({ data: current });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  await user.click(await screen.findByRole("button", { name: "Customize Reviewer count" }));
+  await act(async () => { fireEvent.change(screen.getByRole("spinbutton", { name: "Reviewer count" }), { target: { value: "0" } }); });
+  expect(screen.getByText("Reviewer count must be at least 1.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeDisabled();
+  expect(bodies).toEqual([]);
+  await act(async () => { fireEvent.change(screen.getByRole("spinbutton", { name: "Reviewer count" }), { target: { value: "1" } }); });
+  expect(screen.getByRole("button", { name: "Save repository changes" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Add required reviewer settings to this save" }));
+  expect(screen.getByText("Customize Reviewer count, Reviewer quorum.")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Save repository changes" }));
+  await user.click(await screen.findByRole("button", { name: "Keep draft on current revision" }));
+  expect(screen.getByRole("spinbutton", { name: "Reviewer count" })).toHaveValue(1);
+  expect(screen.getByRole("spinbutton", { name: "Reviewer quorum" })).toHaveValue(1);
+  await user.click(screen.getByRole("button", { name: "Save repository changes" }));
+  expect(await screen.findByText("2 customized")).toBeInTheDocument();
+  expect(bodies).toEqual([7, 8].map((organization_version) => ({
+    expected_revision: { organization_version, repository_version: 0 },
+    set: { "agent_roster.reviewer_count": 1, "agent_roster.require_reviewer_quorum": 1 },
+    inherit: [],
+  })));
+});
+
+it("keeps existing settings readable when repository writes are turned off", async () => {
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_history: true, repository_policy_writes: false } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: {
+      ...base, overridden_keys: ["automated_approval_policy"], revision: { organization_version: 7, repository_version: 2 },
+      capabilities: { repository_policy_writes: false },
+      config: { ...base.config, automated_approval_policy: "Repository guidance survives rollback." },
+    } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [{
+      id: "policy-v2", version: 2, active: true, repository_change_kind: "organization_update", base_org_version: 7,
+      changed_keys: ["enabled"], created_at: "2026-12-03T00:00:00Z",
+    }], meta: {} })),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  expect(await screen.findByText("Repository guidance survives rollback.")).toBeInTheDocument();
+  expect(await screen.findByText("Version 2 · Organization update")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit Auto-approval guidance" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Preview restoration of version 2" })).toBeDisabled();
+});
+
+it("compares an equal-value pin and restores override choices against today's defaults", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  const currentConfig = { ...base.config, review_instructions: "Pinned repository instructions" };
+  let current: RepositoryReviewPolicy = {
+    ...base,
+    config: currentConfig,
+    organization_config: { ...base.organization_config, review_instructions: "Today's organization instructions" },
+    overridden_keys: ["review_instructions"],
+    revision: { organization_version: 7, repository_version: 3 },
+  };
+  const row = {
+    id: "policy-v3", version: 3, active: true, repository_change_kind: "edit", base_org_version: 7,
+    changed_keys: ["review_instructions"], created_at: "2026-12-03T00:00:00Z",
+  };
+  const previous = { ...row, id: "policy-v2", version: 2, active: false, repository_change_kind: "organization_update" };
+  const received: { action: string; body: unknown }[] = [];
+  const proposed = { ...current, config: current.organization_config, overridden_keys: [] };
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_writes: true } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: current })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [row, previous], meta: {} })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/compare", ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      expect([params.get("newer_id"), params.get("older_id")]).toEqual(["policy-v3", "policy-v2"]);
+      return HttpResponse.json({ data: { newer: row, older: previous, changes: [{
+        path: "review_instructions", label: "Additional review instructions", kind: "text",
+        before: "Pinned repository instructions", after: "Pinned repository instructions",
+        before_overridden: false, after_overridden: true,
+      }] } });
+    }),
+    http.post("/api/v1/repositories/repo-1/code-review-policy/versions/policy-v2/restore/preview", async ({ request }) => {
+      received.push({ action: "preview", body: await request.json() });
+      return HttpResponse.json({ data: proposed });
+    }),
+    http.post("/api/v1/repositories/repo-1/code-review-policy/versions/policy-v2/restore", async ({ request }) => {
+      received.push({ action: "restore", body: await request.json() });
+      current = { ...proposed, revision: { ...proposed.revision, repository_version: 4 } };
+      return HttpResponse.json({ data: current });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  await user.click(await screen.findByRole("combobox", { name: "Newer repository version" }));
+  await user.click(await screen.findByRole("option", { name: "Version 3" }));
+  await user.click(screen.getByRole("combobox", { name: "Older repository version" }));
+  await user.click(await screen.findByRole("option", { name: "Version 2" }));
+  expect(await screen.findByText("Before · Inherited")).toBeInTheDocument();
+  expect(screen.getByText("After · Customized")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Preview restoration of version 2" }));
+  const dialog = await screen.findByRole("dialog", { name: "Restore override choices" });
+  expect(await within(dialog).findByText("Today's organization instructions")).toBeInTheDocument();
+  expect(received).toEqual([{ action: "preview", body: { expected_revision: proposed.revision } }]);
+  await user.click(within(dialog).getByRole("button", { name: "Restore policy" }));
+  expect(await screen.findByText("0 customized")).toBeInTheDocument();
+  expect(received.map(({ action }) => action)).toEqual(["preview", "restore"]);
+  expect(received[1].body).toEqual(received[0].body);
+});
+
+it("previews a reset with the inherited approval mode and withdrawn capability before writing", async () => {
+  const user = userEvent.setup();
+  mockCodeReviewBaseHandlers();
+  const base = repositoryPolicyFixture(repo.id);
+  const inherited = { ...base, capabilities: { repository_policy_writes: true }, revision: { organization_version: 7, repository_version: 5 } };
+  let current: RepositoryReviewPolicy = {
+    ...inherited, config: { ...inherited.config, approval_mode: "approve_acceptable", continuation_policy: { enabled: false, automatic_evidence_rechecks: false } },
+    overridden_keys: ["approval_mode", "continuation_policy.enabled"],
+  };
+  const previews: unknown[] = [];
+  const resets: unknown[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_writes: true } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: current })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
+    http.post("/api/v1/repositories/repo-1/code-review-policy/reset/preview", async ({ request }) => {
+      previews.push(await request.json());
+      return HttpResponse.json({ data: inherited });
+    }),
+    http.post("/api/v1/repositories/repo-1/code-review-policy/reset", async ({ request }) => {
+      resets.push(await request.json());
+      current = { ...inherited, revision: { ...inherited.revision, repository_version: 6 } };
+      return HttpResponse.json({ data: current });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy", policy_repository_id: repo.id } });
+  await user.click(await screen.findByRole("button", { name: "Reset repository policy" }));
+  const dialog = await screen.findByRole("dialog", { name: "Reset repository policy" });
+  expect(await within(dialog).findByText("Comment only")).toBeInTheDocument();
+  expect(within(dialog).getByText("Approve acceptable changes")).toBeInTheDocument();
+  expect(within(dialog).getByText("Unavailable on this installation.")).toBeInTheDocument();
+  expect(within(dialog).getByText(/acme\/api will use/)).toBeInTheDocument();
+  expect(resets).toEqual([]);
+  await user.click(within(dialog).getByRole("button", { name: "Reset policy" }));
+  expect(await screen.findByText("0 customized")).toBeInTheDocument();
+  expect(previews).toEqual([{ expected_revision: inherited.revision }]);
+  expect(resets).toEqual(previews);
+});
 
 it("previews and applies a review example without changing other policy controls", async () => {
   let saved: CodeReviewPolicyConfig | undefined;
@@ -608,7 +961,7 @@ describe("CodeReviewsPage", () => {
   it("shows one row action and puts re-check controls in the review modal", async () => {
     const user = userEvent.setup();
     mockCodeReviewBaseHandlers();
-    server.use(http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: {
+    server.use(http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: {
       ...policy, capabilities: { conditional_recheck: true }, config: { ...policy.config, continuation_policy: { enabled: true } },
     } })));
     renderWithProviders(<CodeReviewsPage />);
@@ -1658,14 +2011,18 @@ describe("CodeReviewsPage", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
-  it("does not fetch a review detail when the deep link is already in the loaded list", async () => {
+  it("loads the immutable policy snapshot for a review already in the loaded list", async () => {
     const user = userEvent.setup();
     mockCodeReviewBaseHandlers();
     let detailRequests = 0;
     server.use(
+      http.get("/api/v1/auth/me", () => HttpResponse.json({ data: { id: "viewer-1", org_id: "org-1", email: "viewer@example.com", name: "Viewer", role: "viewer", created_at: "2026-01-01T00:00:00Z" } })),
       http.get("/api/v1/code-reviews/session-1", () => {
         detailRequests += 1;
-        return HttpResponse.json({ data: review } satisfies SingleResponse<CodeReviewListItem>);
+        return HttpResponse.json({ data: { ...review, policy_snapshot: {
+          available: true, policy_id: "recorded-policy", scope: "repository", version: 7,
+          config: { ...policy.config, automated_approval_policy: "Historical approval guidance" },
+        } } } satisfies SingleResponse<CodeReviewListItem>);
       }),
     );
 
@@ -1673,7 +2030,12 @@ describe("CodeReviewsPage", () => {
 
     await user.click((await screen.findAllByRole("button", { name: /View review/i }))[0]);
     expect(await screen.findByRole("dialog", { name: /Review for #428/i })).toBeInTheDocument();
-    expect(detailRequests).toBe(0);
+    await user.click(screen.getByRole("button", { name: "Policy used for this decision" }));
+    expect(await screen.findByText("Repository policy · Version 7")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Review behavior" }));
+    expect(screen.getByText("Historical approval guidance")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View current repository policy" })).toHaveAttribute("href", "/code-reviews?tab=policy&policy_repository_id=repo-1");
+    expect(detailRequests).toBe(1);
   });
 
   it("uses the standard error notice and retries evidence loading", async () => {
@@ -2228,6 +2590,7 @@ describe("CodeReviewsPage", () => {
     await user.click(screen.getAllByRole("button", { name: /View review/i })[0]);
     const evidenceSheet = await screen.findByRole("dialog", { name: /Review for #428/i });
     await user.click(within(evidenceSheet).getByRole("button", { name: "Decision feedback" }));
+    expect(await within(evidenceSheet).findByRole("link", { name: "Review policy" })).toHaveAttribute("href", "/code-reviews?tab=policy&policy_repository_id=repo-1");
     await user.click(await within(evidenceSheet).findByRole("button", { name: "Promote to policy queue" }));
 
     await waitFor(() => expect(updateBody).toEqual({ expected_version: 2, trust_override: true }));

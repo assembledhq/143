@@ -27,7 +27,8 @@ const (
 	codeReviewDisputesDirtyMigrationVersion = 281
 	// Bump only after reviewing compatibility with the inactive runtime.
 	// TestRuntimeRevertSchemaPinMatchesMigrations catches a newer source schema.
-	inactiveRuntimeSchemaVersion = 398
+	inactiveRuntimeSchemaVersion  = 399
+	repositoryPolicySchemaVersion = 399
 )
 
 type dirtyMigrationRepairer interface {
@@ -184,6 +185,8 @@ func verifyInactiveBinaryRollback(ctx context.Context, rawURL string, schema uin
 // inactiveRuntimeSchemaVersion. The package-credential table, review phase
 // constraint, size-limit override flag, automation review actions, and
 // review-history receipt roles leave the inspected caller and lifecycle state intact.
+// Schema 399 remains inactive for lifecycle, and its application runtime reads
+// and honors repository policy history independently.
 func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSchema uint) (result error) {
 	// Worker DATABASE_URL values include pool options. Parse them as a pool
 	// configuration so they are not sent to PostgreSQL as runtime parameters;
@@ -247,6 +250,30 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 	}
 	if refusal != "" {
 		return errors.New(refusal)
+	}
+	// The historical binaries already require an exact legacy ledger. Check
+	// for retained repository history as well if an installation retained the
+	// expanded physical schema while reporting an earlier ledger.
+	if expectedSchema < repositoryPolicySchemaVersion {
+		var expanded bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_attribute
+			WHERE attrelid = 'public.code_review_policies'::regclass
+				AND attname = 'repository_overrides' AND NOT attisdropped
+		)`).Scan(&expanded); err != nil {
+			return fmt.Errorf("inspect repository policy schema compatibility: %w", err)
+		}
+		if expanded {
+			var retained bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM public.code_review_policies WHERE repository_overrides IS NOT NULL
+			)`).Scan(&retained); err != nil {
+				return fmt.Errorf("inspect repository policy compatibility: %w", err)
+			}
+			if retained {
+				return errors.New("retained repository review policy revisions require a repository-policy-aware runtime")
+			}
+		}
 	}
 	return tx.Commit(ctx)
 }

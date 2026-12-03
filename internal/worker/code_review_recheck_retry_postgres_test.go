@@ -169,3 +169,50 @@ func TestRecheckPublicationRateLimitRecoveryPostgres(t *testing.T) {
 		})
 	}
 }
+
+func TestIneligibleRecheckPublicationPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		uncertain bool
+	}{
+		{name: "unsent result is superseded without replacement"},
+		{name: "possible send keeps read-only reconciliation", uncertain: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f, _ := seedDeadLetterRecheck(t, pool)
+			f.stores.CodeReviewRechecks = db.NewCodeReviewRecheckStore(pool)
+			require.NoError(t, f.stores.CodeReviewAssessments.ReservePublication(ctx, f.job.OrgID, f.assessment, 2, "recheck-input", f.job.HeadSHA), "reserve the staged evidence result")
+			if tt.uncertain {
+				require.NoError(t, f.stores.CodeReviewAssessments.MarkPublicationAttemptUncertain(ctx, f.job.OrgID, f.assessment, 2, "recheck-input"), "persist intent before a possible external send")
+			}
+			publisher := &fakeRecheckPublisher{}
+			services := &Services{CodeReviewInputCapture: &fixedRecheckCapture{captureErr: codereviewsvc.ErrReviewIneligible}, CodeReviews: publisher}
+			job, err := json.Marshal(codeReviewRecheckJob{OrgID: f.job.OrgID, AssessmentID: f.assessment})
+			require.NoError(t, err, "encode the publication supervisor")
+			jobCtx := jobctx.WithLockToken(jobctx.WithJobID(ctx, f.jobID), f.token)
+			err = newRunCodeReviewRecheckHandler(f.stores, services, zerolog.Nop())(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
+			require.Empty(t, publisher.requests, "ineligibility must never permit a GitHub send")
+			current, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+			require.NoError(t, loadErr, "read the durable publication fence")
+			if tt.uncertain {
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "a possible send stays pending receipt reconciliation")
+				require.Len(t, publisher.reconciliations, 1, "an uncertain send looks for the existing GitHub marker")
+				require.Equal(t, models.CodeReviewAssessmentPublishing, current.Status, "a possibly published result remains open")
+				require.Equal(t, models.CodeReviewPublicationUncertain, current.PublicationState, "retain the original uncertain send intent")
+				return
+			}
+			require.NoError(t, err, "an unsent ineligible result should settle without a replacement admission")
+			require.Empty(t, publisher.reconciliations, "no send was attempted so no external lookup is required")
+			require.Equal(t, models.CodeReviewAssessmentSuperseded, current.Status, "an unsent reserved result should become terminal")
+			var activeAssessment *uuid.UUID
+			require.NoError(t, pool.QueryRow(ctx, `SELECT active_assessment_id FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2`, f.job.OrgID, f.job.PullRequestID).Scan(&activeAssessment), "read the settled scheduler slot")
+			require.Nil(t, activeAssessment, "settlement should release the disabled assessment's slot")
+		})
+	}
+}

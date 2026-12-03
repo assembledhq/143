@@ -232,10 +232,63 @@ export interface CodeReviewPolicyRecord extends CodeReviewPolicyConfig {
 }
 
 export interface CodeReviewResolvedPolicy {
-  capabilities?: { scheduling?: boolean; conditional_recheck?: boolean; automatic_evidence_recheck?: boolean; review_history?: boolean };
+  capabilities?: CodeReviewPolicyCapabilities;
   config: CodeReviewPolicyConfig;
   source: "default" | "organization" | "repository" | string;
   policy?: CodeReviewPolicyRecord;
+}
+
+export interface CodeReviewPolicyCapabilities {
+  scheduling?: boolean;
+  conditional_recheck?: boolean;
+  automatic_evidence_recheck?: boolean;
+  review_history?: boolean;
+  repository_policy_writes?: boolean;
+  repository_policy_history?: boolean;
+}
+
+export interface RepositoryPolicyRevision {
+  organization_version: number;
+  repository_version: number;
+}
+
+export interface RepositoryReviewPolicy {
+  repository_id: string;
+  config: CodeReviewPolicyConfig;
+  organization_config: CodeReviewPolicyConfig;
+  overridden_keys: string[];
+  revision: RepositoryPolicyRevision;
+  effective_policy_id: string | null;
+  effective_policy_version: number | null;
+  capabilities: CodeReviewPolicyCapabilities;
+}
+
+export interface RepositoryPolicyPatch {
+  expected_revision: RepositoryPolicyRevision;
+  set: Record<string, unknown>;
+  inherit: string[];
+  source?: CodeReviewPolicyEditSource;
+}
+
+export interface RepositoryPolicyVersion extends CodeReviewPolicyRecord {
+  repository_change_kind: "edit" | "restore" | "reset" | "organization_update";
+  base_org_policy_id: string;
+  base_org_version: number;
+  changed_keys: string[];
+}
+
+export interface RepositoryPolicyComparison {
+  newer: RepositoryPolicyVersion;
+  older: RepositoryPolicyVersion;
+  changes: CodeReviewPolicyFieldChange[];
+}
+
+export interface ReviewPolicySnapshot {
+  available: boolean;
+  policy_id?: string;
+  scope?: "repository" | "organization";
+  version?: number;
+  config?: CodeReviewPolicyConfig;
 }
 
 export type CodeReviewPolicyChangeKind = "value" | "text" | "list";
@@ -249,6 +302,8 @@ export interface CodeReviewPolicyChangedField {
 export interface CodeReviewPolicyFieldChange extends CodeReviewPolicyChangedField {
   before: unknown;
   after: unknown;
+  before_overridden?: boolean;
+  after_overridden?: boolean;
 }
 
 export interface CodeReviewPolicyVersionAudit {
@@ -348,6 +403,7 @@ export interface CodeReviewPromptExamplesResponse {
 }
 
 export interface CodeReviewListItem {
+  policy_snapshot?: ReviewPolicySnapshot;
   completed_assessment_outcome?: boolean;
   id: string;
   org_id: string;
@@ -412,6 +468,9 @@ export interface CodeReviewAssessmentSummary {
   result_origin?: "executed" | "reused" | "evidence_only";
 }
 export interface CodeReviewAssessmentDetail extends CodeReviewAssessmentSummary {
+  repository_id?: string;
+  policy_id?: string;
+  policy_snapshot?: ReviewPolicySnapshot;
   pull_request_id: string;
   github_repo?: string;
   github_pr_number?: number;

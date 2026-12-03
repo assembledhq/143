@@ -5,7 +5,7 @@ import { server } from "@/test/mocks/server";
 import { RecheckActions } from "./recheck-actions";
 
 function policy(capability = true, enabled = true) {
-  server.use(http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: {
+  server.use(http.get("*/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: {
     capabilities: { conditional_recheck: capability }, config: { continuation_policy: { enabled, automatic_evidence_rechecks: false } },
   } })));
 }
@@ -37,7 +37,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
       return HttpResponse.json({ data: { disposition: "reused" } });
     }));
     const user = userEvent.setup();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />);
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />);
     await recheck(user);
     expect(await screen.findByRole("alert")).toHaveTextContent("Retry request");
     await recheck(user);
@@ -53,7 +53,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
       return HttpResponse.json({ data: { disposition: "queued" } }, { status: 202 });
     }));
     const user = userEvent.setup();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />);
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />);
     if (presentation === "footer") {
       const trigger = await screen.findByRole("button", { name: "Force fresh review" });
       await waitFor(() => expect(trigger).toBeEnabled());
@@ -81,7 +81,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
       return HttpResponse.json({ data: { disposition: "queued" } }, { status: 202 });
     }));
     const user = userEvent.setup();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />);
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />);
     await recheck(user);
     expect(await screen.findByRole("alert")).toHaveTextContent("Evidence could not be captured");
     await recheck(user);
@@ -94,7 +94,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
     policy();
     server.use(http.post("*/api/v1/pull-requests/:id/code-review/requests", () => HttpResponse.json({ data: { disposition: "queued", assessment_id: "00000000-0000-4000-8000-000000000001" } }, { status: 202 })));
     const user = userEvent.setup();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />);
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />);
     await recheck(user);
     expect(await screen.findByRole("status")).toHaveTextContent("Re-check requested. Changes to code or review policy require a full review.");
     expect(screen.getByRole("link", { name: "View assessment" })).toHaveAttribute("href", "/code-reviews?assessment=00000000-0000-4000-8000-000000000001");
@@ -108,7 +108,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
       return HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Retry request" } }, { status: 503 });
     }));
     const user = userEvent.setup();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />);
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />);
     if (presentation === "footer") {
       const trigger = await screen.findByRole("button", { name: "Force fresh review" });
       await waitFor(() => expect(trigger).toBeEnabled());
@@ -139,7 +139,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
     policy(true, false);
     const user = userEvent.setup();
     const queryClient = createTestQueryClient();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage completed presentation={presentation} />, { queryClient });
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage completed presentation={presentation} />, { queryClient });
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     if (presentation === "inline") expect(screen.getByRole("button", { name: recheckLabel })).toBeDisabled();
     const trigger = screen.getByRole("button", { name: presentation === "footer" ? "Force fresh review" : "More review actions" });
@@ -155,7 +155,7 @@ describe.each(["inline", "menu", "footer"] as const)("PR re-check actions (%s)",
   ])("hides unavailable controls: %j", async (state) => {
     policy(state.capability, state.enabled);
     const queryClient = createTestQueryClient();
-    renderWithProviders(<RecheckActions prID="pr-1" canManage={state.canManage} completed={state.completed} presentation={presentation} />, { queryClient });
+    renderWithProviders(<RecheckActions prID="pr-1" repositoryID="repo-1" canManage={state.canManage} completed={state.completed} presentation={presentation} />, { queryClient });
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(screen.queryByRole("button", { name: recheckLabel })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "More review actions" })).not.toBeInTheDocument();

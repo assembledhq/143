@@ -578,6 +578,26 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 		})
 	}
 	publisher.submitErr = nil
+	disabledAssessment := uuid.New()
+	_, err = pool.Exec(ctx, assessmentSQL, disabledAssessment, org, repo, repoName, pr, metadata, session, policy, 11, baseline, manifest.InputVersion, manifest.CodeDigest, manifest.ContractDigest, manifest.IntentDigest, manifest.VisualDigest, manifest.RequestDigest, manifest.GateDigest, manifest.InputDigest, manifestJSON, "evidence_only", "visual_changed", false, "running", nil, nil, nil, nil, "disabled-publication", "not_started", nil)
+	require.NoError(t, err, "seed the admitted recheck before policy disablement")
+	_, err = pool.Exec(ctx, `UPDATE code_review_pr_state SET generation=11, active_assessment_id=$3, active_session_id=$4 WHERE org_id=$1 AND pull_request_id=$2`, org, pr, disabledAssessment, session)
+	require.NoError(t, err, "bind the disabled recheck to the scheduler slot")
+	disabledJob, err := json.Marshal(codeReviewRecheckJob{OrgID: org, AssessmentID: disabledAssessment})
+	require.NoError(t, err, "encode the disabled recheck supervisor")
+	capture.captureErr = fmt.Errorf("capture recheck inputs: %w", codereviewsvc.ErrReviewIneligible)
+	sendsBeforeDisable := len(publisher.requests)
+	require.NoError(t, handler(ctx, "run_code_review_recheck", disabledJob), "an ineligible repository should settle without retrying")
+	disabledOutcome, err := stores.CodeReviewAssessments.GetByID(ctx, org, disabledAssessment)
+	require.NoError(t, err, "read the settled disabled recheck")
+	require.Equal(t, models.CodeReviewAssessmentSuperseded, disabledOutcome.Status, "ineligible unsent work should be superseded")
+	require.Equal(t, models.CodeReviewPublicationNotStarted, disabledOutcome.PublicationState, "no external send should start")
+	require.Equal(t, sendsBeforeDisable, len(publisher.requests), "disabling the repository prevents a new GitHub send")
+	var activeAssessment *uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, `SELECT active_assessment_id FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2`, org, pr).Scan(&activeAssessment), "read the settled scheduler slot")
+	require.Nil(t, activeAssessment, "settlement should release the disabled assessment's slot")
+	require.NoError(t, handler(ctx, "run_code_review_recheck", disabledJob), "a superseded assessment should settle idempotently after retry")
+	capture.captureErr = nil
 	uncertainAssessment := uuid.New()
 	_, err = pool.Exec(ctx, assessmentSQL, uncertainAssessment, org, repo, repoName, pr, metadata, session, policy, 9, baseline, manifest.InputVersion, manifest.CodeDigest, manifest.ContractDigest, manifest.IntentDigest, manifest.VisualDigest, manifest.RequestDigest, manifest.GateDigest, manifest.InputDigest, manifestJSON, "evidence_only", "visual_changed", false, "running", nil, nil, nil, nil, "uncertain-publication", "not_started", nil)
 	require.NoError(t, err, "seed assessment with a prior unresolved external send")
@@ -620,4 +640,5 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	require.Equal(t, capturesBeforePause, capture.calls, "pause must avoid additional provider capture")
 	require.Equal(t, reconciliationsBeforePause, len(publisher.reconciliations), "pause must avoid another marker reconciliation")
 	require.Equal(t, sendsBeforePause, len(publisher.requests), "pause must avoid an additional external send")
+
 }

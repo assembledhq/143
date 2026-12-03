@@ -33,6 +33,8 @@ import { ErrorNotice } from "@/components/ui/error-notice";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
+import { policyInheritanceConflictDetails } from "@/lib/repository-review-policy";
+
 const HISTORY_PAGE_SIZE = 15;
 
 type PolicySelection = {
@@ -45,11 +47,15 @@ type LineDiffPart = {
   text: string;
 };
 
-export function CodeReviewPolicyHistory() {
+export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, repositoryName = () => undefined }: {
+  initiallyOpen?: boolean;
+  onClose?: () => void;
+  repositoryName?: (id: string) => string | undefined;
+} = {}) {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const [selectionOverride, setSelectionOverride] = useState<PolicySelection | null | undefined>(undefined);
   const [expandedVersionIDOverride, setExpandedVersionIDOverride] = useState<string | null | undefined>(undefined);
   const [restoreTarget, setRestoreTarget] = useState<CodeReviewPolicyVersionSummary | null>(null);
@@ -118,13 +124,19 @@ export function CodeReviewPolicyHistory() {
       setExpandedVersionIDOverride(response.data.policy.id);
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
       notify.success(`Version ${response.data.restored_from.version} restored as version ${response.data.policy.version}`);
     },
     onError: (error) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
-      const message = error instanceof ApiError && error.status === 409
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
+      const message = error instanceof ApiError && error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
+        ? [error.message, policyInheritanceConflictDetails(error.details, repositoryName)].filter(Boolean).join(". ")
+        : error instanceof ApiError && error.status === 409
         ? "The policy changed before the restore completed. Review the latest version and try again."
         : error instanceof Error ? error.message : "Try again.";
       notify.error("Policy version could not be restored", { description: message });
@@ -167,7 +179,7 @@ export function CodeReviewPolicyHistory() {
         </Button>
       </footer>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={(next) => { setOpen(next); if (!next) onClose?.(); }}>
         <SheetContent className="w-[calc(100vw-1rem)] p-0 sm:max-w-2xl">
           <SheetHeader className="border-b border-border px-5 py-5 pr-12">
             <div className="flex items-center gap-2">

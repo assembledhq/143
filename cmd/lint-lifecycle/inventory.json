@@ -2015,6 +2015,25 @@
       ]
     },
     {
+      "id": "internal/db/code_review_schedule_assessment.go:CodeReviewScheduleStore.SettleIneligibleFullReview",
+      "source_sha256": "9c4beb37b007271d298a1ce17e00f6434aff6bddd7d25da936be17aca7b1cac2",
+      "operation": "Settle an ineligible full-review controller and its joined requests",
+      "owner": "CodeReviewScheduleStore",
+      "predicate": "Match the tenant, repository, pull request and admitted session. Retain any session with a recorded GitHub receipt.",
+      "lock": "WithLockedPR holds the transaction and pull-request advisory lock during metadata and scheduler updates.",
+      "stale_result": "Only release the active slot for the matching controller. Preserve newer owners and pending input.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
+      "evidence": [
+        "internal/db/code_review_schedule_assessment.go:CodeReviewScheduleStore.SettleIneligibleFullReview",
+        "TestRepositoryPolicyAtLegacyPublicationPostgres"
+      ],
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "ReviewAuthority for future shared projection must bind the current allocation, admission and end epochs to the admitted PR, session and optional assessment. The current store validates repository ownership, receipt absence and scheduler identity under the pull-request lock.",
+      "fence_outcome": "A scope or receipt mismatch rolls back the transaction. A different active session retains its slot. Future authorization rejection must also abort shared projection and publication.",
+      "prerequisite_0a": "Carry the exact controller or assessment attempt and immutable allocation authority into the transaction owner. Preserve the shared PR lock order, joined-request matching, whole-transaction rollback and publication after commit."
+    },
+    {
       "id": "internal/db/code_review_schedule_assessment.go:settleAssessmentLockedPR",
       "source_sha256": "6fdf80b1dd69bcd8cc7d83fc1d1a51795bb4cac04a3813be3a9cfbe5aa2a62bf",
       "operation": "shared terminal assessment/request/PR scheduler policy under retained PR lock",
@@ -8548,7 +8567,7 @@
     },
     {
       "id": "internal/services/codereview/service.go:Service.startReview",
-      "source_sha256": "01f712d778c7cf0c3e81a51b672fe831e2cd6b679515d7e4220e1ba065629ebf",
+      "source_sha256": "9a6a9aa524e3c24b7eee242e9491a031f13d27a6af8ae0fc5f6cfed5d0f23d81",
       "operation": "Service.startReview: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed guard expressions: !errors.Is(err, pgx.ErrNoRows) | !errors.Is(existingErr, pgx.ErrNoRows) | errors.Is(existingErr, pgx.ErrNoRows) | errors.Is(failErr, pgx.ErrNoRows)",
@@ -8562,7 +8581,8 @@
         "Boundary/call candidate: s.jobs.EnqueueWithOpts",
         "Boundary/call candidate: s.reconcileStrandedSession -> internal/services/codereview/service.go:Service.reconcileStrandedSession",
         "Boundary/call candidate: s.reconcileUnclaimedReviewSession -> internal/services/codereview/service.go:Service.reconcileUnclaimedReviewSession",
-        "Boundary/call candidate: s.sessions.Create"
+        "Boundary/call candidate: s.sessions.Create",
+        "Admission resolves a durable effective policy for the target repository and passes the same policy ID to session metadata and the queued job. Duplicate delivery recovery precedes this selection."
       ]
     },
     {
@@ -10947,7 +10967,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:resumeStagedFullAssessment",
-      "source_sha256": "58c15585835aa4398930f8f2d408eae2307e0a1e33dcf1b5e315a92aa8ce67c2",
+      "source_sha256": "8b976a965c5c5edcdd4a7c040164c207300188b6c015bd92e040032bc2cf64e1",
       "operation": "resumeStagedFullAssessment: indirect lifecycle caller",
       "owner": "resumeStagedFullAssessment in internal/worker",
       "predicate": "AST-observed guard expressions: assessment.Status == models.CodeReviewAssessmentSuperseded && assessment.FailureDetail != nil | metadata.Status == models.CodeReviewSessionStatusRunning || metadata.Status == models.CodeReviewSessionStatusQueued",
@@ -10959,7 +10979,72 @@
         "internal/worker/code_review_assessment.go:595",
         "Discovered: indirect-caller",
         "Boundary/call candidate: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment",
-        "Boundary/call candidate: stopUnsentStagedReviewIfParentCancelled -> internal/worker/code_review_publication_recovery.go:stopUnsentStagedReviewIfParentCancelled"
+        "Boundary/call candidate: stopUnsentStagedReviewIfParentCancelled -> internal/worker/code_review_publication_recovery.go:stopUnsentStagedReviewIfParentCancelled",
+        "Recovery delegates publication to submitFullReviewWithAssessment, which refreshes inputs under the PR publication lock and reconciles uncertain sends.",
+        "Replay completes settlement for an ineligible unsent assessment without starting another review."
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_assessment.go:retireIneligibleFullReview",
+      "source_sha256": "6df54d1bb7f9a656b3bec9c7bdd2d35a5a3fac573ba5b9be8874c684464be82d",
+      "operation": "Retire the session of an ineligible full review",
+      "owner": "Full review worker",
+      "predicate": "Require durable settlement of the admitted review before reconciling its threads and parent session.",
+      "lock": "Delegate scheduler effects to SettleIneligibleFullReview and its pull-request lock.",
+      "stale_result": "A replay can finish local settlement and status synchronization after an interrupted attempt.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
+      "evidence": [
+        "internal/worker/code_review_assessment.go:retireIneligibleFullReview",
+        "TestRepositoryPolicyAtLegacyPublicationPostgres"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_assessment.go:replaceLegacyReviewForChangedPolicy",
+      "source_sha256": "49a8ca5a9f5bb36ea7f90326b40324dc45e05900e4e8c35685f2013ac9374870",
+      "operation": "Replace an unsent legacy review after an effective policy change",
+      "owner": "Full review publication worker",
+      "predicate": "The repository is enabled and the admitted policy differs from its current policy. Read-only reconciliation found no publication.",
+      "lock": "Load the scoped pull request and delegate to supersedeCodeReviewAfterReplacement.",
+      "stale_result": "A retry retains the original controller until replacement intake succeeds.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve durable replacement admission, source-session deduplication and the order of source retirement when converting session lifecycle effects.",
+      "evidence": [
+        "internal/worker/code_review_assessment.go:replaceLegacyReviewForChangedPolicy",
+        "TestLegacyPublicationPolicyHandoffPostgres"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
+      "source_sha256": "2e407814f2a8e7f42b640a073d424badd17eaee4da4666971248bfdedafdd6ec",
+      "operation": "Publish a saved review or reconcile its GitHub receipt",
+      "owner": "Code review publication worker",
+      "predicate": "Check the current repository policy under the PR publication lock. Assessment jobs also verify generation, input digest, state and lease.",
+      "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. Assessment reservation and uncertainty are durable before an external send.",
+      "stale_result": "Recover an existing receipt read-only. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve the existing publication, lease and receipt boundaries when converting parent session lifecycle reconciliation.",
+      "evidence": [
+        "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
+        "TestRepositoryPolicyAtLegacyPublicationPostgres",
+        "TestStrandedLegacyReceiptRecoveryPostgres",
+        "An ineligible repository supersedes outstanding unsent work. A possibly sent review takes the read-only receipt path.",
+        "TestLegacyPublicationPolicyHandoffPostgres"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_assessment.go:supersedeUnsentFullPublication",
+      "source_sha256": "2795e1dd80cbf1944dc08e2136e4e3b923b44e36d51de83b93f1de01f59b212a",
+      "operation": "Supersede a full assessment whose captured inputs can no longer be published",
+      "owner": "Full review publication worker",
+      "predicate": "Match the generation and input digest of an unsent assessment, or resume the matching supersession.",
+      "lock": "The store controls conditional state changes and scheduler settlement for the admitted pull request.",
+      "stale_result": "An ineligible repository retires its review. A change to eligible inputs can request a replacement.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
+      "evidence": [
+        "internal/worker/code_review_assessment.go:supersedeUnsentFullPublication",
+        "TestStrandedLegacyReceiptRecoveryPostgres"
       ]
     },
     {
@@ -11014,7 +11099,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure",
-      "source_sha256": "53c9a6f3b0f848c18a7921e8e8ccdfcc170bddb3fe6905c3ef45c94870528462",
+      "source_sha256": "971abc2ba575def1aa936f9f757af25016c619284b376bdb8f44702edf7589ac",
       "operation": "completeCodeReviewAfterStableDeterministicFailure: indirect lifecycle caller",
       "owner": "completeCodeReviewAfterStableDeterministicFailure in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment; completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body) -> internal/worker/code_review_assessment.go:completeFullAssessment; reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; reconcileCodeReviewSessionSuccess(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; no independent authorization proof inferred.",
@@ -11026,7 +11111,9 @@
         "internal/worker/code_review_handler.go:3767",
         "Discovered: indirect-caller",
         "Boundary/call candidate: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment",
-        "Boundary/call candidate: reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess"
+        "Boundary/call candidate: reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess",
+        "The stable decision still passes through the publication policy check and any necessary receipt reconciliation.",
+        "Final publication delegates to the effective policy and receipt checks."
       ]
     },
     {
@@ -11125,7 +11212,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "4486ec60dd8458f03f6739efefef8777750a827f5666282715ca558fcc7b7a2e",
+      "source_sha256": "25b024ba545da8e3ccf098f217fad3427d9269849fb44d0ffa7e2c2f4ee01d8f",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
@@ -11154,7 +11241,9 @@
         "Boundary/call candidate: internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity",
         "Boundary/call candidate: internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead",
         "Boundary/call candidate: internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment",
-        "Boundary/call candidate: internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent"
+        "Boundary/call candidate: internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent",
+        "Execution uses the saved policy for the admitted repository and delegates final policy freshness to the publication path.",
+        "A disabled policy before input capture retires the admitted controller and settles its schedule."
       ]
     },
     {
@@ -11311,19 +11400,34 @@
       ]
     },
     {
-      "id": "internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity",
+      "id": "internal/worker/code_review_handler.go:supersedeCodeReviewAfterReplacement",
       "source_sha256": "d2af3eb846e0a0dad6b24616b957f42f5ac66edf2a41f67f740d2855a691a9fc",
+      "operation": "Admit the replacement before retiring its source review",
+      "owner": "Full review worker",
+      "predicate": "Keep the replacement tied to its tenant, repository, pull request, source session and original request context.",
+      "lock": "The recovery scheduler serializes and deduplicates replacement admission. Source retirement follows a durable admission result.",
+      "stale_result": "Admission failure leaves the source available for retry. Replay can finish retirement using the previously accepted replacement.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve durable replacement admission, source-session deduplication and the order of source retirement when converting session lifecycle effects.",
+      "evidence": [
+        "internal/worker/code_review_handler.go:supersedeCodeReviewAfterReplacement",
+        "TestLegacyPublicationPolicyHandoffPostgres",
+        "TestFullAssessmentQueuedIdentityRecoveryPostgres"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity",
+      "source_sha256": "71a21b17bd53d5681368cf56bcc4f739cf066a63215c6056cc13edf20df02c3f",
       "operation": "supersedeCodeReviewForCapturedIdentity: indirect lifecycle caller",
       "owner": "supersedeCodeReviewForCapturedIdentity in internal/worker",
-      "predicate": "AST-observed guard expressions: err != nil && !errors.Is(err, pgx.ErrNoRows) | source.Status == models.CodeReviewSessionStatusStale",
-      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: reconcileCodeReviewSessionStale -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; reconcileCodeReviewSessionStale(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale",
-      "stale_result": "Observed guard/error branches: err != nil && !errors.Is(err, pgx.ErrNoRows); source.Status == models.CodeReviewSessionStatusStale. These are syntax observations, not a proven stale-result contract.",
+      "predicate": "Input capture detected a change to the admitted source identity.",
+      "lock": "Delegate replacement admission and source retirement to supersedeCodeReviewAfterReplacement.",
+      "stale_result": "Keep the original controller until the replacement is durably accepted.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/worker/code_review_handler.go:1156",
-        "Discovered: indirect-caller",
-        "Boundary/call candidate: reconcileCodeReviewSessionStale -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale"
+        "internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity",
+        "TestFullAssessmentQueuedIdentityRecoveryPostgres"
       ]
     },
     {
@@ -11380,7 +11484,7 @@
     },
     {
       "id": "internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment",
-      "source_sha256": "2fcc76b2889fae9133118345ac6f3cbf5f4d1a5e650720212e5385d12c75f97f",
+      "source_sha256": "b12e92bd1d45af77f47a2b59cd4543aedaafc63c1399cc9824d77ab66154e55d",
       "operation": "recoverStagedFullAssessment: indirect lifecycle caller",
       "owner": "recoverStagedFullAssessment in internal/worker",
       "predicate": "AST-observed guard expressions: a.CoverageComplete && a.PublicationState == models.CodeReviewPublicationConfirmed && (metadata.Status == models.CodeReviewSessionStatusFailed || metadata.Status == models.CodeReviewSessionStatusStale || metadata.Status == models.CodeReviewSessionStatusCancelled) | a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing) | errors.Is(err, pgx.ErrNoRows)",
@@ -11393,7 +11497,8 @@
         "Discovered: boundary-caller, indirect-caller",
         "Boundary/call candidate: db.NewCodeReviewScheduleStore",
         "Boundary/call candidate: db.NewCodeReviewScheduleStore -> internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews",
-        "Boundary/call candidate: resumeStagedFullAssessment -> internal/worker/code_review_assessment.go:resumeStagedFullAssessment"
+        "Boundary/call candidate: resumeStagedFullAssessment -> internal/worker/code_review_assessment.go:resumeStagedFullAssessment",
+        "A durable ineligibility reason lets restart finish scheduler settlement after supersession."
       ]
     },
     {
@@ -11431,7 +11536,7 @@
     },
     {
       "id": "internal/worker/code_review_recheck_handler.go:newRunCodeReviewRecheckHandler",
-      "source_sha256": "3d8a5ecdc9db004848000a805d6a55c385bb485935e10648679740fe1b758f22",
+      "source_sha256": "e53e6116170d6b370fc031188d4e273171e0488b00f89805f601058c0d2e9e8e",
       "operation": "newRunCodeReviewRecheckHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewRecheckHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/worker/code_review_recheck_handler.go:failCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:registerCodeReviewRecheckDeadLetterReconciliation; internal/worker/code_review_recheck_handler.go:resumeCodeReviewRecheckPublication; internal/worker/code_review_recheck_handler.go:settleCodeReviewAssessment; stores.CodeReviewRechecks.FailTerminalJob; no independent authorization proof inferred.",
@@ -11447,12 +11552,13 @@
         "Boundary/call candidate: internal/worker/code_review_recheck_handler.go:registerCodeReviewRecheckDeadLetterReconciliation",
         "Boundary/call candidate: internal/worker/code_review_recheck_handler.go:resumeCodeReviewRecheckPublication",
         "Boundary/call candidate: internal/worker/code_review_recheck_handler.go:settleCodeReviewAssessment",
-        "Boundary/call candidate: stores.CodeReviewRechecks.FailTerminalJob"
+        "Boundary/call candidate: stores.CodeReviewRechecks.FailTerminalJob",
+        "Capture at dispatch and before staging can supersede an ineligible recheck and release the scheduler slot."
       ]
     },
     {
       "id": "internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck",
-      "source_sha256": "816e99e74c1fd2216db62e4b28c59182af6a622239d7cc185d21b8059a1148de",
+      "source_sha256": "bff1931ecd93894290174eff3bac0fc431a69fe92dddcfdcf529736f5574a1e8",
       "operation": "compose recheck assessment/request/scheduler/status-job settlement inside actual publication-lock owner",
       "owner": "publishCodeReviewRecheck callback; CodeReviewStore.RunWithGitHubPublicationLock owns the existing physical transaction",
       "predicate": "Preserves exact current assessment status/input/generation, saved outcome/publication receipt, worker job/token lock and bounded GitHub freshness/reconciliation protocol. Completion still updates assessment first, asserts callback DBTX is concrete pgx.Tx with the same unavailable-transaction error, then calls SettleAssessmentInTx on that exact tx and conditionally enqueues the existing status-comment job.",
@@ -11470,7 +11576,8 @@
         "internal/worker/code_review_recheck_settlement_wiring_test.go",
         "internal/worker/code_review_recheck_settlement_postgres_test.go",
         "Actual publication-lock owner full-schema tests use known confirmed or locally reconciled receipts, not live GitHub; final status-job SQL failure validates genuine earlier receipt/assessment/request/scheduler writes before aborting.",
-        "Replay, wrong lease, no-status-updater and owner commit-error cases preserve existing domain behavior; no new retry or replacement transaction."
+        "Replay, wrong lease, no-status-updater and owner commit-error cases preserve existing domain behavior; no new retry or replacement transaction.",
+        "A reserved send can be superseded when the policy disables the target. An uncertain send only reconciles its marker."
       ]
     },
     {
@@ -11519,6 +11626,21 @@
         "internal/worker/code_review_recheck_handler.go:427",
         "Discovered: indirect-caller",
         "Boundary/call candidate: internal/db/code_review_schedule_assessment.go:CodeReviewScheduleStore.SettleAssessment"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_recheck_handler.go:supersedeIneligibleCodeReviewRecheck",
+      "source_sha256": "551ef6b2c44d31861da6d343b3695c1ec29233facc9583a0d3b12ffba4dd167a",
+      "operation": "Supersede an ineligible, unsent evidence recheck",
+      "owner": "Evidence recheck worker",
+      "predicate": "Match generation, input digest and either an unstarted or reserved publication.",
+      "lock": "Conditionally update assessment state and settle the matching scheduler owner. Receipt reconciliation handles uncertain sends.",
+      "stale_result": "A replay settles the superseded assessment and preserves any newer scheduler owner.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve scoped state checks, transaction ownership and receipt reconciliation when converting parent session lifecycle effects.",
+      "evidence": [
+        "internal/worker/code_review_recheck_handler.go:supersedeIneligibleCodeReviewRecheck",
+        "TestIneligibleRecheckPublicationPostgres"
       ]
     },
     {

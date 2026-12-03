@@ -172,6 +172,10 @@ async function uploadFile(file: File): Promise<{ url: string; file_name: string;
   return res.json();
 }
 
+function repositoryPolicyPath(repositoryId: string): string {
+  return `/api/v1/repositories/${encodeURIComponent(repositoryId)}/code-review-policy`;
+}
+
 export const api = {
   applicationConfig: {
     get: () => get<import('./types').SingleResponse<import('./types').ApplicationConfig>>('/api/v1/application-config'),
@@ -402,6 +406,27 @@ export const api = {
     retry: (sessionId: string) =>
       post<import('./types').SingleResponse<import('./types').CodeReviewRetryResult>>(`/api/v1/code-reviews/${sessionId}/retry`),
     getPolicy: () => get<import('./types').SingleResponse<import('./types').CodeReviewResolvedPolicy>>('/api/v1/code-review-policies'),
+    getRepositoryPolicy: (repositoryId: string) =>
+      get<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(repositoryPolicyPath(repositoryId)),
+    patchRepositoryPolicy: (repositoryId: string, body: import('./types').RepositoryPolicyPatch) =>
+      patch<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(repositoryPolicyPath(repositoryId), body),
+    applyRepositoryPolicyRevision: (repositoryId: string, revision: import('./types').RepositoryPolicyRevision, versionId?: string, preview = false) => {
+      const action = versionId ? `versions/${encodeURIComponent(versionId)}/restore` : 'reset';
+      return post<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(
+        `${repositoryPolicyPath(repositoryId)}/${action}${preview ? '/preview' : ''}`,
+        { expected_revision: revision },
+      );
+    },
+    listRepositoryPolicyVersions: (repositoryId: string, cursor?: string) =>
+      get<import('./types').ListResponse<import('./types').RepositoryPolicyVersion>>(
+        `${repositoryPolicyPath(repositoryId)}/versions?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      ),
+    compareRepositoryPolicyVersions: (repositoryId: string, newerId: string, olderId: string) => {
+      const searchParams = new URLSearchParams({ newer_id: newerId, older_id: olderId });
+      return get<import('./types').SingleResponse<import('./types').RepositoryPolicyComparison>>(
+        `${repositoryPolicyPath(repositoryId)}/compare?${searchParams.toString()}`,
+      );
+    },
     listPolicyVersions: (params?: { limit?: number; cursor?: string }) => {
       const searchParams = new URLSearchParams();
       if (params?.limit) searchParams.set('limit', String(params.limit));

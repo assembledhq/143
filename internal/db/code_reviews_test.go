@@ -45,8 +45,8 @@ func TestCodeReviewStore_ResolvePolicyUsesOrganizationPolicy(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy",
-			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
-		}).AddRow(policyID, orgID, nil, true, 3, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}")))
+			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
+		}).AddRow(policyID, orgID, nil, true, 3, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}"), nil, nil, nil))
 
 	resolved, err := NewCodeReviewStore(mock).ResolvePolicy(context.Background(), orgID)
 
@@ -71,7 +71,7 @@ func TestCodeReviewStore_ResolvePolicyUsesDefaultWhenMissing(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy",
-			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 		}))
 
 	resolved, err := NewCodeReviewStore(mock).ResolvePolicy(context.Background(), orgID)
@@ -105,8 +105,8 @@ func TestCodeReviewStore_GetPolicyByID(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy",
-			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
-		}).AddRow(policyID, orgID, &repoID, true, 2, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}")))
+			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
+		}).AddRow(policyID, orgID, &repoID, true, 2, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}"), nil, nil, nil))
 
 	record, err := NewCodeReviewStore(mock).GetPolicyByID(context.Background(), orgID, policyID)
 
@@ -141,20 +141,21 @@ func TestCodeReviewStore_SavePolicyVersionsInsertOnly(t *testing.T) {
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(4))
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id"}))
-	mock.ExpectExec("UPDATE code_review_policies").
-		WithArgs(pgxmock.AnyArg()).
+	mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery("INSERT INTO code_review_policies").
 		WithArgs(
-			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+			orgID, (*uuid.UUID)(nil), true, 5, config.Enabled, config.ApprovalMode,
 			config.ReviewInstructions, config.AutomatedApprovalPolicy,
 			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+			nil, (*uuid.UUID)(nil), (*models.CodeReviewRepositoryPolicyChangeKind)(nil),
 		).
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy",
-			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
-		}).AddRow(policyID, orgID, nil, true, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}")))
+			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
+		}).AddRow(policyID, orgID, nil, true, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, &userID, now, []byte("{}"), []byte("{}"), nil, nil, nil))
 	mock.ExpectCommit()
 
 	var logOutput bytes.Buffer
@@ -191,10 +192,10 @@ func TestCodeReviewStore_ListPolicyVersionsScopesAndPaginatesHistory(t *testing.
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster",
-			"inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+			"inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 		}).AddRow(uuid.New(), orgID, nil, false, 8, config.Enabled, config.ApprovalMode,
 			config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster,
-			config.InlineCommentLimit, nil, now, []byte("{}"), []byte("{}")))
+			config.InlineCommentLimit, nil, now, []byte("{}"), []byte("{}"), nil, nil, nil))
 
 	versions, err := NewCodeReviewStore(mock).ListPolicyVersions(context.Background(), orgID, &beforeVersion, 2)
 
@@ -1487,20 +1488,21 @@ func TestCodeReviewStore_SavePolicyExpectingVersionIncrementsFromCurrent(t *test
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(3))
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id"}))
-	mock.ExpectExec("UPDATE code_review_policies").
-		WithArgs(pgxmock.AnyArg()).
+	mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery("INSERT INTO code_review_policies").
 		WithArgs(
-			pgxmock.AnyArg(), 4, pgxmock.AnyArg(), pgxmock.AnyArg(),
+			orgID, (*uuid.UUID)(nil), true, 4, config.Enabled, config.ApprovalMode,
 			config.ReviewInstructions, config.AutomatedApprovalPolicy,
 			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+			nil, (*uuid.UUID)(nil), (*models.CodeReviewRepositoryPolicyChangeKind)(nil),
 		).
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
 			"review_instructions", "automated_approval_policy",
-			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
-		}).AddRow(policyID, orgID, nil, true, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, nil, now, []byte("{}"), []byte("{}")))
+			"description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
+		}).AddRow(policyID, orgID, nil, true, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, descriptionPolicy, riskPolicy, agentRoster, config.InlineCommentLimit, nil, now, []byte("{}"), []byte("{}"), nil, nil, nil))
 	mock.ExpectQuery("INSERT INTO jobs").
 		WithArgs(orgID, "feedback", models.JobTypeRankCodeReviewDispute, pgxmock.AnyArg(), 2, pgxmock.AnyArg(), 6).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(uuid.New()))

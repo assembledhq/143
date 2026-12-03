@@ -493,6 +493,7 @@ type CodeReviewDescriptionPolicy struct {
 }
 
 type CodeReviewRiskPolicy struct {
+	completeRepositorySnapshot    bool
 	MaxFilesChanged               int      `json:"max_files_changed"`
 	MaxAdditions                  int      `json:"max_additions"`
 	MaxDeletions                  int      `json:"max_deletions"`
@@ -517,12 +518,33 @@ type CodeReviewRiskPolicy struct {
 // Keep this field while releases using MaxLinesChanged remain rollback targets.
 func (p CodeReviewRiskPolicy) MarshalJSON() ([]byte, error) {
 	type riskPolicy CodeReviewRiskPolicy
+	maxLinesChanged := min(p.MaxAdditions, p.MaxDeletions)
+	if !p.completeRepositorySnapshot {
+		return json.Marshal(struct {
+			riskPolicy
+			MaxLinesChanged int `json:"max_lines_changed"`
+		}{riskPolicy(p), maxLinesChanged})
+	}
 	return json.Marshal(struct {
 		riskPolicy
-		MaxLinesChanged int `json:"max_lines_changed"`
+		SensitivePaths         []string `json:"sensitive_paths"`
+		AllowedPathPatterns    []string `json:"allowed_path_patterns"`
+		BlockedPathPatterns    []string `json:"blocked_path_patterns"`
+		EligibleAuthors        []string `json:"eligible_authors"`
+		EligibleAuthorTeams    []string `json:"eligible_author_teams"`
+		RequiredChecks         []string `json:"required_checks"`
+		AllowSizeLimitOverride bool     `json:"allow_size_limit_override"`
+		MaxLinesChanged        int      `json:"max_lines_changed"`
 	}{
-		riskPolicy:      riskPolicy(p),
-		MaxLinesChanged: min(p.MaxAdditions, p.MaxDeletions),
+		riskPolicy:             riskPolicy(p),
+		SensitivePaths:         p.SensitivePaths,
+		AllowedPathPatterns:    p.AllowedPathPatterns,
+		BlockedPathPatterns:    p.BlockedPathPatterns,
+		EligibleAuthors:        p.EligibleAuthors,
+		EligibleAuthorTeams:    p.EligibleAuthorTeams,
+		RequiredChecks:         p.RequiredChecks,
+		AllowSizeLimitOverride: p.AllowSizeLimitOverride,
+		MaxLinesChanged:        maxLinesChanged,
 	})
 }
 
@@ -598,16 +620,17 @@ func (r CodeReviewAgentRoster) ReviewerReasoningEffort(index int) ReasoningEffor
 }
 
 type CodeReviewPolicyConfig struct {
-	SchedulingPolicy        *CodeReviewSchedulingPolicy   `json:"scheduling_policy,omitempty"`
-	ContinuationPolicy      *CodeReviewContinuationPolicy `json:"continuation_policy,omitempty"`
-	Enabled                 bool                          `json:"enabled"`
-	ApprovalMode            CodeReviewApprovalMode        `json:"approval_mode"`
-	ReviewInstructions      string                        `json:"review_instructions"`
-	AutomatedApprovalPolicy string                        `json:"automated_approval_policy"`
-	DescriptionPolicy       CodeReviewDescriptionPolicy   `json:"description_policy"`
-	RiskPolicy              CodeReviewRiskPolicy          `json:"risk_policy"`
-	AgentRoster             CodeReviewAgentRoster         `json:"agent_roster"`
-	InlineCommentLimit      int                           `json:"inline_comment_limit"`
+	completeRepositorySnapshot bool
+	SchedulingPolicy           *CodeReviewSchedulingPolicy   `json:"scheduling_policy,omitempty"`
+	ContinuationPolicy         *CodeReviewContinuationPolicy `json:"continuation_policy,omitempty"`
+	Enabled                    bool                          `json:"enabled"`
+	ApprovalMode               CodeReviewApprovalMode        `json:"approval_mode"`
+	ReviewInstructions         string                        `json:"review_instructions"`
+	AutomatedApprovalPolicy    string                        `json:"automated_approval_policy"`
+	DescriptionPolicy          CodeReviewDescriptionPolicy   `json:"description_policy"`
+	RiskPolicy                 CodeReviewRiskPolicy          `json:"risk_policy"`
+	AgentRoster                CodeReviewAgentRoster         `json:"agent_roster"`
+	InlineCommentLimit         int                           `json:"inline_comment_limit"`
 }
 
 const CodeReviewPromptMaxRunes = 8000
@@ -615,12 +638,17 @@ const CodeReviewPromptMaxRunes = 8000
 type CodeReviewPolicyValidationError struct {
 	Field   string
 	Message string
+	path    string
 }
 
 func (e *CodeReviewPolicyValidationError) Error() string { return e.Message }
 
 func codeReviewPolicyFieldError(field, message string) error {
 	return &CodeReviewPolicyValidationError{Field: field, Message: message}
+}
+
+func codeReviewPolicyPathError(field, path, message string) error {
+	return &CodeReviewPolicyValidationError{Field: field, Message: message, path: path}
 }
 
 const codeReviewIndependentApprovalPolicy = `
@@ -716,6 +744,9 @@ func strPtr(value string) *string {
 }
 
 func ResolveCodeReviewPolicyConfig(config *CodeReviewPolicyConfig) CodeReviewPolicyConfig {
+	if config != nil && config.completeRepositorySnapshot {
+		return *config
+	}
 	defaults := DefaultCodeReviewPolicyConfig()
 	if config == nil {
 		return defaults
@@ -833,114 +864,186 @@ func normalizeCodeReviewDescriptionPolicy(policy CodeReviewDescriptionPolicy) Co
 }
 
 func (c CodeReviewPolicyConfig) Validate() error {
+	var first error
+	c.validateFields(func(err error) bool {
+		first = err
+		return false
+	})
+	return first
+}
+
+// validateFields reports independent validation issues in the same order as
+// Validate. A caller can stop after the first issue to keep legacy responses.
+func (c CodeReviewPolicyConfig) validateFields(yield func(error) bool) {
 	if err := c.SchedulingPolicy.Validate(); err != nil {
-		return err
+		if !yield(err) {
+			return
+		}
 	}
 	if err := c.ContinuationPolicy.Validate(); err != nil {
-		return err
+		if !yield(err) {
+			return
+		}
 	}
 	if err := c.ApprovalMode.Validate(); err != nil {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldApprovalMode, err.Error())
+		if !yield(codeReviewPolicyFieldError(CodeReviewPolicyFieldApprovalMode, err.Error())) {
+			return
+		}
 	}
 	if err := c.ValidatePromptFields(); err != nil {
-		return err
+		if !yield(err) {
+			return
+		}
 	}
 	if c.InlineCommentLimit < 1 || c.InlineCommentLimit > 10 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldInlineCommentLimit, "inline_comment_limit must be between 1 and 10")
+		if !yield(codeReviewPolicyFieldError(CodeReviewPolicyFieldInlineCommentLimit, "inline_comment_limit must be between 1 and 10")) {
+			return
+		}
 	}
 	if c.RiskPolicy.MaxFilesChanged < 1 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldRiskPolicy, "max_files_changed must be positive")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldRiskPolicy, "risk_policy.max_files_changed", "max_files_changed must be positive")) {
+			return
+		}
 	}
 	if c.RiskPolicy.MaxAdditions < 1 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldRiskPolicy, "max_additions must be positive")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldRiskPolicy, "risk_policy.max_additions", "max_additions must be positive")) {
+			return
+		}
 	}
 	if c.RiskPolicy.MaxDeletions < 1 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldRiskPolicy, "max_deletions must be positive")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldRiskPolicy, "risk_policy.max_deletions", "max_deletions must be positive")) {
+			return
+		}
 	}
 	if c.RiskPolicy.SemanticDedupeCooldownSeconds < MinCodeReviewSemanticDedupeCooldownSeconds ||
 		c.RiskPolicy.SemanticDedupeCooldownSeconds > MaxCodeReviewSemanticDedupeCooldownSeconds {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldRiskPolicy, "semantic_dedupe_cooldown_seconds must be between 60 and 86400")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldRiskPolicy, "risk_policy.semantic_dedupe_cooldown_seconds", "semantic_dedupe_cooldown_seconds must be between 60 and 86400")) {
+			return
+		}
 	}
 	for _, requirement := range c.DescriptionPolicy.Requirements {
 		if err := requirement.EvidenceKind.Validate(); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldDescriptionPolicy, err.Error())
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldDescriptionPolicy, "description_policy.requirements", err.Error())) {
+				return
+			}
 		}
 		if err := requirement.AppliesWhen.Validate(); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldDescriptionPolicy, err.Error())
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldDescriptionPolicy, "description_policy.requirements", err.Error())) {
+				return
+			}
 		}
 	}
 	for _, team := range c.RiskPolicy.EligibleAuthorTeams {
 		if !validCodeReviewGitHubTeam(team) {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldRiskPolicy, "eligible_author_teams entries must use organization/team-slug")
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldRiskPolicy, "risk_policy.eligible_author_teams", "eligible_author_teams entries must use organization/team-slug")) {
+				return
+			}
 		}
 	}
 	if len(c.AgentRoster.Reviewers) == 0 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, "at least one reviewer agent is required")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", "at least one reviewer agent is required")) {
+			return
+		}
 	}
 	if len(c.AgentRoster.Reviewers) > MaxCodeReviewReviewerModels {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("at most %d ranked reviewer models are allowed", MaxCodeReviewReviewerModels))
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("at most %d ranked reviewer models are allowed", MaxCodeReviewReviewerModels))) {
+			return
+		}
 	}
 	reviewerCount := c.AgentRoster.EffectiveReviewerCount()
 	if reviewerCount < 1 || reviewerCount > MaxCodeReviewReviewers || reviewerCount > len(c.AgentRoster.Reviewers) {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("reviewer_count must be between 1 and %d and cannot exceed the number of ranked models", MaxCodeReviewReviewers))
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_count", fmt.Sprintf("reviewer_count must be between 1 and %d and cannot exceed the number of ranked models", MaxCodeReviewReviewers))) {
+			return
+		}
 	}
 	if len(c.AgentRoster.ReviewerReasoningEfforts) > 0 && len(c.AgentRoster.ReviewerReasoningEfforts) != len(c.AgentRoster.Reviewers) {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, "reviewer_reasoning_efforts must match the number of ranked models")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", "reviewer_reasoning_efforts must match the number of ranked models")) {
+			return
+		}
 	}
 	for idx, agentType := range c.AgentRoster.Reviewers {
 		if err := agentType.Validate(); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, err.Error())
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", err.Error())) {
+				return
+			}
 		}
 		if !AgentSupportsNativeReview(agentType) {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("agent %q does not support native review", agentType))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("agent %q does not support native review", agentType))) {
+				return
+			}
 		}
 		reasoningEffort := c.AgentRoster.ReviewerReasoningEffort(idx)
 		if len(c.AgentRoster.ReviewerReasoningEfforts) > 0 && c.AgentRoster.ReviewerReasoningEfforts[idx] == "" {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("reviewer reasoning effort %d must be non-empty", idx+1))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("reviewer reasoning effort %d must be non-empty", idx+1))) {
+				return
+			}
 		}
 		if err := reasoningEffort.Validate(); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("invalid reviewer reasoning effort %d: %v", idx+1, err))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("invalid reviewer reasoning effort %d: %v", idx+1, err))) {
+				return
+			}
 		}
 		if agentType.SupportsReasoningEffort() && !agentType.SupportsReasoningEffortLevel(reasoningEffort) {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("reasoning effort %q is not supported by reviewer %q", reasoningEffort, agentType))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("reasoning effort %q is not supported by reviewer %q", reasoningEffort, agentType))) {
+				return
+			}
 		}
 	}
 	if len(c.AgentRoster.ReviewerModels) > 0 && len(c.AgentRoster.ReviewerModels) != len(c.AgentRoster.Reviewers) {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, "reviewer_models must match the number of ranked models")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", "reviewer_models must match the number of ranked models")) {
+			return
+		}
 	}
-	for idx, model := range c.AgentRoster.ReviewerModels {
+	for idx, model := range c.AgentRoster.ReviewerModels[:min(len(c.AgentRoster.ReviewerModels), len(c.AgentRoster.Reviewers))] {
 		model = strings.TrimSpace(model)
 		if model == "" {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("reviewer model %d must be non-empty", idx+1))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("reviewer model %d must be non-empty", idx+1))) {
+				return
+			}
 		}
 		if err := ValidateModelForAgentType(c.AgentRoster.Reviewers[idx], model); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("invalid reviewer model %d: %v", idx+1, err))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("invalid reviewer model %d: %v", idx+1, err))) {
+				return
+			}
 		}
 	}
 	if err := c.AgentRoster.Orchestrator.Validate(); err != nil {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, err.Error())
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.orchestrator_choice", err.Error())) {
+			return
+		}
 	}
 	if !AgentSupportsNativeReview(c.AgentRoster.Orchestrator) {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("orchestrator %q does not support native review", c.AgentRoster.Orchestrator))
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.orchestrator_choice", fmt.Sprintf("orchestrator %q does not support native review", c.AgentRoster.Orchestrator))) {
+			return
+		}
 	}
 	if c.AgentRoster.OrchestratorModel != nil && strings.TrimSpace(*c.AgentRoster.OrchestratorModel) != "" {
 		if err := ValidateModelForAgentType(c.AgentRoster.Orchestrator, strings.TrimSpace(*c.AgentRoster.OrchestratorModel)); err != nil {
-			return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("invalid orchestrator model: %v", err))
+			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.orchestrator_choice", fmt.Sprintf("invalid orchestrator model: %v", err))) {
+				return
+			}
 		}
 	}
 	if err := c.AgentRoster.ReasoningEffort.Validate(); err != nil {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, err.Error())
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.orchestrator_choice", err.Error())) {
+			return
+		}
 	}
 	if c.AgentRoster.Orchestrator.SupportsReasoningEffort() && !c.AgentRoster.Orchestrator.SupportsReasoningEffortLevel(c.AgentRoster.ReasoningEffort) {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, fmt.Sprintf("reasoning effort %q is not supported by orchestrator %q", c.AgentRoster.ReasoningEffort, c.AgentRoster.Orchestrator))
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.orchestrator_choice", fmt.Sprintf("reasoning effort %q is not supported by orchestrator %q", c.AgentRoster.ReasoningEffort, c.AgentRoster.Orchestrator))) {
+			return
+		}
 	}
 	if c.AgentRoster.RequireReviewerQuorum < 1 || c.AgentRoster.RequireReviewerQuorum > reviewerCount {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, "require_reviewer_quorum must be between 1 and reviewer count")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.require_reviewer_quorum", "require_reviewer_quorum must be between 1 and reviewer count")) {
+			return
+		}
 	}
 	if c.AgentRoster.TimeoutSeconds < 60 {
-		return codeReviewPolicyFieldError(CodeReviewPolicyFieldAgentRoster, "timeout_seconds must be at least 60")
+		if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.timeout_seconds", "timeout_seconds must be at least 60")) {
+			return
+		}
 	}
-	return nil
 }
 
 func (c CodeReviewPolicyConfig) ValidatePromptFields() error {
@@ -962,23 +1065,29 @@ func (c CodeReviewPolicyConfig) ValidatePromptFields() error {
 }
 
 type CodeReviewPolicyRecord struct {
-	SchedulingPolicy        *CodeReviewSchedulingPolicy   `db:"-" json:"scheduling_policy,omitempty"`
-	ContinuationPolicy      *CodeReviewContinuationPolicy `db:"-" json:"continuation_policy,omitempty"`
-	ID                      uuid.UUID                     `db:"id" json:"id"`
-	OrgID                   uuid.UUID                     `db:"org_id" json:"org_id"`
-	RepositoryID            *uuid.UUID                    `db:"repository_id" json:"repository_id,omitempty"`
-	Active                  bool                          `db:"active" json:"active"`
-	Version                 int                           `db:"version" json:"version"`
-	Enabled                 bool                          `db:"enabled" json:"enabled"`
-	ApprovalMode            CodeReviewApprovalMode        `db:"approval_mode" json:"approval_mode"`
-	ReviewInstructions      string                        `db:"review_instructions" json:"review_instructions"`
-	AutomatedApprovalPolicy string                        `db:"automated_approval_policy" json:"automated_approval_policy"`
-	DescriptionPolicy       CodeReviewDescriptionPolicy   `db:"-" json:"description_policy"`
-	RiskPolicy              CodeReviewRiskPolicy          `db:"-" json:"risk_policy"`
-	AgentRoster             CodeReviewAgentRoster         `db:"-" json:"agent_roster"`
-	InlineCommentLimit      int                           `db:"inline_comment_limit" json:"inline_comment_limit"`
-	CreatedByUserID         *uuid.UUID                    `db:"created_by_user_id" json:"created_by_user_id,omitempty"`
-	CreatedAt               time.Time                     `db:"created_at" json:"created_at"`
+	RepositoryOverrides          map[string]json.RawMessage                 `db:"-" json:"repository_overrides,omitempty"`
+	BaseOrgPolicyID              *uuid.UUID                                 `db:"base_org_policy_id" json:"base_org_policy_id,omitempty"`
+	BaseOrgPolicyVersion         int                                        `db:"-" json:"base_org_version,omitempty"`
+	RepositoryChangeKind         *CodeReviewRepositoryPolicyChangeKind      `db:"repository_change_kind" json:"repository_change_kind,omitempty"`
+	ChangedKeys                  []string                                   `db:"-" json:"changed_keys,omitempty"`
+	PropagatedRepositoryVersions []CodeReviewRepositoryPolicyRevisionChange `db:"-" json:"-"`
+	SchedulingPolicy             *CodeReviewSchedulingPolicy                `db:"-" json:"scheduling_policy,omitempty"`
+	ContinuationPolicy           *CodeReviewContinuationPolicy              `db:"-" json:"continuation_policy,omitempty"`
+	ID                           uuid.UUID                                  `db:"id" json:"id"`
+	OrgID                        uuid.UUID                                  `db:"org_id" json:"org_id"`
+	RepositoryID                 *uuid.UUID                                 `db:"repository_id" json:"repository_id,omitempty"`
+	Active                       bool                                       `db:"active" json:"active"`
+	Version                      int                                        `db:"version" json:"version"`
+	Enabled                      bool                                       `db:"enabled" json:"enabled"`
+	ApprovalMode                 CodeReviewApprovalMode                     `db:"approval_mode" json:"approval_mode"`
+	ReviewInstructions           string                                     `db:"review_instructions" json:"review_instructions"`
+	AutomatedApprovalPolicy      string                                     `db:"automated_approval_policy" json:"automated_approval_policy"`
+	DescriptionPolicy            CodeReviewDescriptionPolicy                `db:"-" json:"description_policy"`
+	RiskPolicy                   CodeReviewRiskPolicy                       `db:"-" json:"risk_policy"`
+	AgentRoster                  CodeReviewAgentRoster                      `db:"-" json:"agent_roster"`
+	InlineCommentLimit           int                                        `db:"inline_comment_limit" json:"inline_comment_limit"`
+	CreatedByUserID              *uuid.UUID                                 `db:"created_by_user_id" json:"created_by_user_id,omitempty"`
+	CreatedAt                    time.Time                                  `db:"created_at" json:"created_at"`
 }
 
 func (r CodeReviewPolicyRecord) Config() CodeReviewPolicyConfig {
@@ -993,6 +1102,11 @@ func (r CodeReviewPolicyRecord) Config() CodeReviewPolicyConfig {
 		RiskPolicy:              r.RiskPolicy,
 		AgentRoster:             r.AgentRoster,
 		InlineCommentLimit:      r.InlineCommentLimit,
+	}
+	if r.RepositoryOverrides != nil {
+		config.completeRepositorySnapshot = true
+		config.RiskPolicy.completeRepositorySnapshot = true
+		return config
 	}
 	return ResolveCodeReviewPolicyConfig(&config)
 }
@@ -1174,6 +1288,7 @@ type CodeReviewFinding struct {
 }
 
 type CodeReviewListItem struct {
+	PolicySnapshot *CodeReviewDecisionPolicySnapshot `db:"-" json:"policy_snapshot,omitempty"`
 	// CompletedAssessmentOutcome identifies the completed outcome projected for
 	// this exact session; a PR's current summary may belong to a newer session.
 	CompletedAssessmentOutcome bool                         `db:"completed_assessment_outcome" json:"completed_assessment_outcome,omitempty"`

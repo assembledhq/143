@@ -23,9 +23,9 @@ function requestResultLabel(result: CodeReviewRequestResponse, mode: "recheck" |
   }
 }
 
-export function RecheckActions({ prID, canManage, completed, disabledReason, presentation = "inline", sessionID, onViewAssessment }: { prID: string; canManage: boolean; completed: boolean; disabledReason?: string; presentation?: "inline" | "menu" | "footer"; sessionID?: string; onViewAssessment?: () => void }) {
+export function RecheckActions({ prID, repositoryID, canManage, completed, disabledReason, presentation = "inline", sessionID, onViewAssessment }: { prID: string; repositoryID?: string; canManage: boolean; completed: boolean; disabledReason?: string; presentation?: "inline" | "menu" | "footer"; sessionID?: string; onViewAssessment?: () => void }) {
   const client = useQueryClient();
-  const policy = useQuery({ queryKey: queryKeys.codeReviews.policy, queryFn: () => api.codeReviews.getPolicy(), enabled: canManage && completed });
+  const policy = useQuery({ queryKey: queryKeys.codeReviews.repositoryPolicy(repositoryID), queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID!), enabled: Boolean(repositoryID) && canManage && completed });
   const [forceOpen, setForceOpen] = useState(false);
   const [reason, setReason] = useState("");
   const requestIDs = useRef<{ recheck?: string; force_fresh?: { id: string; reason: string } }>({});
@@ -55,9 +55,9 @@ export function RecheckActions({ prID, canManage, completed, disabledReason, pre
   });
   const capability = policy.data?.data.capabilities?.conditional_recheck === true;
   const enabled = policy.data?.data.config.continuation_policy?.enabled === true;
-  const showActions = canManage && completed && (policy.isPending || policy.isError || capability);
+  const showActions = Boolean(repositoryID) && canManage && completed && (policy.isError || capability);
   if (!showActions && presentation !== "footer") return null;
-  const unavailable = disabledReason ?? (mutation.isPending ? "Your request is being recorded." : policy.isError ? "Review settings could not be loaded." : policy.isPending ? "Loading review settings." : !enabled ? "An administrator must enable review continuation." : undefined);
+  const unavailable = disabledReason ?? (mutation.isPending ? "Your request is being recorded." : policy.isError ? "Review settings could not be loaded." : policy.isPending ? "Loading review settings." : policy.data?.data.config.enabled === false ? "Code reviews are disabled for this repository." : !enabled ? "An administrator must enable review continuation." : undefined);
   const result = mutation.data?.data as CodeReviewRequestResponse | undefined;
   if (presentation === "footer") return <div className="space-y-3">
     {result ? <p role="status" className="text-xs text-muted-foreground">{requestResultLabel(result, mutation.variables?.mode)} {result.assessment_id ? <Link className="text-primary hover:underline" href={`/code-reviews?assessment=${result.assessment_id}`} onClick={onViewAssessment}>View assessment</Link> : null}</p> : null}

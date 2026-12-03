@@ -62,7 +62,8 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	if err != nil {
 		return false, err
 	}
-	if a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing) {
+	ineligible := a.Status == models.CodeReviewAssessmentSuperseded && stringPtrValue(a.FailureDetail) == fullAssessmentIneligibleDetail
+	if !ineligible && (a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing)) {
 		return false, nil
 	}
 	if a.RepositoryID != job.RepositoryID || a.PullRequestID != job.PullRequestID || a.PolicyID != job.PolicyID || a.HeadSHA != job.HeadSHA || a.PublicationKey != job.OutputKey {
@@ -74,6 +75,12 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	}
 	if metadata.ID != job.MetadataID || metadata.ID != a.MetadataID || metadata.RepositoryID != a.RepositoryID || metadata.PullRequestID != a.PullRequestID || metadata.PolicyID != a.PolicyID || metadata.HeadSHA != a.HeadSHA || metadata.ReviewOutputKey != a.PublicationKey {
 		return true, fmt.Errorf("staged metadata differs from original controller identity: %w", db.ErrCodeReviewAssessmentState)
+	}
+	if ineligible {
+		if err := retireIneligibleFullReview(ctx, stores, services, job, &a.ID); err != nil {
+			return true, err
+		}
+		return true, errCodeReviewPublicationSuperseded
 	}
 	// Terminal metadata's orphan repair normally runs after this early recovery
 	// exit. A confirmed, reusable outcome must run that existing guarded path

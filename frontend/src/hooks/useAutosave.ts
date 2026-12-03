@@ -76,7 +76,9 @@ interface QueueEntry {
 
 type QueueStatus = "idle" | "saving" | "saved" | "error";
 
-const queues = new Map<string, QueueEntry>();
+// The active organization owns its QueryClient. An old client's queued
+// mutations must never share callbacks or coalesce with a new client's saves.
+let clientQueues = new WeakMap<QueryClient, Map<string, QueueEntry>>();
 let autosaveListenerID = 0;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -115,8 +117,13 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-function getQueue(key: QueryKey): QueueEntry {
+function getQueue(client: QueryClient, key: QueryKey): QueueEntry {
   const id = hashKey(key);
+  let queues = clientQueues.get(client);
+  if (!queues) {
+    queues = new Map<string, QueueEntry>();
+    clientQueues.set(client, queues);
+  }
   let entry = queues.get(id);
   if (!entry) {
     entry = {
@@ -132,9 +139,10 @@ function getQueue(key: QueryKey): QueueEntry {
   return entry;
 }
 
-function maybeEvictQueue(key: string, entry: QueueEntry): void {
+function maybeEvictQueue(client: QueryClient, key: string, entry: QueueEntry): void {
   if (entry.inFlight || entry.hasPending || entry.listeners.size > 0) return;
-  queues.delete(key);
+  const queues = clientQueues.get(client);
+  if (queues?.get(key) === entry) queues.delete(key);
 }
 
 /**
@@ -143,7 +151,7 @@ function maybeEvictQueue(key: string, entry: QueueEntry): void {
  * a queryKey or when a test leaves an in-flight/linger timer dangling.
  */
 export function __resetAutosaveQueuesForTests(): void {
-  queues.clear();
+  clientQueues = new WeakMap();
   autosaveListenerID = 0;
 }
 
@@ -218,7 +226,7 @@ async function run(
       // with updated mutationFn/applyOptimistic drives the next run.
       void run(queryClient, entry, next, queryKey, nextOwnerIds);
     } else {
-      maybeEvictQueue(hashKey(queryKey), entry);
+      maybeEvictQueue(queryClient, hashKey(queryKey), entry);
     }
   }
 }
@@ -329,7 +337,7 @@ export function useAutosave<TVars>({
   // Subscribe to the shared queue's status so all hooks pointed at the same
   // queryKey see consistent saving/saved/error transitions.
   useEffect(() => {
-    const entry = getQueue(queryKey);
+    const entry = getQueue(queryClient, queryKey);
     const listener = (next: QueueStatus, ownerIds: ReadonlySet<string>) => {
       if (!ownerIds.has(hookIDRef.current!)) {
         return;
@@ -348,7 +356,7 @@ export function useAutosave<TVars>({
     entry.listeners.add(listener);
     return () => {
       entry.listeners.delete(listener);
-      maybeEvictQueue(serializedKey, entry);
+      maybeEvictQueue(queryClient, serializedKey, entry);
       if (lingerTimerRef.current) {
         clearTimeout(lingerTimerRef.current);
         lingerTimerRef.current = null;
@@ -356,7 +364,7 @@ export function useAutosave<TVars>({
     };
     // queryKey identity can change per render; `serializedKey` is the real dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serializedKey]);
+  }, [queryClient, serializedKey]);
 
   const dispatch = useCallback(
     (vars: TVars) => {
@@ -372,7 +380,7 @@ export function useAutosave<TVars>({
         }
       }
 
-      const entry = getQueue(queryKey);
+      const entry = getQueue(queryClient, queryKey);
       // First dispatcher wins on coalesce: if two components share a queryKey
       // with different coalesce fns, the first one registered is used for all
       // follow-ups. This keeps merges deterministic rather than dependent on

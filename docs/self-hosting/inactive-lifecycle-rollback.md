@@ -91,11 +91,12 @@ migrations. The reverted runtime includes schema 393 for package-registry
 credentials, schema 394 for the workspace-preparation phase, schema 395 for
 applied size-limit overrides, schema 396 for automation comment updates,
 schema 397 for review-history receipt roles, and schema 398 for automation
-inline reviews. It retains the normal migration runner.
+inline reviews, and schema 399 for repository code review policies. It retains
+the normal migration runner.
 
-For this source revert, `migrate up` checks clean schemas 392 through 398 for disabled
+For this source revert, `migrate up` checks clean schemas 392 through 399 for disabled
 participation and absence of incompatible lifecycle/caller history before making
-changes. It verifies the same inactive-state conditions at clean schema 398 after
+changes. It verifies the same inactive-state conditions at clean schema 399 after
 migration, including on fresh installations and no-change runs. Unsupported later
 schemas fail closed. These checks do not disable activation or delete retained
 history. A refusal requires investigation; do not bypass it or run down migrations.
@@ -133,3 +134,20 @@ If an older release is already running with an incompatible grant, restore a
 schema-398-compatible release, clean up the grants, and verify the remaining
 actions on a fresh run before attempting the rollback again. Keep existing
 receipts throughout recovery so pending and uncertain sends can be reconciled.
+
+
+### Rolling back a release with repository code review policies
+
+Deploy schema 399 and the repository-policy-aware API and workers before enabling
+`CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. Record the immutable compatible
+release as the minimum rollback target after enabling repository writes.
+
+To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
+on the serving API. Keep schema 399 and a compatible API and workers so new
+reviews still honor repository overrides and historical decisions remain readable.
+
+The binary-only procedure above requires schema 392 or 393. Older source releases
+refuse schema 399. Once any modern repository revision exists, including a reset,
+migration 399 down refuses to alter the schema. Retain all revisions and select a
+rollback release that can resolve repository policy, apply organization changes to
+customized repositories, and authorize historical reads by scope.

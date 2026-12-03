@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { ApiError } from "@/lib/api";
 import type { CodeReviewPolicyComparison, CodeReviewPolicyVersionSummary } from "@/lib/types";
 import { CodeReviewPolicyHistory } from "./policy-history";
 
@@ -179,6 +180,25 @@ describe("CodeReviewPolicyHistory", () => {
     await waitFor(() => expect(mocks.restorePolicyVersion).toHaveBeenCalledWith("policy-2", 3));
     expect(mocks.success).toHaveBeenCalledWith("Version 2 restored as version 4");
     await waitFor(() => expect(mocks.comparePolicyVersions).toHaveBeenCalledWith("policy-4", "policy-3"));
+  });
+
+  it("names the affected repository when a restore invalidates inherited settings", async () => {
+    const user = userEvent.setup();
+    mocks.restorePolicyVersion.mockRejectedValueOnce(new ApiError("CODE_REVIEW_POLICY_INHERITANCE_CONFLICT", "Policy conflict", {
+      repositories: [
+        { repository_id: "repo-1", field: "automated_approval_policy" },
+        { repository_id: "repo-1", field: "agent_roster.require_reviewer_quorum" },
+      ],
+    }, 409));
+    renderWithProviders(<CodeReviewPolicyHistory initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : undefined} />);
+    const history = await screen.findByRole("dialog", { name: "Review policy history" });
+    await user.click(await within(history).findByRole("button", { name: /Inline comment limit changed/ }));
+    await user.click(within(history).getByRole("button", { name: "Restore as new version" }));
+    const confirmation = await screen.findByRole("alertdialog", { name: "Restore version 2?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Restore as new version" }));
+    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith("Policy version could not be restored", {
+      description: "Policy conflict. acme/api (Auto-approval guidance, Reviewer quorum)",
+    }));
   });
 
   it("compares the page-boundary version before its predecessor is loaded", async () => {

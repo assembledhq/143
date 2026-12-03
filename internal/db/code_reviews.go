@@ -148,7 +148,8 @@ func (s *CodeReviewStore) publishUpdated(ctx context.Context, metadata models.Co
 }
 
 const codeReviewPolicyColumns = `id, org_id, repository_id, active, version, enabled, approval_mode,
-		review_instructions, automated_approval_policy, description_policy, risk_policy, agent_roster, inline_comment_limit, created_by_user_id, created_at, scheduling_policy, continuation_policy`
+		review_instructions, automated_approval_policy, description_policy, risk_policy, agent_roster, inline_comment_limit, created_by_user_id, created_at, scheduling_policy, continuation_policy,
+		repository_overrides, base_org_policy_id, repository_change_kind`
 
 const codeReviewMetadataColumns = `id, org_id, session_id, repository_id, pull_request_id, policy_id,
 	base_sha, head_sha, from_fork, trigger_source, status, phase, status_code, status_message, retry_at,
@@ -434,7 +435,7 @@ func (s *CodeReviewStore) ListPolicyVersions(ctx context.Context, orgID uuid.UUI
 var ErrCodeReviewPolicyVersionConflict = errors.New("code review policy version conflict")
 
 func (s *CodeReviewStore) SavePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID) (models.CodeReviewPolicyRecord, error) {
-	return s.savePolicy(ctx, orgID, config, createdByUserID, nil, nil)
+	return s.savePolicy(ctx, orgID, config, createdByUserID, nil, nil, false, false)
 }
 
 // SavePolicyExpectingVersion saves a new policy version only if the current
@@ -444,11 +445,17 @@ func (s *CodeReviewStore) SavePolicy(ctx context.Context, orgID uuid.UUID, confi
 // updates use this so a stale agent never silently clobbers a newer human (or
 // agent) edit.
 func (s *CodeReviewStore) SavePolicyExpectingVersion(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, expectedVersion int, createdByUserID *uuid.UUID) (models.CodeReviewPolicyRecord, error) {
-	return s.savePolicy(ctx, orgID, config, createdByUserID, &expectedVersion, nil)
+	return s.savePolicy(ctx, orgID, config, createdByUserID, &expectedVersion, nil, false, false)
 }
 
-func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID, expectedVersion *int, patch json.RawMessage) (models.CodeReviewPolicyRecord, error) {
-	if patch == nil {
+// SavePolicyPreservingPromptFields applies legacy PUT omission semantics under
+// the same lock that protects the version check and dependent snapshots.
+func (s *CodeReviewStore) SavePolicyPreservingPromptFields(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, reviewInstructionsSupplied, approvalGuidanceSupplied bool, userID *uuid.UUID) (models.CodeReviewPolicyRecord, error) {
+	return s.savePolicy(ctx, orgID, config, userID, nil, nil, !reviewInstructionsSupplied, !approvalGuidanceSupplied)
+}
+
+func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID, expectedVersion *int, patch json.RawMessage, preserveReviewInstructions, preserveApprovalGuidance bool) (models.CodeReviewPolicyRecord, error) {
+	if patch == nil && !preserveReviewInstructions && !preserveApprovalGuidance {
 		if err := config.ValidatePromptFields(); err != nil {
 			return models.CodeReviewPolicyRecord{}, err
 		}
@@ -463,11 +470,8 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		"code_review_policy:"+orgID.String(),
-	); err != nil {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("acquire code review policy lock: %w", err)
+	if err := lockCodeReviewPolicy(ctx, tx, orgID); err != nil {
+		return models.CodeReviewPolicyRecord{}, err
 	}
 
 	var currentVersion int
@@ -499,6 +503,12 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 	if patch == nil && config.ContinuationPolicy == nil {
 		config.ContinuationPolicy = current.Config.ContinuationPolicy
 	}
+	if preserveReviewInstructions {
+		config.ReviewInstructions = current.Config.ReviewInstructions
+	}
+	if preserveApprovalGuidance {
+		config.AutomatedApprovalPolicy = current.Config.AutomatedApprovalPolicy
+	}
 	config.ReviewInstructions = strings.TrimSpace(config.ReviewInstructions)
 	config.AutomatedApprovalPolicy = strings.TrimSpace(config.AutomatedApprovalPolicy)
 	if err := config.ValidatePromptFields(); err != nil {
@@ -508,74 +518,30 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 	if err := config.Validate(); err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
-	version := currentVersion + 1
-	if _, err := tx.Exec(ctx, `
-		UPDATE code_review_policies
-		SET active = false
-		WHERE org_id = @org_id
-		  AND active = true
-		  AND repository_id IS NULL`, pgx.NamedArgs{
-		"org_id": orgID,
-	}); err != nil {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("inactivate code review policy: %w", err)
-	}
-	// New rows store effective values explicitly. Historical {} remains
-	// distinguishable from a deliberate reset when restoring a later version.
-	effectiveScheduling := config.SchedulingPolicy.Effective()
-	config.SchedulingPolicy = &models.CodeReviewSchedulingPolicy{AutomaticReReview: &effectiveScheduling.AutomaticReReview, QuietPeriodSeconds: &effectiveScheduling.QuietPeriodSeconds, MinimumIntervalSeconds: &effectiveScheduling.MinimumIntervalSeconds}
-	schedulingPolicy, err := json.Marshal(config.SchedulingPolicy)
+	changedKeys, err := repositoryPolicyChangedKeys(current.Config, config, nil, nil)
 	if err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
-	continuationPolicy, err := json.Marshal(config.ContinuationPolicy.Effective())
-	if err != nil {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("marshal code review continuation policy: %w", err)
-	}
-	descriptionPolicy, riskPolicy, agentRoster, err := marshalCodeReviewPolicyParts(config)
+	customized, err := prepareRepositoryPolicyUpdates(ctx, tx, orgID, config)
 	if err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
-	rows, err := tx.Query(ctx, `
-			INSERT INTO code_review_policies (
-				org_id, repository_id, active, version, enabled, approval_mode, review_instructions, automated_approval_policy, description_policy,
-				risk_policy, agent_roster, inline_comment_limit, created_by_user_id, scheduling_policy, continuation_policy
-			) VALUES (
-				@org_id, NULL, true, @version, @enabled, @approval_mode, @review_instructions, @automated_approval_policy, @description_policy,
-				@risk_policy, @agent_roster, @inline_comment_limit, @created_by_user_id, @scheduling_policy, @continuation_policy
-			)
-			RETURNING `+codeReviewPolicyColumns, pgx.NamedArgs{
-		"org_id":                    orgID,
-		"version":                   version,
-		"enabled":                   config.Enabled,
-		"approval_mode":             config.ApprovalMode,
-		"review_instructions":       config.ReviewInstructions,
-		"automated_approval_policy": config.AutomatedApprovalPolicy,
-		"scheduling_policy":         schedulingPolicy,
-		"continuation_policy":       continuationPolicy,
-		"description_policy":        descriptionPolicy,
-		"risk_policy":               riskPolicy,
-		"agent_roster":              agentRoster,
-		"inline_comment_limit":      config.InlineCommentLimit,
-		"created_by_user_id":        createdByUserID,
+	if err := deactivatePolicy(ctx, tx, orgID, nil); err != nil {
+		return models.CodeReviewPolicyRecord{}, err
+	}
+	record, err := insertPolicyRecord(ctx, tx, policyInsert{
+		orgID: orgID, active: true, version: currentVersion + 1, config: config, userID: createdByUserID,
 	})
 	if err != nil {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("insert code review policy: %w", err)
+		return models.CodeReviewPolicyRecord{}, err
 	}
-	record, err := collectOneCodeReviewPolicy(rows)
+	propagated, err := saveRepositoryPolicyUpdates(ctx, tx, orgID, record.ID, createdByUserID, customized)
 	if err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
-	var rankJobID uuid.UUID
-	if s.jobs != nil {
-		dedupeKey := "rank_code_review_disputes:policy:" + orgID.String() + ":" + record.ID.String()
-		rankJobID, err = s.jobs.EnqueueInTxWithOpts(ctx, tx, orgID, EnqueueOpts{
-			Queue: "feedback", JobType: models.JobTypeRankCodeReviewDispute,
-			Payload: models.CodeReviewInsightPayload{OrgID: orgID}, Priority: 2,
-			DedupeKey: &dedupeKey, MaxAttempts: 6,
-		})
-		if err != nil {
-			return models.CodeReviewPolicyRecord{}, fmt.Errorf("enqueue policy supersession rank refresh: %w", err)
-		}
+	rankJobID, err := s.enqueuePolicyRankRefresh(ctx, tx, orgID, record.ID)
+	if err != nil {
+		return models.CodeReviewPolicyRecord{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return models.CodeReviewPolicyRecord{}, fmt.Errorf("commit code review policy tx: %w", err)
@@ -591,6 +557,8 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 		Int("review_instructions_runes", utf8.RuneCountInString(record.ReviewInstructions)).
 		Int("automated_approval_policy_runes", utf8.RuneCountInString(record.AutomatedApprovalPolicy)).
 		Msg("saved code review policy version")
+	record.ChangedKeys = changedKeys
+	record.PropagatedRepositoryVersions = propagated
 	return record, nil
 }
 
@@ -1470,7 +1438,7 @@ func (s *CodeReviewStore) CancelReview(ctx context.Context, orgID, sessionID uui
 // row as the history and pagination identity.
 const codeReviewCurrentAssessmentJoin = `
 			LEFT JOIN LATERAL (
-				SELECT a.decision,a.acceptable,a.risk_reason_details,a.rendered_body,a.github_review_id,a.github_review_url,a.completed_at,a.publication_key
+				SELECT a.policy_id,a.decision,a.acceptable,a.risk_reason_details,a.rendered_body,a.github_review_id,a.github_review_url,a.completed_at,a.publication_key
 				FROM code_review_revision_assessments a
 				WHERE a.org_id=m.org_id AND a.session_id=m.session_id AND a.status='completed' AND a.superseded_by_assessment_id IS NULL
 				ORDER BY a.generation DESC LIMIT 1
@@ -1483,7 +1451,8 @@ const codeReviewCurrentDecision = `(CASE WHEN ` + codeReviewUnpublishedTerminalS
 const codeReviewCurrentAcceptable = `(CASE WHEN ` + codeReviewUnpublishedTerminalSQL + ` THEN NULL ELSE COALESCE(ca.acceptable,m.acceptable) END)`
 
 const codeReviewListItemSelect = `
-			SELECT m.id, m.org_id, m.session_id, m.repository_id, m.pull_request_id, m.policy_id,
+			SELECT m.id, m.org_id, m.session_id, m.repository_id, m.pull_request_id,
+			       (CASE WHEN ca.decision IS NOT NULL THEN ca.policy_id ELSE m.policy_id END) AS policy_id,
 			       m.base_sha, m.head_sha, m.from_fork, m.trigger_source, m.status, m.phase, m.status_code,
 			       m.status_message, m.retry_at, m.last_error_at, m.retryable_failure, ` + codeReviewCurrentDecision + ` AS decision, ` + codeReviewCurrentAcceptable + ` AS acceptable, m.stale,
 			       m.superseded_by_session_id, COALESCE(ca.publication_key,m.review_output_key) AS review_output_key, m.prompt_record_key, ` + codeReviewCurrentGitHubReviewID + ` AS github_review_id,
@@ -1517,8 +1486,9 @@ const codeReviewListItemSelect = `
 			               SELECT policy.enabled
 			               FROM code_review_policies policy
 			               WHERE policy.org_id = m.org_id
-			                 AND policy.repository_id IS NULL
+			                 AND (policy.repository_id = m.repository_id OR policy.repository_id IS NULL)
 			                 AND policy.active = true
+			               ORDER BY (policy.repository_id IS NULL)
 			               LIMIT 1
 			           ), true)
 			       ) AS retry_eligible,
@@ -2976,11 +2946,13 @@ func collectOneCodeReviewGitHubTriggerSetting(rows pgx.Rows) (models.CodeReviewG
 	return setting, nil
 }
 
-func scanCodeReviewPolicy(rows pgx.Rows) (models.CodeReviewPolicyRecord, error) {
+func scanCodeReviewPolicy(rows pgx.Rows, extra ...any) (models.CodeReviewPolicyRecord, error) {
 	var record models.CodeReviewPolicyRecord
 	var descriptionPolicy, riskPolicy, agentRoster, schedulingPolicy, continuationPolicy []byte
-	if err := rows.Scan(&record.ID, &record.OrgID, &record.RepositoryID, &record.Active, &record.Version, &record.Enabled, &record.ApprovalMode,
-		&record.ReviewInstructions, &record.AutomatedApprovalPolicy, &descriptionPolicy, &riskPolicy, &agentRoster, &record.InlineCommentLimit, &record.CreatedByUserID, &record.CreatedAt, &schedulingPolicy, &continuationPolicy); err != nil {
+	dest := []any{&record.ID, &record.OrgID, &record.RepositoryID, &record.Active, &record.Version, &record.Enabled, &record.ApprovalMode,
+		&record.ReviewInstructions, &record.AutomatedApprovalPolicy, &descriptionPolicy, &riskPolicy, &agentRoster, &record.InlineCommentLimit,
+		&record.CreatedByUserID, &record.CreatedAt, &schedulingPolicy, &continuationPolicy, &record.RepositoryOverrides, &record.BaseOrgPolicyID, &record.RepositoryChangeKind}
+	if err := rows.Scan(append(dest, extra...)...); err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
 	if string(schedulingPolicy) != "{}" {
@@ -3002,7 +2974,11 @@ func scanCodeReviewPolicy(rows pgx.Rows) (models.CodeReviewPolicyRecord, error) 
 	if err := json.Unmarshal(agentRoster, &record.AgentRoster); err != nil {
 		return models.CodeReviewPolicyRecord{}, fmt.Errorf("decode code review agent roster: %w", err)
 	}
-	record.DescriptionPolicy = models.ResolveCodeReviewPolicyConfig(&models.CodeReviewPolicyConfig{DescriptionPolicy: record.DescriptionPolicy}).DescriptionPolicy
+	if record.RepositoryOverrides == nil {
+		record.DescriptionPolicy = models.ResolveCodeReviewPolicyConfig(&models.CodeReviewPolicyConfig{DescriptionPolicy: record.DescriptionPolicy}).DescriptionPolicy
+	} else {
+		record.RiskPolicy = record.Config().RiskPolicy
+	}
 	return record, nil
 }
 

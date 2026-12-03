@@ -38,6 +38,7 @@ func refreshUnsentCodeReviewEvidence(ctx context.Context, services *Services, a 
 	return refresher.RefreshUnsentEvidenceAssessment(ctx, a.OrgID, a.ID, reason)
 }
 
+var errCodeReviewUnsentIneligible = errors.New("review became ineligible before publication")
 var errCodeReviewUnsentInputsChanged = errors.New("assessment inputs changed before publication send")
 var errCodeReviewPublicationSuperseded = errors.New("assessment publication superseded and full fallback queued")
 
@@ -130,6 +131,9 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 				if policyErr != nil {
 					return policyErr
 				}
+				if policy.RepositoryID != nil && *policy.RepositoryID != a.RepositoryID {
+					return errors.New("captured recheck policy belongs to another repository")
+				}
 				if time.Now().After(codeReviewAgentDeadline(policy.Config(), dispatch.CreatedAt)) {
 					return failCodeReviewRecheck(ctx, stores, services, a, "orchestrator continuation exceeded review deadline", false)
 				}
@@ -183,6 +187,9 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 		}
 		capture, err := services.CodeReviewInputCapture.CaptureAssessmentInputs(ctx, captureRequest)
 		if err != nil {
+			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+				return supersedeIneligibleCodeReviewRecheck(ctx, stores, a, false)
+			}
 			if errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) {
 				return failCodeReviewRecheck(ctx, stores, services, a, "assessment inputs cannot establish reusable coverage", false)
 			}
@@ -273,6 +280,9 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 		captureRequest.CapturedContract = &manifest.Contract
 		fresh, err := services.CodeReviewInputCapture.CaptureAssessmentInputs(ctx, captureRequest)
 		if err != nil {
+			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+				return supersedeIneligibleCodeReviewRecheck(ctx, stores, a, false)
+			}
 			if errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) {
 				return failCodeReviewRecheck(ctx, stores, services, a, "assessment inputs cannot establish reusable coverage", false)
 			}
@@ -306,7 +316,7 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 			VisualEvidence:        fresh.VisualEvidence,
 			AssessedAt:            time.Now().UTC(),
 			SessionURL:            codeReviewAssessmentURL(services.FrontendURL, a.ID),
-			PolicySettingsURL:     codeReviewPolicySettingsURL(services.FrontendURL),
+			PolicySettingsURL:     codeReviewPolicySettingsURL(services.FrontendURL, a.RepositoryID),
 			EvidenceRecheckURL:    codeReviewEvidenceRecheckURL(services, fresh.Policy.Config(), a.ID, true),
 			ReviewProvenance:      "Code review reused from assessment `" + baseline.ID.String() + "`. Updated evidence was checked in this assessment.",
 		})
@@ -417,6 +427,26 @@ func failCodeReviewRecheck(ctx context.Context, stores *Stores, services *Servic
 	if full {
 		return queueCodeReviewRecheckFallback(ctx, services, a, reason)
 	}
+	return nil
+}
+
+// The terminal status is durable before scheduler cleanup. A supervisor replay
+// settles a superseded assessment again without starting a replacement.
+func supersedeIneligibleCodeReviewRecheck(ctx context.Context, stores *Stores, a models.CodeReviewAssessment, publicationReserved bool) error {
+	var err error
+	if publicationReserved {
+		err = stores.CodeReviewAssessments.SupersedeUnsentPublication(ctx, a.OrgID, a.ID, a.Generation, a.InputDigest, errCodeReviewUnsentIneligible.Error())
+	} else {
+		err = stores.CodeReviewAssessments.Supersede(ctx, a.OrgID, a.ID, a.Generation, a.InputDigest, errCodeReviewUnsentIneligible.Error())
+	}
+	if err != nil {
+		return err
+	}
+	if err := settleCodeReviewAssessment(ctx, stores, a); err != nil {
+		return err
+	}
+	a.Status = models.CodeReviewAssessmentSuperseded
+	stores.CodeReviews.PublishAssessmentUpdated(ctx, a)
 	return nil
 }
 
@@ -536,8 +566,11 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				return captureErr
 			}
 			allowWrite = captureErr == nil && fresh.Manifest.InputDigest == a.InputDigest
-			inputsChanged = captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable)
+			inputsChanged = captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable) || errors.Is(captureErr, codereviewsvc.ErrReviewIneligible)
 			if inputsChanged && current.PublicationState == models.CodeReviewPublicationReserved {
+				if errors.Is(captureErr, codereviewsvc.ErrReviewIneligible) {
+					return errCodeReviewUnsentIneligible
+				}
 				return errCodeReviewUnsentInputsChanged
 			}
 		}
@@ -596,6 +629,12 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		}
 		return complete()
 	})
+	if errors.Is(err, errCodeReviewUnsentIneligible) {
+		if settleErr := supersedeIneligibleCodeReviewRecheck(ctx, stores, a, true); settleErr != nil {
+			return settleErr
+		}
+		return errCodeReviewPublicationSuperseded
+	}
 	if errors.Is(err, errCodeReviewUnsentInputsChanged) {
 		reason := "inputs changed before publication"
 		if refreshErr := refreshUnsentCodeReviewEvidence(ctx, services, a, reason); refreshErr != nil {

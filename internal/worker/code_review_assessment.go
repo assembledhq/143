@@ -19,6 +19,10 @@ import (
 )
 
 var errFullAssessmentInputsChanged = errors.New("full assessment inputs changed before publication")
+
+const fullAssessmentIneligibleReason = "review no longer eligible"
+const fullAssessmentIneligibleDetail = "full_review:" + fullAssessmentIneligibleReason
+
 var errFullAssessmentFreshnessInconclusive = errors.New("visual evidence temporarily unavailable during publication verification")
 
 type fullAssessmentQueuedIdentityChanged struct {
@@ -62,6 +66,9 @@ func captureFreshFullAssessment(ctx context.Context, services *Services, job run
 		OrgID: job.OrgID, RepositoryID: job.RepositoryID, PullRequestID: job.PullRequestID, SessionID: job.SessionID, AssessmentID: assessment.ID,
 		RequestContext: job.RequestContext, Fresh: true, CapturedContract: &baseline.Contract,
 	})
+	if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+		return fresh, fmt.Errorf("%w: %w", errFullAssessmentInputsChanged, err)
+	}
 	if err != nil {
 		return fresh, classifyGitHubJobError(err, job.SessionID.String())
 	}
@@ -241,7 +248,33 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	attemptStartedReserved := false
 	var onSubmitError func(context.Context, error) error
 	var preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-	if assessment != nil {
+	if assessment == nil {
+		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+			active, err := db.NewCodeReviewStore(lockDB).ResolveRepositoryReviewPolicy(lockCtx, job.OrgID, job.RepositoryID)
+			if err != nil {
+				return codereviewsvc.SubmitReviewResult{}, false, err
+			}
+			if active.Config.Enabled && active.Policy != nil && active.Policy.ID == job.PolicyID {
+				return codereviewsvc.SubmitReviewResult{}, false, nil
+			}
+			// Legacy jobs have no transactional send receipt. A previous attempt
+			// may have reached GitHub before crashing, so check its marker first.
+			reconciler, ok := services.CodeReviews.(interface {
+				ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+			})
+			if !ok {
+				return codereviewsvc.SubmitReviewResult{}, false, errors.New("stale code review requires read-only publication reconciliation")
+			}
+			result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, request)
+			if err != nil || found {
+				return result, found, err
+			}
+			if !active.Config.Enabled {
+				return result, false, fmt.Errorf("%w: %w", errFullAssessmentInputsChanged, codereviewsvc.ErrAssessmentPolicyDisabled)
+			}
+			return result, false, errFullAssessmentInputsChanged
+		}
+	} else {
 		onSubmitError = func(lockCtx context.Context, submitErr error) error {
 			return reconcileRejectedCodeReviewPublication(lockCtx, stores, *assessment, attemptStartedReserved, submitErr)
 		}
@@ -346,8 +379,20 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, preSubmit, onSubmitError, assessment != nil)
 	if err != nil {
+		if assessment == nil && errors.Is(err, errFullAssessmentInputsChanged) {
+			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+				if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil); settleErr != nil {
+					return submission, submitted, settleErr
+				}
+				return submission, submitted, errCodeReviewPublicationSuperseded
+			}
+			if handoffErr := replaceLegacyReviewForChangedPolicy(ctx, stores, services, job, metadata); handoffErr != nil {
+				return submission, submitted, handoffErr
+			}
+			return submission, submitted, errCodeReviewPublicationSuperseded
+		}
 		if assessment != nil && (errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)) {
-			if supersedeErr := supersedeUnsentFullPublication(ctx, stores, services, *assessment); supersedeErr != nil {
+			if supersedeErr := supersedeUnsentFullPublication(ctx, stores, services, job, *assessment, err); supersedeErr != nil {
 				return submission, submitted, supersedeErr
 			}
 			return submission, submitted, errCodeReviewPublicationSuperseded
@@ -367,9 +412,26 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	return submission, submitted, nil
 }
 
-func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment) error {
+func replaceLegacyReviewForChangedPolicy(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata) error {
+	pr, err := stores.PullRequests.GetByID(ctx, job.OrgID, job.PullRequestID)
+	if err != nil {
+		return capturedIdentityHandoffRetry(fmt.Errorf("load pull request for replacement: %w", err))
+	}
+	head, base := codeReviewCurrentRevision(pr, nil)
+	return supersedeCodeReviewAfterReplacement(ctx, stores, services, *zerolog.Ctx(ctx), job, metadata, pr, codereviewsvc.ReviewChangedInput{
+		GitHubRepo: pr.GitHubRepo, GitHubPRNumber: pr.GitHubPRNumber, GitHubPRURL: pr.GitHubPRURL,
+		PullRequestTitle: pr.Title, PullRequestAuthor: codeReviewAuthor(job, pr), BaseSHA: base, HeadSHA: head,
+		FromFork: job.FromFork,
+	}, []string{"policy_id"}, "repository review policy changed before publication")
+}
+
+func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, assessment models.CodeReviewAssessment, cause error) error {
 	const reason = "inputs changed before publication"
-	const detail = "full_review:" + reason
+	detail := "full_review:" + reason
+	ineligible := errors.Is(cause, codereviewsvc.ErrReviewIneligible) || stringPtrValue(assessment.FailureDetail) == fullAssessmentIneligibleDetail
+	if ineligible {
+		detail = fullAssessmentIneligibleDetail
+	}
 	current, err := stores.CodeReviewAssessments.GetByID(ctx, assessment.OrgID, assessment.ID)
 	if err != nil {
 		return err
@@ -385,6 +447,9 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 	} else if current.Status != models.CodeReviewAssessmentSuperseded || current.FailureDetail == nil || *current.FailureDetail != detail {
 		return db.ErrCodeReviewAssessmentState
 	}
+	if ineligible {
+		return retireIneligibleFullReview(ctx, stores, services, job, &current.ID)
+	}
 	if _, err := stores.CodeReviews.MarkStale(ctx, current.OrgID, current.SessionID, reason); err != nil {
 		return err
 	}
@@ -399,6 +464,22 @@ func supersedeUnsentFullPublication(ctx context.Context, stores *Stores, service
 		return errors.New("full assessment replacement scheduler unavailable")
 	}
 	return fallback.FallbackAssessmentToFull(ctx, current.OrgID, current.ID, reason)
+}
+
+func retireIneligibleFullReview(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, assessmentID *uuid.UUID) error {
+	if stores.ThreadSendTx == nil {
+		return errors.New("ineligible full review settlement requires transaction support")
+	}
+	if err := db.NewCodeReviewScheduleStore(stores.ThreadSendTx).SettleIneligibleFullReview(ctx, job.OrgID, job.RepositoryID, job.PullRequestID, job.SessionID, assessmentID, fullAssessmentIneligibleReason); err != nil {
+		return err
+	}
+	logger := *zerolog.Ctx(ctx)
+	if err := cancelActiveCodeReviewThreads(ctx, stores, services, logger, job); err != nil {
+		return err
+	}
+	reconcileCodeReviewSessionStale(ctx, stores, logger, job)
+	enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
+	return nil
 }
 
 func fullAssessmentCoverage(policy models.CodeReviewPolicyConfig, results []models.CodeReviewAgentResult, manifest codereviewsvc.ReviewInputManifest) bool {
@@ -611,7 +692,7 @@ func resumeStagedFullAssessment(ctx context.Context, stores *Stores, services *S
 			return errCodeReviewPublicationSuperseded
 		}
 		if strings.HasPrefix(*assessment.FailureDetail, "full_review:") {
-			if err := supersedeUnsentFullPublication(ctx, stores, services, assessment); err != nil {
+			if err := supersedeUnsentFullPublication(ctx, stores, services, job, assessment, nil); err != nil {
 				return err
 			}
 			return errCodeReviewPublicationSuperseded
@@ -647,7 +728,7 @@ func resumeStagedFullAssessment(ctx context.Context, stores *Stores, services *S
 	if assessment.PublicationState == models.CodeReviewPublicationNotStarted {
 		if err := verifyFullAssessmentWithoutPublisher(ctx, services, job, assessment); err != nil {
 			if errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) {
-				if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, assessment); recoveryErr != nil {
+				if recoveryErr := supersedeUnsentFullPublication(ctx, stores, services, job, assessment, err); recoveryErr != nil {
 					return recoveryErr
 				}
 				return errCodeReviewPublicationSuperseded

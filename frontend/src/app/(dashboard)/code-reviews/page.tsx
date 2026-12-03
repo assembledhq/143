@@ -76,6 +76,9 @@ import { AssessmentFromLink, ReviewAssessmentDialog, assessmentForReview } from 
 import { activeAssessmentState } from "@/lib/code-review-assessment-state";
 import { RecheckFromComment } from "@/components/code-review/recheck-from-comment";
 import { ScheduledReviews } from "@/components/code-review/scheduling";
+import { createRepositoryPolicyDraftStore, policyInheritanceConflictDetails } from "@/lib/repository-review-policy";
+import { RepositoryPolicyEditor } from "@/components/code-review/repository-policy-editor";
+import { PolicySelect } from "@/components/code-review/repository-policy-fields";
 import { CodeReviewPolicyHistory } from "@/components/code-review/policy-history";
 import { SortableTableHeader } from "@/components/sortable-table-header";
 import {
@@ -531,6 +534,7 @@ function normalizeOrchestratorReasoningEffort(config: CodeReviewPolicyConfig): v
 export default function CodeReviewsPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const policyDraftOrg = getActiveOrgId() ?? user?.org_id ?? "";
   const canManagePolicy = user?.role === "admin";
   const canFileDisputes = user?.role === "admin" || user?.role === "member";
   const canRetryReviews = canFileDisputes;
@@ -560,6 +564,12 @@ export default function CodeReviewsPage() {
     },
     [setTabParam],
   );
+  const [policyRepositoryID, setPolicyRepositoryID] = useQueryState("policy_repository_id", parseAsString.withOptions({ history: "push" }));
+  const [organizationHistoryOpen, setOrganizationHistoryOpen] = useState(false);
+  const [organizationDraftErrors, setOrganizationDraftErrors] = useState<Record<string, { error: ApiError; draft: CodeReviewPolicyConfig } | undefined>>({});
+  const organizationDraftError = organizationDraftErrors[policyDraftOrg];
+  const repositoryDraftKey = JSON.stringify([policyDraftOrg, policyRepositoryID]);
+  const [repositoryDraftStore] = useState(createRepositoryPolicyDraftStore);
   const [repositoryFilter, setRepositoryFilter] = useQueryState("repository", parseAsString.withDefault(ALL_REPOSITORIES));
   const [outcomeFilter, setOutcomeParam] = useQueryState("outcome", parseAsStringLiteral(OUTCOME_FILTER_VALUES).withDefault(ALL_OUTCOMES));
   const [timeRangeFilter, setTimeRangeParam] = useQueryState("range", TIME_RANGE_FILTER_PARSER);
@@ -617,9 +627,13 @@ export default function CodeReviewsPage() {
     field: "review_instructions" | "automated_approval_policy";
     example: CodeReviewPromptExampleOption | CodeReviewAutomatedApprovalExampleOption;
   } | null>(null);
-  const [invalidPolicyField, setInvalidPolicyField] = useState<string | null>(null);
+  const [invalidPolicyFields, setInvalidPolicyFields] = useState<Record<string, string | null>>({});
+  const invalidPolicyField = invalidPolicyFields[policyDraftOrg] ?? null;
+  const setInvalidPolicyField = (field: string | null, org = policyDraftOrg) =>
+    setInvalidPolicyFields((previous) => ({ ...previous, [org]: field }));
   const promptDraftsRef = useRef<Partial<Record<"review_instructions" | "automated_approval_policy", PromptDraftHandle>>>({});
   const saveSourceByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>());
+  const organizationByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, string>());
   const persistedPromptsRef = useRef({
     scope: "",
     review_instructions: "",
@@ -1010,6 +1024,18 @@ export default function CodeReviewsPage() {
   // config built from the freshest cache value (per settings/AGENTS.md), so
   // back-to-back edits never clobber one another.
   const config = policyQuery.data?.data.config ?? null;
+  const repositoryScopeAvailable = policyQuery.data?.data.capabilities?.repository_policy_writes === true ||
+    policyQuery.data?.data.capabilities?.repository_policy_history === true;
+  const selectedPolicyRepository = repositories.find((repository) => repository.id === policyRepositoryID);
+  const policyRepositoryOptions = [
+    { value: "organization", label: "Organization defaults" },
+    ...repositories.filter((repository) => repository.status !== "disconnected" || repository.id === policyRepositoryID)
+      .map((repository) => ({ value: repository.id, label: repository.full_name })),
+    ...(policyRepositoryID && !selectedPolicyRepository ? [{ value: policyRepositoryID, label: "Selected repository" }] : []),
+  ];
+  const selectedPolicyTrigger = githubTriggerStatuses.find((trigger) => trigger.repository_id === policyRepositoryID);
+  const policyRepositoryName = (id: string) => repositories.find((repository) => repository.id === id)?.full_name ??
+    githubTriggerStatuses.find((trigger) => trigger.repository_id === id)?.repository_full_name;
   if (config && persistedPromptsRef.current.scope !== "organization") {
     persistedPromptsRef.current = {
       scope: "organization",
@@ -1031,12 +1057,19 @@ export default function CodeReviewsPage() {
   const coalescePolicy = useCallback((queued: CodeReviewPolicyConfig, incoming: CodeReviewPolicyConfig) => {
     const merged = coalesceCodeReviewPolicy(queued, incoming);
     saveSourceByConfigRef.current.set(merged, saveSourceByConfigRef.current.get(incoming) ?? "manual");
+    const org = organizationByConfigRef.current.get(incoming);
+    if (org !== undefined) organizationByConfigRef.current.set(merged, org);
     return merged;
   }, []);
   const autosave = useAutosave<CodeReviewPolicyConfig>({
     queryKey: queryKeys.codeReviews.policy,
     mutationFn: async (next: CodeReviewPolicyConfig) => {
       try {
+        const activeOrganization = getActiveOrgId();
+        const destination = organizationByConfigRef.current.get(next) ?? policyDraftOrg;
+        if (activeOrganization && destination && activeOrganization !== destination) {
+          throw new ApiError("CODE_REVIEW_POLICY_VERSION_CONFLICT", "Switch back to the organization to save this draft.");
+        }
         const current = queryClient.getQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy);
         const saved = await api.codeReviews.patchPolicy({
           config: policyPatchFor(next),
@@ -1056,9 +1089,14 @@ export default function CodeReviewsPage() {
     applyOptimistic: applyCodeReviewPolicyOptimistic,
     coalesce: coalescePolicy,
     debounceMs: 0,
-    onError: (error) => {
+    errorMessage: (error) => apiErrorMessage(error) ?? "Policy change could not be saved.",
+    onError: (error, draft) => {
+      const org = organizationByConfigRef.current.get(draft) ?? policyDraftOrg;
+      if (error instanceof ApiError && (error.code === "CODE_REVIEW_POLICY_VERSION_CONFLICT" || error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT")) {
+        setOrganizationDraftErrors((previous) => ({ ...previous, [org]: { error, draft } }));
+      }
       if (error instanceof ApiError && error.details && typeof error.details === "object" && "field" in error.details) {
-        setInvalidPolicyField(String((error.details as { field: unknown }).field));
+        setInvalidPolicyField(String((error.details as { field: unknown }).field), org);
       }
     },
     onSuccess: (saved) => {
@@ -1069,9 +1107,11 @@ export default function CodeReviewsPage() {
           automated_approval_policy: saved.automated_approval_policy,
         };
       }
-      setInvalidPolicyField(null);
+      setInvalidPolicyField(null, organizationByConfigRef.current.get(saved) ?? policyDraftOrg);
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
     },
   });
   const readLatestConfig = (): CodeReviewPolicyConfig | null =>
@@ -1230,6 +1270,7 @@ export default function CodeReviewsPage() {
     if (!base) return null;
     const next = clonePolicy(base);
     mutate(next);
+    organizationByConfigRef.current.set(next, policyDraftOrg);
     return trackPolicyDraft(base, next);
   };
   // Instant commit for toggles/selects/buttons.
@@ -1612,6 +1653,45 @@ export default function CodeReviewsPage() {
           </PageTabContent>
 
           <PageTabContent value="policy">
+            {repositoryScopeAvailable ? <div className="mb-4 max-w-sm space-y-1">
+              <p className="text-sm font-medium">Policy scope</p>
+              <PolicySelect label="Policy scope" value={policyRepositoryID ?? "organization"} options={policyRepositoryOptions}
+                onChange={(scope) => void setPolicyRepositoryID(scope === "organization" ? null : scope)} />
+            </div> : null}
+            {policyRepositoryID ? <div className="space-y-6">
+              {!repositoryScopeAvailable ? <Button type="button" variant="outline" size="sm" onClick={() => void setPolicyRepositoryID(null)}>Organization defaults</Button> : null}
+              <RepositoryPolicyEditor
+                key={repositoryDraftKey}
+                repositoryID={policyRepositoryID}
+                repositoryName={selectedPolicyRepository?.full_name ?? selectedPolicyTrigger?.repository_full_name ?? "Selected repository"}
+                canManage={canManagePolicy}
+                organizationID={policyDraftOrg}
+                draftScope={repositoryDraftKey}
+                draftStore={repositoryDraftStore}
+                onOrganizationHistory={() => {
+                  setOrganizationHistoryOpen(true);
+                  void setPolicyRepositoryID(null);
+                }}
+                groups={codeReviewModelGroups}
+                examples={promptExamplesQuery.data?.data}
+                recommendedPrompt={DEFAULT_AUTOMATED_APPROVAL_POLICY}
+                connection={<SectionGroup title="GitHub reviewer connection" variant="bordered" headingLevel={3}>
+                <GitHubTriggerPanel
+                  repositoryName={selectedPolicyRepository?.full_name ?? selectedPolicyTrigger?.repository_full_name ?? "Selected repository"}
+                  trigger={selectedPolicyTrigger}
+                  isLoading={githubTriggerStatusesQuery.isLoading}
+                  errorMessage={apiErrorMessage(githubTriggerStatusesQuery.error)}
+                  setupErrorMessage={setupGitHubTrigger.variables === policyRepositoryID ? apiErrorMessage(setupGitHubTrigger.error) : null}
+                  setupPending={setupGitHubTrigger.isPending && setupGitHubTrigger.variables === policyRepositoryID}
+                  deletePending={deleteGitHubTrigger.isPending && deleteGitHubTrigger.variables === policyRepositoryID}
+                  canManage={canManagePolicy}
+                  onSetup={() => setupGitHubTrigger.mutate(policyRepositoryID)}
+                  onReconnect={openAddRepository}
+                  onDelete={() => deleteGitHubTrigger.mutate(policyRepositoryID)}
+                />
+              </SectionGroup>}
+              />
+            </div> : <>
             <SectionGroup
               title="Organization review policy"
               description="How the reviewer bot handles pull requests across this organization."
@@ -1621,6 +1701,23 @@ export default function CodeReviewsPage() {
               {!canManagePolicy ? (
               <p className="text-sm text-muted-foreground">You have view-only access to this policy. An organization administrator can change review behavior and GitHub setup.</p>
               ) : null}
+              {canManagePolicy && organizationDraftError ? <div className="space-y-2">
+                <ErrorNotice title={organizationDraftError.error.message} description={policyInheritanceConflictDetails(
+                  organizationDraftError.error.details,
+                  policyRepositoryName,
+                ) || "Your changes are available to retry on the latest version."} />
+                <div className="flex flex-wrap gap-2">
+                  <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
+                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving"} onClick={() => {
+                      setOrganizationDraftErrors((previous) => ({ ...previous, [policyDraftOrg]: undefined }));
+                      autosave.save(organizationDraftError.draft);
+                    }}>Retry draft</Button>
+                  </DisabledTooltip>
+                  <Button type="button" size="sm" variant="outline" onClick={() =>
+                    setOrganizationDraftErrors((previous) => ({ ...previous, [policyDraftOrg]: undefined }))
+                  }>Discard draft</Button>
+                </div>
+              </div> : null}
               <fieldset disabled={!canManagePolicy} className="space-y-6">
                 <SectionGroup title="Review behavior" variant="bordered" headingLevel={3}>
                   <OutcomeControl
@@ -1652,6 +1749,7 @@ export default function CodeReviewsPage() {
                   <PolicySummary config={config} />
                 </SectionGroup>
                 <PolicyPromptComposer
+                  key={`${policyDraftOrg}:approval-prompt`}
                   field="automated_approval_policy"
                   config={config}
                   autosave={autosave}
@@ -1672,6 +1770,7 @@ export default function CodeReviewsPage() {
                   invalidPolicyField={invalidPolicyField}
                 />
                 <PolicyPromptComposer
+                  key={`${policyDraftOrg}:review-instructions`}
                   field="review_instructions"
                   config={config}
                   autosave={autosave}
@@ -1780,7 +1879,11 @@ export default function CodeReviewsPage() {
                   ) : null}
                 </div>
               </SectionGroup>
-            <CodeReviewPolicyHistory />
+            <CodeReviewPolicyHistory
+              initiallyOpen={organizationHistoryOpen}
+              onClose={() => setOrganizationHistoryOpen(false)}
+              repositoryName={policyRepositoryName}
+            />
             </SectionGroup>
             <CodeReviewPromptExampleDialog
               selection={promptExample}
@@ -1808,22 +1911,6 @@ export default function CodeReviewsPage() {
                 setPromptExample(null);
               }}
             />
-            <GitHubReviewerConnectionSheet
-              open={addRepositoryOpen}
-              onOpenChange={changeAddRepositoryOpen}
-              canManage={canManagePolicy}
-              githubConnected={!!githubIntegration}
-              githubStatusLoading={integrationsQuery.isLoading}
-              githubStatusError={apiErrorMessage(integrationsQuery.error) ?? undefined}
-              onRetryGithubStatus={() => void integrationsQuery.refetch()}
-              installationId={githubIntegration?.github_installation_id}
-              accountConnected={githubAccountQuery.data?.connected ?? false}
-              accountNeedsReconnect={githubAccountQuery.data?.needs_reconnect ?? false}
-              accountStatusLoading={githubAccountQuery.isLoading}
-              accountStatusError={apiErrorMessage(githubAccountQuery.error) ?? undefined}
-              onRetryAccountStatus={() => void githubAccountQuery.refetch()}
-              triggerStatuses={githubTriggerStatuses}
-            />
             <DescriptionRequirementSheet
               requirement={editingRequirement}
               canDelete={(config?.description_policy.requirements.length ?? 0) > 1}
@@ -1847,6 +1934,23 @@ export default function CodeReviewsPage() {
                 });
                 setEditingRequirementKey(null);
               }}
+            />
+            </>}
+            <GitHubReviewerConnectionSheet
+              open={addRepositoryOpen}
+              onOpenChange={changeAddRepositoryOpen}
+              canManage={canManagePolicy}
+              githubConnected={!!githubIntegration}
+              githubStatusLoading={integrationsQuery.isLoading}
+              githubStatusError={apiErrorMessage(integrationsQuery.error) ?? undefined}
+              onRetryGithubStatus={() => void integrationsQuery.refetch()}
+              installationId={githubIntegration?.github_installation_id}
+              accountConnected={githubAccountQuery.data?.connected ?? false}
+              accountNeedsReconnect={githubAccountQuery.data?.needs_reconnect ?? false}
+              accountStatusLoading={githubAccountQuery.isLoading}
+              accountStatusError={apiErrorMessage(githubAccountQuery.error) ?? undefined}
+              onRetryAccountStatus={() => void githubAccountQuery.refetch()}
+              triggerStatuses={githubTriggerStatuses}
             />
           </PageTabContent>
       </Tabs>
@@ -2099,6 +2203,7 @@ function CodeReviewPromptComposerBase({
     },
     debounceMs: CODE_REVIEW_TEXTAREA_DEBOUNCE_MS,
     preserveLocalOnServerChange: autosave.status === "error",
+    flushOnUnmount: !disabled,
     valuesEqual: codeReviewPromptValuesEqual,
   });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2822,7 +2927,7 @@ function OutcomeControl({
               description="Controls whether GitHub reviewer requests start review sessions. The built-in default is on. Turning it off pauses new reviews and preserves the selected outcome for re-enablement."
             />
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Turn off to pause new review sessions without changing the selected outcome.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Default for repositories that inherit this setting. Turning this off preserves the selected outcome.</p>
         </div>
         <Switch
           id="code-reviews-enabled"
@@ -2838,6 +2943,7 @@ function OutcomeControl({
           description="Chooses whether enabled reviews only leave comments or may approve an acceptable pull request. The built-in default is comment-only, and every deterministic safeguard retains veto power."
         />
       </div>
+      <p className="text-xs text-muted-foreground">Default for repositories that inherit this setting.</p>
       <RadioGroup
         value={config?.approval_mode === "approve_acceptable" ? "approve" : "comment"}
         disabled={disabled || selected === "disabled"}

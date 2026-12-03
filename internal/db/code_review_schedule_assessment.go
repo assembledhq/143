@@ -112,3 +112,56 @@ func SettleCompletedFullReviewJoins(ctx context.Context, tx pgx.Tx, orgID, prID 
  AND m.org_id=r.org_id AND m.pull_request_id=r.pull_request_id AND m.session_id=r.session_id AND m.status='completed'`, orgID, prID)
 	return err
 }
+
+// SettleIneligibleFullReview retires an unsent controller and all its scheduler
+// joins. A review can become ineligible before it has an assessment to settle.
+func (s *CodeReviewScheduleStore) SettleIneligibleFullReview(ctx context.Context, orgID, repositoryID, pullRequestID, sessionID uuid.UUID, assessmentID *uuid.UUID, reason string) error {
+	return s.WithLockedPR(ctx, orgID, repositoryID, pullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+		reviews := NewCodeReviewStore(tx)
+		metadata, err := reviews.GetBySessionID(ctx, orgID, sessionID)
+		if err != nil {
+			return err
+		}
+		if metadata.RepositoryID != repositoryID || metadata.PullRequestID != pullRequestID || metadata.GitHubReviewID != nil {
+			return ErrCodeReviewAssessmentState
+		}
+		var existingID uuid.UUID
+		var supersededUnsent bool
+		err = tx.QueryRow(ctx, `SELECT id, status='superseded' AND publication_state IN ('not_started','reserved')
+			AND publication_receipt IS NULL AND github_review_id IS NULL
+			FROM code_review_revision_assessments
+			WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3 AND session_id=$4 AND review_scope='full'
+			ORDER BY generation DESC LIMIT 1 FOR UPDATE`, orgID, repositoryID, pullRequestID, sessionID).Scan(&existingID, &supersededUnsent)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if assessmentID == nil && err == nil || assessmentID != nil && (err != nil || existingID != *assessmentID || !supersededUnsent) {
+			return ErrCodeReviewAssessmentState
+		}
+		if _, err := reviews.MarkActiveReviewStale(ctx, orgID, sessionID, reason); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if assessmentID != nil {
+			if err := settleAssessmentLockedPR(ctx, tx, orgID, *assessmentID, repositoryID, pullRequestID, state); err != nil {
+				return err
+			}
+		}
+		// A request may have joined the controller before a durable assessment
+		// existed. Clear that join without touching a newer session's requests.
+		if _, err := tx.Exec(ctx, `UPDATE code_review_requests SET status='failed'
+			WHERE org_id=$1 AND pull_request_id=$2 AND session_id=$3 AND assessment_id IS NULL AND status='joined'`,
+			orgID, pullRequestID, sessionID); err != nil {
+			return err
+		}
+		if state.ActiveAssessmentID == nil && state.ActiveSessionID != nil && *state.ActiveSessionID == sessionID {
+			state.ActiveSessionID = nil
+			if state.PendingInput == nil && state.State == models.CodeReviewScheduleRunning {
+				state.State = models.CodeReviewScheduleIdle
+				state.WaitReason = models.CodeReviewWaitNone
+				state.RetryAt = nil
+				state.EligibleAt = nil
+			}
+		}
+		return nil
+	})
+}
