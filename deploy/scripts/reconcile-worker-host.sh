@@ -16,6 +16,11 @@ STATIC_EGRESS_ENV_FILE="${STATIC_EGRESS_ENV_FILE:-/opt/143/.env}"
 STATIC_EGRESS_SECRETS_FILE="${STATIC_EGRESS_SECRETS_FILE:-/opt/143/static-egress-worker.env}"
 WORKER_COMPOSE_FILE="${WORKER_COMPOSE_FILE:-/opt/143/docker-compose.worker.yml}"
 DEPLOY_SCRIPT_DIR="${DEPLOY_SCRIPT_DIR:-/opt/143/deploy/scripts}"
+# Root-owned copies of the isolation scripts that the systemd units run. The
+# units (one of which Docker requires at boot) must not depend on a path the
+# deploy user can rewrite, on a checkout that might move (single-node), or on
+# whichever release a later deploy or downgrade puts in DEPLOY_SCRIPT_DIR.
+HOST_SCRIPT_DIR="${HOST_SCRIPT_DIR:-/usr/local/libexec/143}"
 DEFAULT_NETWORK="${2:-143_default}"
 DEPLOY_MODE_FILE="${DEPLOY_MODE_FILE:-/opt/143/.deploy-mode}"
 DEPLOY_MODE_FILE_MAX_AGE_SECONDS="${DEPLOY_MODE_FILE_MAX_AGE_SECONDS:-600}"
@@ -313,8 +318,10 @@ ensure_static_egress_dns() {
 }
 
 # Ensure the shared sandbox bridges exist with pinned subnets. The subnets let
-# sandbox-dns claim stable addresses in docker-compose.worker.yml. Leave bridge
-# ICC at Docker's default so gVisor sandboxes can reach sandbox-dns.
+# sandbox-dns claim stable addresses in docker-compose.worker.yml. Bridge ICC
+# stays at Docker's default (Docker can't change it on an existing network);
+# sandbox-firewall.sh enforces default-deny between containers on the bridge
+# and sandbox-netpolicy.sh keeps the per-session exceptions current.
 ensure_bridge "$SANDBOX_NETWORK" "$SANDBOX_SUBNET"
 ensure_bridge "$STATIC_EGRESS_NETWORK" "$STATIC_EGRESS_SUBNET"
 
@@ -337,6 +344,14 @@ sweep_stopped_worker_run_containers
 # sandbox-firewall.sh still applies the live rules below.
 apt-get install -y --no-install-recommends iptables-persistent >/dev/null 2>&1 || true
 
+if [ ! -x "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]; then
+  echo "ERROR: $DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh is missing or not executable." >&2
+  exit 1
+fi
+
+# sandbox-firewall.sh populates each bridge's allow-list (sandbox-netpolicy.sh
+# sync) before it swaps in default-deny isolation, so live previews keep
+# working across the cutover.
 if [ -x "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" ]; then
   "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$SANDBOX_NETWORK"
   "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$STATIC_EGRESS_NETWORK"
@@ -344,6 +359,90 @@ else
   echo "ERROR: $DEPLOY_SCRIPT_DIR/sandbox-firewall.sh is missing or not executable." >&2
   exit 1
 fi
+
+install -d -o root -g root -m 0755 "$HOST_SCRIPT_DIR"
+install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$HOST_SCRIPT_DIR/sandbox-firewall.sh"
+install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" "$HOST_SCRIPT_DIR/sandbox-netpolicy.sh"
+
+# Keep the allow-lists current as sandboxes, preview infrastructure and
+# worker generations come and go. Restarting picks up a changed script.
+# ExecStartPre re-applies the full firewall (egress drops, isolation chains,
+# br_netfilter) on every start, so isolation comes back after a reboot even if
+# netfilter-persistent is missing or restored stale rules; a failure there
+# keeps retrying instead of leaving the bridges open.
+cat > /etc/systemd/system/143-sandbox-netpolicy.service <<UNIT
+[Unit]
+Description=143 sandbox bridge isolation and allow-list (worker and per-session preview access)
+Wants=docker.service
+After=docker.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=$HOST_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK
+ExecStartPre=$HOST_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK
+ExecStart=$HOST_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+# At boot, enforce default-deny before Docker starts any container: re-apply
+# the static rules from state saved by the runs above, with empty allow-lists
+# (saved entries name the previous boot's addresses). docker.service requires
+# this unit, so the worker can't start and admit sandbox jobs on an open
+# bridge if it fails; the watcher above rebuilds the allow-lists once Docker
+# is up. Deploys only enable it: starting it now would empty the live
+# allow-lists. Until it has run once (normally at the next boot), a Docker
+# restart pulls it in and empties the allow-lists; Docker stops the
+# containers on restart anyway (no live-restore), and the watcher rebuilds
+# the lists once they are back. After that first run RemainAfterExit keeps it
+# active, so later Docker restarts don't re-run it.
+#
+# To remove this design (rollback), see the VIR-260 PR: disable both units,
+# which also drops docker.service's requirement on this one, before deploying
+# an older release.
+cat > /etc/systemd/system/143-sandbox-isolation-boot.service <<UNIT
+[Unit]
+Description=143 sandbox bridge default-deny before Docker starts
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service netfilter-persistent.service
+Before=docker.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$HOST_SCRIPT_DIR/sandbox-firewall.sh --boot $SANDBOX_NETWORK
+ExecStart=$HOST_SCRIPT_DIR/sandbox-firewall.sh --boot $STATIC_EGRESS_NETWORK
+
+[Install]
+RequiredBy=docker.service
+UNIT
+systemctl daemon-reload
+systemctl enable 143-sandbox-isolation-boot.service >/dev/null
+systemctl enable 143-sandbox-netpolicy.service >/dev/null
+# Wait for the restarted watcher's first verified check, so reconciliation
+# (and host preparation) only reports success once isolation is verified and
+# check-sandbox-isolation.sh will pass. The heartbeat is written only when
+# every bridge verifies and removed when a check fails.
+NETPOLICY_HEARTBEAT="/run/143/sandbox-netpolicy.last-sync"
+NETPOLICY_RESTART_MARKER="/run/143/.sandbox-netpolicy-restart"
+mkdir -p /run/143
+touch "$NETPOLICY_RESTART_MARKER"
+systemctl restart 143-sandbox-netpolicy.service
+heartbeat_deadline=$((SECONDS + ${NETPOLICY_FIRST_CHECK_TIMEOUT_SECONDS:-90}))
+until [ -f "$NETPOLICY_HEARTBEAT" ] && [ -n "$(find "$NETPOLICY_HEARTBEAT" -newer "$NETPOLICY_RESTART_MARKER" 2>/dev/null)" ]; do
+  if [ "$SECONDS" -ge "$heartbeat_deadline" ]; then
+    echo "ERROR: 143-sandbox-netpolicy did not verify sandbox bridge isolation within ${NETPOLICY_FIRST_CHECK_TIMEOUT_SECONDS:-90}s." >&2
+    echo "  Inspect: journalctl -u 143-sandbox-netpolicy -n 50" >&2
+    exit 1
+  fi
+  sleep 1
+done
+rm -f "$NETPOLICY_RESTART_MARKER"
+echo "Sandbox bridge isolation verified by 143-sandbox-netpolicy."
 
 if [ -x "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" ]; then
   "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" /etc/143/sandbox-resolv.conf 172.30.0.2
