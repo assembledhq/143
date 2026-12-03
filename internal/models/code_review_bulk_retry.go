@@ -22,9 +22,9 @@ type CodeReviewRetryCandidateFilter struct {
 }
 
 // CodeReviewRetryCandidate is the latest failed attempt for one pull request
-// inside the selection window, joined with the mirror facts the retry service
-// checks. The mirror can lag GitHub, so eligibility derived from it is a
-// prediction; the retry itself refreshes the pull request first.
+// inside the selection window, joined with pull request mirror facts and policy
+// enablement at selection time. The retry refreshes the pull request and
+// checks the current policy before creating a replacement.
 type CodeReviewRetryCandidate struct {
 	CodeReviewSessionMetadata
 	GitHubRepo          string            `db:"github_repo"`
@@ -32,5 +32,6 @@ type CodeReviewRetryCandidate struct {
 	PullRequestStatus   PullRequestStatus `db:"pull_request_status"`
 	CurrentHeadSHA      *string           `db:"current_head_sha"`
 	HasNewerAttempt     bool              `db:"has_newer_attempt"`
+	PolicyDisabled      bool              `db:"policy_disabled"`
 	PullRequestApproved bool              `db:"pull_request_approved"`
 }

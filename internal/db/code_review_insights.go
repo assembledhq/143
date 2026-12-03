@@ -676,12 +676,16 @@ func (s *CodeReviewInsightStore) ListPendingRankCandidates(ctx context.Context, 
 			o.observed_until AS outcome_observed_until,
 			o.independent_approver_login, o.independent_blocking_review_login,
 			repeats.repeat_reason_count,
-			COALESCE(p.active, false) AS base_policy_active
+			COALESCE(current_policy.id = d.policy_id, false) AS base_policy_active
 		FROM code_review_decision_disputes d
 		LEFT JOIN code_review_decision_outcomes o
 		  ON o.org_id = d.org_id AND o.session_id = d.session_id
-		LEFT JOIN code_review_policies p
-		  ON p.org_id = d.org_id AND p.id = d.policy_id
+		LEFT JOIN LATERAL (
+			SELECT p.id FROM code_review_policies p
+			WHERE p.org_id = d.org_id AND p.active
+			  AND (p.repository_id = d.repository_id OR p.repository_id IS NULL)
+			ORDER BY (p.repository_id IS NULL) LIMIT 1
+		) current_policy ON true
 		CROSS JOIN LATERAL (
 			SELECT count(*)::integer AS repeat_reason_count
 			 FROM code_review_decision_disputes other
@@ -699,7 +703,7 @@ func (s *CodeReviewInsightStore) ListPendingRankCandidates(ctx context.Context, 
 			OR NULLIF(d.queue_signals->>'computed_at', '')::timestamptz < o.projection_updated_at
 			OR COALESCE(NULLIF(d.queue_signals->>'repeat_reason_disputes_14_days', '')::integer, -1) IS DISTINCT FROM repeats.repeat_reason_count
 			OR COALESCE((d.queue_signals->>'ranking_enabled')::boolean, false) IS DISTINCT FROM @ranking_enabled
-			OR COALESCE((d.queue_signals->>'base_policy_superseded')::boolean, false) IS DISTINCT FROM NOT COALESCE(p.active, false)
+			OR COALESCE((d.queue_signals->>'base_policy_superseded')::boolean, false) IS DISTINCT FROM NOT COALESCE(current_policy.id = d.policy_id, false)
 		  )
 		ORDER BY d.updated_at, d.id LIMIT @limit`, pgx.NamedArgs{
 		"org_id": orgID, "limit": limit, "ranking_enabled": rankingEnabled,

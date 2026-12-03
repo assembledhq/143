@@ -367,16 +367,22 @@ func TestCodeReviewHandler_PutPolicyRetainsEachOmittedPromptIndependently(t *tes
 			expectCodeReviewResolvedPolicy(t, mock, orgID, current)
 			description, risk, roster := marshalCodeReviewPolicyPartsForHandlerTest(t, requested)
 			mock.ExpectBegin()
+			mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 			mock.ExpectExec("pg_advisory_xact_lock").
 				WithArgs("code_review_policy:" + orgID.String()).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))
 			mock.ExpectQuery("SELECT COALESCE").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(2))
 			expectCodeReviewResolvedPolicy(t, mock, orgID, current)
-			mock.ExpectExec("UPDATE code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+			mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + orgID.String()).
+				WillReturnResult(pgxmock.NewResult("SELECT", 1))
+			mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			mock.ExpectQuery("INSERT INTO code_review_policies").WithArgs(
-				pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-				current.ReviewInstructions, current.AutomatedApprovalPolicy, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			).WillReturnRows(codeReviewPolicyRowsForHandlerTest().AddRow(policyID, orgID, nil, true, 2, requested.Enabled, requested.ApprovalMode, current.ReviewInstructions, current.AutomatedApprovalPolicy, description, risk, roster, requested.InlineCommentLimit, &userID, time.Now().UTC(), []byte("{}"), []byte("{}")))
+				orgID, (*uuid.UUID)(nil), true, 3, requested.Enabled, requested.ApprovalMode,
+				current.ReviewInstructions, current.AutomatedApprovalPolicy,
+				pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+				nil, (*uuid.UUID)(nil), (*models.CodeReviewRepositoryPolicyChangeKind)(nil),
+			).WillReturnRows(codeReviewPolicyRowsForHandlerTest().AddRow(policyID, orgID, nil, true, 2, requested.Enabled, requested.ApprovalMode, current.ReviewInstructions, current.AutomatedApprovalPolicy, description, risk, roster, requested.InlineCommentLimit, &userID, time.Now().UTC(), []byte("{}"), []byte("{}"), nil, nil, nil))
 			mock.ExpectCommit()
 			handler := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
 			req := httptest.NewRequest(http.MethodPut, "/api/v1/code-review-policies", bytes.NewReader(body))
@@ -397,12 +403,12 @@ func expectCodeReviewResolvedPolicy(t *testing.T, mock pgxmock.PgxPoolIface, org
 	t.Helper()
 	description, risk, roster := marshalCodeReviewPolicyPartsForHandlerTest(t, config)
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(
-		codeReviewPolicyRowsForHandlerTest().AddRow(uuid.New(), orgID, nil, true, 1, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, description, risk, roster, config.InlineCommentLimit, nil, time.Now().UTC(), []byte("{}"), []byte("{}")),
+		codeReviewPolicyRowsForHandlerTest().AddRow(uuid.New(), orgID, nil, true, 1, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, description, risk, roster, config.InlineCommentLimit, nil, time.Now().UTC(), []byte("{}"), []byte("{}"), nil, nil, nil),
 	)
 }
 
 func codeReviewPolicyRowsForHandlerTest() *pgxmock.Rows {
-	return pgxmock.NewRows([]string{"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode", "review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy"})
+	return pgxmock.NewRows([]string{"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode", "review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind"})
 }
 
 func expectHistoricalPolicyForHandlerTest(t *testing.T, mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
@@ -410,7 +416,7 @@ func expectHistoricalPolicyForHandlerTest(t *testing.T, mock pgxmock.PgxPoolIfac
 	config := models.DefaultCodeReviewPolicyConfig()
 	description, risk, roster := marshalCodeReviewPolicyPartsForHandlerTest(t, config)
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(
-		codeReviewPolicyRowsForHandlerTest().AddRow(uuid.New(), orgID, nil, false, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, description, risk, roster, config.InlineCommentLimit, nil, time.Now().UTC(), []byte("{}"), []byte("{}")),
+		codeReviewPolicyRowsForHandlerTest().AddRow(uuid.New(), orgID, nil, false, 4, config.Enabled, config.ApprovalMode, config.ReviewInstructions, config.AutomatedApprovalPolicy, description, risk, roster, config.InlineCommentLimit, nil, time.Now().UTC(), []byte("{}"), []byte("{}"), nil, nil, nil),
 	)
 }
 
