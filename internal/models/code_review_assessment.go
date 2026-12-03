@@ -3,12 +3,37 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 type CodeReviewScope string
+
+const (
+	CodeReviewFullRetiredPrefix        = "retired_full_review:"
+	CodeReviewFullIneligibleReason     = "review no longer eligible"
+	CodeReviewFullPolicyDisabledReason = "repository review policy disabled"
+)
+
+// FullReviewRetirementReason recognizes both current and historical retirement
+// records. Older workers used the fallback marker even when no replacement was due.
+func FullReviewRetirementReason(detail string) string {
+	prefix, reason, ok := strings.Cut(detail, ":")
+	if !ok || prefix != "retired_full_review" && prefix != "full_review" && prefix != "full_review_queued" {
+		return ""
+	}
+	if reason == CodeReviewFullIneligibleReason || reason == CodeReviewFullPolicyDisabledReason {
+		return reason
+	}
+	return ""
+}
+
+// FullReviewFallbackRequestID identifies a replacement across controller and scheduler retries.
+func FullReviewFallbackRequestID(assessmentID uuid.UUID) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-review-full-fallback:"+assessmentID.String()))
+}
 
 const (
 	CodeReviewScopeFull         CodeReviewScope = "full"

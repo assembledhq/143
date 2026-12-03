@@ -19,7 +19,7 @@ func (p *CodeReviewContinuationPolicy) Validate() error {
 		return nil
 	}
 	if p.AutomaticEvidenceRechecks && !p.Enabled {
-		return codeReviewPolicyFieldError("continuation_policy", "automatic_evidence_rechecks requires continuation enabled")
+		return codeReviewPolicyPathError("continuation_policy", "continuation_policy.automatic_evidence_rechecks", "automatic_evidence_rechecks requires continuation enabled")
 	}
 	return nil
 }

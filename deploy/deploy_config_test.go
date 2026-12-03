@@ -421,11 +421,9 @@ role="$1"
 ip="$2"
 state="${FAKE_DEPLOY_STATE:?}"
 mkdir -p "$state"
-while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.01; done
 touch "$state/$role-$ip.started"
-rmdir "$state/lock"
 deadline=$((SECONDS + 5))
-while [ "$(find "$state" -name '*.started' | wc -l | tr -d ' ')" -lt 2 ]; do
+while [ ! -f "$state/redis-10.0.0.1.started" ] || [ ! -f "$state/redis-10.0.0.2.started" ]; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     echo "timed out waiting for concurrent deploy peer" >&2
     exit 42

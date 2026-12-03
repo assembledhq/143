@@ -91,11 +91,12 @@ migrations. The reverted runtime includes schema 393 for package-registry
 credentials, schema 394 for the workspace-preparation phase, schema 395 for
 applied size-limit overrides, schema 396 for automation comment updates,
 schema 397 for review-history receipt roles, and schema 398 for automation
-inline reviews. It retains the normal migration runner.
+inline reviews, and schema 399 for repository code review policies. It retains
+the normal migration runner.
 
-For this source revert, `migrate up` checks clean schemas 392 through 398 for disabled
+For this source revert, `migrate up` checks clean schemas 392 through 399 for disabled
 participation and absence of incompatible lifecycle/caller history before making
-changes. It verifies the same inactive-state conditions at clean schema 398 after
+changes. It verifies the same inactive-state conditions at clean schema 399 after
 migration, including on fresh installations and no-change runs. Unsupported later
 schemas fail closed. These checks do not disable activation or delete retained
 history. A refusal requires investigation; do not bypass it or run down migrations.
@@ -133,3 +134,77 @@ If an older release is already running with an incompatible grant, restore a
 schema-398-compatible release, clean up the grants, and verify the remaining
 actions on a fresh run before attempting the rollback again. Keep existing
 receipts throughout recovery so pending and uncertain sends can be reconciled.
+
+
+### Rolling back a release with repository code review policies
+
+Deploy schema 399 and the repository-policy-aware API and workers before enabling
+`CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
+must use the same policy locks so a new GitHub approval observes a committed edit.
+Workers must also recover the original verdict saved before a GitHub send.
+Record that compatible release as the minimum rollback target. If an older
+worker published before saving its verdict, recovery verifies the GitHub App
+and review identity, links the existing review, and leaves the local verdict
+unknown. A verified GitHub approval for the assessed commit counts as a prior
+approval when scheduling reviews. If an older worker updated a rolling approval
+summary, recovery also verifies the separate formal approval on that commit.
+If the receipt cannot be verified, inspect the pending attempt before requesting
+a replacement.
+
+To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
+on the serving API. Keep schema 399 and a compatible API and workers so new
+reviews still honor repository overrides and historical decisions remain readable.
+
+The binary-only procedure above requires schema 392 or 393. Older source releases
+refuse schema 399. Migration 399 down refuses to alter the schema once a repository
+revision exists (including a reset) or a worker has recovered a verified historical
+approval. Select a rollback release that can resolve repository policy, apply
+organization changes to customized repositories, authorize historical reads by
+scope and honor recovered approvals.
+
+#### Recovering after migration 399 refuses a downgrade
+
+If `migrate down` starts at clean version 399 and reports `repository code review
+revisions are durable` or `verified historical code review approvals are durable`,
+the guard aborts before changing the schema, policy history or approval evidence.
+The runner has already committed the target version, 398, as dirty.
+The next `migrate up` stops at preflight with `dirty migration ledger`.
+
+1. Pause migration jobs. In a read-only `psql` session on the affected database,
+   inspect the ledger, retained history and table definition.
+
+   ```sql
+   SELECT version, dirty FROM public.schema_migrations;
+   SELECT EXISTS (SELECT 1 FROM public.code_review_policies
+                  WHERE repository_overrides IS NOT NULL) AS has_modern_history;
+   SELECT EXISTS (SELECT 1 FROM public.code_review_session_metadata
+                  WHERE provider_approval_verified) AS has_recovered_approval;
+   \d+ public.code_review_policies
+   \d+ public.code_review_session_metadata
+   ```
+
+2. Expect exactly one ledger row, `398 | t`, and a true result for the check that
+   corresponds to the refusal. Compare both table definitions with
+   [migration 399](../../migrations/000399_repository_code_review_policy.up.sql).
+   Verify the three added policy columns, four validated policy constraints and
+   two valid indexes. Confirm the old `chk_code_review_policies_active_org_scope`
+   constraint is absent. On the metadata table, verify the approval evidence
+   column, its false default and the `chk_code_review_metadata_verified_provider_approval`
+   constraint. Migration 399 adds it as `NOT VALID` because all existing rows
+   receive the false default. PostgreSQL enforces it on new writes. Any other
+   error, ledger state or schema requires separate investigation.
+
+3. Once these checks match, use a migration maintenance connection to restore
+   the ledger to the schema actually present. Run the update in a transaction.
+
+   ```sql
+   BEGIN;
+   LOCK TABLE public.schema_migrations IN EXCLUSIVE MODE;
+   UPDATE public.schema_migrations SET version = 399, dirty = false
+   WHERE version = 398 AND dirty RETURNING version, dirty;
+   ```
+
+   If it returns exactly one row, `399 | f`, run `COMMIT;`. Otherwise run
+   `ROLLBACK;` and investigate. Run `migrate up` from the schema-399-compatible
+   release, then verify the ledger is `399 | f` and the retained history or
+   approval evidence still exists before resuming migration jobs.

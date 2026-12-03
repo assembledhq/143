@@ -50,14 +50,14 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 		tc.name = "source revert " + tc.name
 		tc.source = true
 		if tc.name == "source revert different schema" {
-			tc.mutation = "UPDATE schema_migrations SET version=399"
+			tc.mutation = "UPDATE schema_migrations SET version=400"
 		}
 		tc.refusal = strings.ReplaceAll(tc.refusal, "392", "393")
 		if strings.Contains(tc.name, "dirty ledger") {
 			tc.refusal = "dirty migration ledger"
 		}
 		if tc.name == "source revert different schema" {
-			tc.refusal = "schema through 398 only"
+			tc.refusal = "schema through 399 only"
 		}
 		tests = append(tests, tc)
 	}
@@ -140,11 +140,100 @@ func seedInactiveRollbackCredential(t *testing.T, ctx context.Context, conn *pgx
 
 func TestInactiveBinaryRollbackRejectsUnreviewedSchema(t *testing.T) {
 	t.Parallel()
-	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398} {
+	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398, 399} {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			t.Parallel()
 			err := verifyInactiveBinaryRollback(context.Background(), "invalid://must-not-connect", schema)
 			require.EqualError(t, err, "inactive binary rollback supports only explicitly pinned schema 392 or 393", "unreviewed schema must be refused before connecting")
 		})
 	}
+}
+
+func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
+	t.Parallel()
+
+	migration, conn := newContentMigrationPostgres(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion-1), "install the actual predecessor schema 398")
+	requireCallerIntentMigrationLedger(t, ctx, migration, conn, repositoryPolicySchemaVersion-1, false)
+
+	org, integration, repo := uuid.New(), uuid.New(), uuid.New()
+	_, err := conn.Exec(ctx, `INSERT INTO organizations(id,name) VALUES($1,'Synthetic rollback tenant')`, org)
+	require.NoError(t, err, "seed fixture tenant")
+	_, err = conn.Exec(ctx, `INSERT INTO integrations(id,org_id,provider) VALUES($1,$2,'github')`, integration, org)
+	require.NoError(t, err, "seed fixture integration")
+	_, err = conn.Exec(ctx, `INSERT INTO repositories(id,org_id,integration_id,github_id,full_name,clone_url,installation_id)
+		VALUES($1,$2,$3,143,'synthetic/policy','https://example.invalid/policy.git',1)`, repo, org, integration)
+	require.NoError(t, err, "seed fixture repository")
+	legacy := uuid.New()
+	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(id,org_id,repository_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,review_instructions,automated_approval_policy)
+		VALUES($1,$2,$3,8,false,'comment_only','{}','{}','{}','Legacy guidance','Legacy approval guidance')`, legacy, org, repo)
+	require.NoError(t, err, "seed retained legacy repository history before schema 399")
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "upgrade the populated schema 398")
+	require.NoError(t, migration.Steps(-1), "the real migration runner may revert schema 399 before any modern revision")
+	requireCallerIntentMigrationLedger(t, ctx, migration, conn, repositoryPolicySchemaVersion-1, false)
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "reapply schema 399 with the real migration runner")
+
+	var legacyVersion int
+	var isLegacy bool
+	err = conn.QueryRow(ctx, `SELECT version, repository_overrides IS NULL FROM code_review_policies
+		WHERE org_id=$1 AND id=$2`, org, legacy).Scan(&legacyVersion, &isLegacy)
+	require.NoError(t, err, "read retained legacy row after both upgrades")
+	require.Equal(t, 8, legacyVersion, "historical version must survive the schema round trip")
+	require.True(t, isLegacy, "historical version must remain legacy")
+
+	// Seed the state after a reset without depending on the repository edit store.
+	basePolicy := uuid.New()
+	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(id,org_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,review_instructions,automated_approval_policy)
+		VALUES($1,$2,1,true,'comment_only','{}','{}','{}','','')`, basePolicy, org)
+	require.NoError(t, err, "seed the base organization policy")
+	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(org_id,repository_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,
+		review_instructions,automated_approval_policy,repository_overrides,base_org_policy_id,repository_change_kind)
+		VALUES($1,$2,9,false,'comment_only','{}','{}','{}','','','{"enabled":false}',$3,'edit'),
+		      ($1,$2,10,false,'comment_only','{}','{}','{}','','','{}',$3,'reset')`, org, repo, basePolicy)
+	require.NoError(t, err, "retain the override and reset as inactive history")
+
+	rawURL := conn.Config().ConnString()
+	require.NoError(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "the policy-aware runtime must continue serving its retained history")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "expected clean migration 393", "the older binary procedure must refuse schema 399")
+	require.NoError(t, migration.Force(393), "simulate an inconsistent legacy ledger in the isolated fixture")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "retained repository review policy revisions", "a misleading legacy ledger must not bypass the history guard")
+	require.NoError(t, migration.Force(repositoryPolicySchemaVersion), "restore fixture ledger before executing the real guarded down")
+	require.ErrorContains(t, migration.Steps(-1), "repository code review revisions are durable", "real down command must refuse even if all repositories inherit again")
+	var count int
+	err = conn.QueryRow(ctx, `SELECT count(*) FROM code_review_policies WHERE org_id=$1 AND repository_overrides IS NOT NULL`, org).Scan(&count)
+	require.NoError(t, err, "guarded down should preserve the expanded schema and retained rows")
+	require.Equal(t, 2, count, "both the original edit and reset should remain intact")
+}
+
+func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
+	t.Parallel()
+	migration, conn := newContentMigrationPostgres(t, false)
+	ctx := t.Context()
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "install the policy-aware schema")
+	fixture := seedCallerIntentMigrationLegacy(t, ctx, conn)
+	review := seedCallerDispatchStatusMigrationMetadata(t, ctx, conn, fixture)
+	_, err := conn.Exec(ctx, `UPDATE code_review_session_metadata
+		SET status='completed', github_review_id=42, completed_at=now(), provider_approval_verified=true
+		WHERE org_id=$1 AND id=$2`, fixture.org, review)
+	require.NoError(t, err, "retain a verified GitHub approval with an unknown local verdict and no repository overrides")
+
+	require.NoError(t, migration.Force(393), "simulate an earlier ledger on the expanded schema")
+	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, conn.Config().ConnString(), 393), "verified historical GitHub approvals",
+		"a binary that ignores verified approval evidence must be refused")
+	require.NoError(t, migration.Force(repositoryPolicySchemaVersion), "restore the real ledger before the downgrade")
+	require.ErrorContains(t, migration.Steps(-1), "verified historical code review approvals are durable",
+		"the downgrade must retain prior approval evidence even when no repository was customized")
+	var ledgerVersion int
+	var dirty bool
+	require.NoError(t, conn.QueryRow(ctx, "SELECT version, dirty FROM schema_migrations").Scan(&ledgerVersion, &dirty),
+		"read the committed ledger from an independent connection after the failed migration transaction")
+	require.Equal(t, repositoryPolicySchemaVersion-1, ledgerVersion, "the runner records the attempted downgrade target")
+	require.True(t, dirty, "the failed downgrade requires a verified ledger repair")
+	var verified, unknown bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT provider_approval_verified, decision IS NULL AND acceptable IS NULL
+		FROM code_review_session_metadata WHERE org_id=$1 AND id=$2`, fixture.org, review).Scan(&verified, &unknown),
+		"the rollback refusal must preserve the review and its evidence")
+	require.True(t, verified && unknown, "GitHub approval and the unknown local verdict must both survive")
 }

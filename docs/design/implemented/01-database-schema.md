@@ -689,6 +689,10 @@ Results of the validation step for an agent run.
 | created_at | timestamptz | |
 | updated_at | timestamptz | |
 
+### Repository code review policy (migration 000399)
+
+An active organization row in `code_review_policies` supplies defaults. Each customized repository has one active row containing its complete policy, sparse `repository_overrides`, `base_org_policy_id` and `repository_change_kind`. An empty override map records a reset as an inactive revision. Organization edits create new versions for customized repositories whose effective settings change. Fully inherited repositories share the organization row. Review sessions and assessments retain their original policy IDs. See [Per-repository code review settings](../126-per-repository-code-review-settings.md).
+
 ### Code review scheduling (migration 000289)
 
 `code_review_policies.scheduling_policy` is JSONB, NOT NULL, default `{}`.
