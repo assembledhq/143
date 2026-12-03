@@ -1798,6 +1798,17 @@
       ]
     },
     {
+      "id": "internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer:sql:1",
+      "source_sha256": "ac0f6e11ae239fb1827474d9d197e49f62be20a6fbb54969fc6437e90f5b6057",
+      "classification": "nonterminal-consumer",
+      "action_0a": "For each session/thread-scoped no-active-work or competing-input clause, use the shared nonterminal-consumer/parked-control test before treating work as absent, drained or failed. Keep exact terminal-job clauses terminal-only and execution-owner clauses running-only. Preserve domain PR/automation locks, job-type filters and identity; close stale parked controls through SupersedeUnlaunchedIntentInTx before releasing their logical lane.",
+      "reason": "Recovery, duplicate admission, workspace/container cleanup and parent settlement must not race a durable parked input; a terminal predecessor does not prove absence of a parked successor.",
+      "evidence": [
+        "internal/db/terminal_session_container.go:25",
+        "j . status in ( 'pending' , 'running' )"
+      ]
+    },
+    {
       "id": "internal/deployguardrail/worker_sessions.go:LoadWorkerSessionCounts:sql:1",
       "source_sha256": "82b8c505c16b5691b9f2e5097401253bf97d058edf3b14e24f00a4a91547c47f",
       "classification": "observation",
