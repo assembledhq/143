@@ -16,6 +16,11 @@ STATIC_EGRESS_ENV_FILE="${STATIC_EGRESS_ENV_FILE:-/opt/143/.env}"
 STATIC_EGRESS_SECRETS_FILE="${STATIC_EGRESS_SECRETS_FILE:-/opt/143/static-egress-worker.env}"
 WORKER_COMPOSE_FILE="${WORKER_COMPOSE_FILE:-/opt/143/docker-compose.worker.yml}"
 DEPLOY_SCRIPT_DIR="${DEPLOY_SCRIPT_DIR:-/opt/143/deploy/scripts}"
+# Root-owned copies of the isolation scripts that the systemd units run. The
+# units (one of which Docker requires at boot) must not depend on a path the
+# deploy user can rewrite, on a checkout that might move (single-node), or on
+# whichever release a later deploy or downgrade puts in DEPLOY_SCRIPT_DIR.
+HOST_SCRIPT_DIR="${HOST_SCRIPT_DIR:-/usr/local/libexec/143}"
 DEFAULT_NETWORK="${2:-143_default}"
 DEPLOY_MODE_FILE="${DEPLOY_MODE_FILE:-/opt/143/.deploy-mode}"
 DEPLOY_MODE_FILE_MAX_AGE_SECONDS="${DEPLOY_MODE_FILE_MAX_AGE_SECONDS:-600}"
@@ -355,6 +360,10 @@ else
   exit 1
 fi
 
+install -d -o root -g root -m 0755 "$HOST_SCRIPT_DIR"
+install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$HOST_SCRIPT_DIR/sandbox-firewall.sh"
+install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" "$HOST_SCRIPT_DIR/sandbox-netpolicy.sh"
+
 # Keep the allow-lists current as sandboxes, preview infrastructure and
 # worker generations come and go. Restarting picks up a changed script.
 # ExecStartPre re-applies the full firewall (egress drops, isolation chains,
@@ -370,9 +379,9 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK
-ExecStartPre=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK
-ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
+ExecStartPre=$HOST_SCRIPT_DIR/sandbox-firewall.sh $SANDBOX_NETWORK
+ExecStartPre=$HOST_SCRIPT_DIR/sandbox-firewall.sh $STATIC_EGRESS_NETWORK
+ExecStart=$HOST_SCRIPT_DIR/sandbox-netpolicy.sh watch $SANDBOX_NETWORK $STATIC_EGRESS_NETWORK
 Restart=always
 RestartSec=2
 
@@ -384,8 +393,16 @@ UNIT
 # (saved entries name the previous boot's addresses). docker.service requires
 # this unit, so the worker can't start and admit sandbox jobs on an open
 # bridge if it fails; the watcher above rebuilds the allow-lists once Docker
-# is up. RemainAfterExit keeps it from re-running on later Docker restarts.
-# Deploys only enable it: starting it now would empty the live allow-lists.
+# is up. Deploys only enable it: starting it now would empty the live
+# allow-lists. Until it has run once (normally at the next boot), a Docker
+# restart pulls it in and empties the allow-lists; Docker stops the
+# containers on restart anyway (no live-restore), and the watcher rebuilds
+# the lists once they are back. After that first run RemainAfterExit keeps it
+# active, so later Docker restarts don't re-run it.
+#
+# To remove this design (rollback), see the VIR-260 PR: disable both units,
+# which also drops docker.service's requirement on this one, before deploying
+# an older release.
 cat > /etc/systemd/system/143-sandbox-isolation-boot.service <<UNIT
 [Unit]
 Description=143 sandbox bridge default-deny before Docker starts
@@ -397,8 +414,8 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $SANDBOX_NETWORK
-ExecStart=$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh --boot $STATIC_EGRESS_NETWORK
+ExecStart=$HOST_SCRIPT_DIR/sandbox-firewall.sh --boot $SANDBOX_NETWORK
+ExecStart=$HOST_SCRIPT_DIR/sandbox-firewall.sh --boot $STATIC_EGRESS_NETWORK
 
 [Install]
 RequiredBy=docker.service

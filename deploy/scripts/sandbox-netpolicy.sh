@@ -263,9 +263,11 @@ watch_networks() {
   while :; do
     if read -r -t "$RESYNC_SECONDS" -u 3 _; then
       # Coalesce a burst of events (a container start connects several
-      # endpoints) into one sync, without starving under constant churn.
+      # endpoints) into one sync, but never hold a new grant back for more
+      # than about a second: a preview launches its app right after its
+      # infrastructure starts.
       drained=0
-      while [ "$drained" -lt 50 ] && read -r -t 0.2 -u 3 _; do
+      while [ "$drained" -lt 5 ] && read -r -t 0.2 -u 3 _; do
         drained=$((drained + 1))
       done
     else

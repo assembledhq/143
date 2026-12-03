@@ -25,6 +25,7 @@ Durable app data is stored under `SINGLE_NODE_DATA_DIR` (`/var/lib/143` by defau
 - Access to the runtime images in `IMAGE_REGISTRY` (`ghcr.io/assembledhq` by default). If those packages are private for your deployment, run `docker login ghcr.io` on the host or mirror the images and set `IMAGE_REGISTRY`.
 - Cloudflare DNS API token for the bundled Caddy wildcard certificate flow. If you do not use Cloudflare, replace `deploy/Caddyfile`/`Dockerfile.caddy` or put your own proxy in front.
 - gVisor `runsc` installed and registered with Docker for production isolation.
+- systemd, `iptables`/`ip6tables` and the `br_netfilter` kernel module. `prepare-single-node.sh` installs root-owned copies of the sandbox bridge isolation scripts under `/usr/local/libexec/143` and two systemd units: `143-sandbox-netpolicy` keeps the per-session allow-list current, and `143-sandbox-isolation-boot` applies default-deny between containers on the sandbox bridges before Docker starts. Docker requires the boot unit, so if it fails Docker won't start; check `systemctl status 143-sandbox-isolation-boot`.
 - Backups for the Postgres Docker volume and `SINGLE_NODE_DATA_DIR`.
 
 ## Setup
