@@ -216,3 +216,72 @@ func TestIneligibleRecheckPublicationPostgres(t *testing.T) {
 		})
 	}
 }
+
+func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		uncertain bool
+	}{
+		{name: "unsent approval gets superseded"},
+		{name: "uncertain approval only reconciles its receipt", uncertain: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f, _ := seedDeadLetterRecheck(t, pool)
+			f.stores.CodeReviewRechecks = db.NewCodeReviewRecheckStore(pool)
+			manifest := f.manifest
+			manifest.InputDigest = "recheck-input"
+			raw, err := json.Marshal(manifest)
+			require.NoError(t, err, "encode staged assessment inputs")
+			_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET input_manifest=$3, decision='approved', acceptable=true WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment, raw)
+			require.NoError(t, err, "stage approval from the original approval-enabled policy")
+			require.NoError(t, f.stores.CodeReviewAssessments.ReservePublication(ctx, f.job.OrgID, f.assessment, 2, manifest.InputDigest, f.job.HeadSHA), "reserve the staged approval")
+			if tt.uncertain {
+				require.NoError(t, f.stores.CodeReviewAssessments.MarkPublicationAttemptUncertain(ctx, f.job.OrgID, f.assessment, 2, manifest.InputDigest), "retain the prior unknown send outcome")
+			}
+			roster, err := json.Marshal(models.DefaultCodeReviewPolicyConfig().AgentRoster)
+			require.NoError(t, err, "encode the complete test policy roster")
+			_, err = pool.Exec(ctx, `UPDATE code_review_policies SET agent_roster=$3 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.job.PolicyID, roster)
+			require.NoError(t, err, "seed an editable approval policy")
+			editor, err := f.stores.CodeReviews.GetRepositoryReviewPolicy(ctx, f.job.OrgID, f.job.RepositoryID)
+			require.NoError(t, err, "read the original edit revision")
+			require.Equal(t, models.CodeReviewApprovalModeApproveAcceptable, editor.Config.ApprovalMode, "approval must initially be enabled")
+			capture := &fixedRecheckCapture{
+				result: codereviewsvc.AssessmentInputCaptureResult{Manifest: manifest},
+				onCapture: func(captureCtx context.Context) {
+					_, editErr := f.stores.CodeReviews.EditRepositoryReviewPolicy(captureCtx, f.job.OrgID, f.job.RepositoryID, models.CodeReviewRepositoryPolicyEdit{
+						ExpectedRevision: editor.Revision,
+						Set:              map[string]json.RawMessage{"approval_mode": json.RawMessage(`"comment_only"`)},
+					}, nil, nil)
+					require.NoError(t, editErr, "commit the approval restriction during capture before returning the old manifest")
+				},
+			}
+			publisher := &fakeRecheckPublisher{}
+			lifecycle := &fakeRecheckLifecycle{assessments: f.stores.CodeReviewAssessments, txStarter: pool}
+			services := &Services{CodeReviewInputCapture: capture, CodeReviews: publisher, CodeReviewLifecycle: lifecycle}
+			job, err := json.Marshal(codeReviewRecheckJob{OrgID: f.job.OrgID, AssessmentID: f.assessment})
+			require.NoError(t, err, "encode the publication supervisor")
+			jobCtx := jobctx.WithLockToken(jobctx.WithJobID(ctx, f.jobID), f.token)
+			err = newRunCodeReviewRecheckHandler(f.stores, services, zerolog.Nop())(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
+			require.Empty(t, publisher.requests, "the obsolete policy must authorize no outbound GitHub send")
+			current, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+			require.NoError(t, loadErr, "read the durable publication state")
+			if tt.uncertain {
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "keep looking up the original uncertain receipt")
+				require.Len(t, publisher.reconciliations, 1, "look up the original approval receipt once")
+				require.Equal(t, codereviewsvc.SubmitReviewDecisionApproved, publisher.reconciliations[0].Decision, "reconcile the staged approval decision")
+				require.Equal(t, models.CodeReviewPublicationUncertain, current.PublicationState, "preserve the original send intent")
+				return
+			}
+			require.NoError(t, err, "supersede the obsolete unsent result")
+			require.Empty(t, publisher.reconciliations, "an unsent review has no receipt to reconcile")
+			require.Equal(t, models.CodeReviewAssessmentSuperseded, current.Status, "retire the unsent result under the old policy")
+			require.Equal(t, []uuid.UUID{f.assessment}, lifecycle.refreshes, "refresh eligible evidence under the new policy")
+		})
+	}
+}

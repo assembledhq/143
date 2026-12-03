@@ -232,6 +232,7 @@ export interface CodeReviewPolicyRecord extends CodeReviewPolicyConfig {
 }
 
 export interface CodeReviewResolvedPolicy {
+  org_id?: string;
   capabilities?: CodeReviewPolicyCapabilities;
   config: CodeReviewPolicyConfig;
   source: "default" | "organization" | "repository" | string;

@@ -11019,8 +11019,8 @@
       "source_sha256": "2e407814f2a8e7f42b640a073d424badd17eaee4da4666971248bfdedafdd6ec",
       "operation": "Publish a saved review or reconcile its GitHub receipt",
       "owner": "Code review publication worker",
-      "predicate": "Check the current repository policy under the PR publication lock. Assessment jobs also verify generation, input digest, state and lease.",
-      "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. Assessment reservation and uncertainty are durable before an external send.",
+      "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",
+      "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. The savepoint-scoped shared policy fences order the final policy read and GitHub send against the committed policy writer, without holding the fences during evidence capture, reconciliation, or settlement. Assessment reservation and uncertainty are durable before an external send.",
       "stale_result": "Recover an existing receipt read-only. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve the existing publication, lease and receipt boundaries when converting parent session lifecycle reconciliation.",
@@ -11029,7 +11029,9 @@
         "TestRepositoryPolicyAtLegacyPublicationPostgres",
         "TestStrandedLegacyReceiptRecoveryPostgres",
         "An ineligible repository supersedes outstanding unsent work. A possibly sent review takes the read-only receipt path.",
-        "TestLegacyPublicationPolicyHandoffPostgres"
+        "TestLegacyPublicationPolicyHandoffPostgres",
+        "TestFullAssessmentPublicationCaptureHandoffPostgres",
+        "TestCodeReviewPublicationPolicyFencePostgres"
       ]
     },
     {
@@ -11561,8 +11563,8 @@
       "source_sha256": "bff1931ecd93894290174eff3bac0fc431a69fe92dddcfdcf529736f5574a1e8",
       "operation": "compose recheck assessment/request/scheduler/status-job settlement inside actual publication-lock owner",
       "owner": "publishCodeReviewRecheck callback; CodeReviewStore.RunWithGitHubPublicationLock owns the existing physical transaction",
-      "predicate": "Preserves exact current assessment status/input/generation, saved outcome/publication receipt, worker job/token lock and bounded GitHub freshness/reconciliation protocol. Completion still updates assessment first, asserts callback DBTX is concrete pgx.Tx with the same unavailable-transaction error, then calls SettleAssessmentInTx on that exact tx and conditionally enqueues the existing status-comment job.",
-      "lock": "Existing bounded publication slot -> outer Begin/timeouts -> publication PR advisory -> actual job row lock -> receipt update when applicable/assessment completion -> same-tx PR scheduler advisory/ownership/row lock/shared terminal policy -> optional final status job -> outer Commit. Temporary scheduler store has nil streams; no nested settlement savepoint, replacement owner, pool fallback or new scheduling event.",
+      "predicate": "Preserves exact current assessment status/input/generation, saved outcome/publication receipt, worker job/token lock and bounded GitHub freshness/reconciliation protocol. Verify the effective publication policy again under the shared organization and repository fences after freshness capture. Completion still updates assessment first, asserts callback DBTX is concrete pgx.Tx with the same unavailable-transaction error, then calls SettleAssessmentInTx on that exact tx and conditionally enqueues the existing status-comment job.",
+      "lock": "Existing bounded publication slot -> outer Begin/timeouts -> publication PR advisory -> actual job row lock -> optional savepoint-scoped policy fences around the final policy read and send -> receipt update when applicable/assessment completion -> same-tx PR scheduler advisory/ownership/row lock/shared terminal policy -> optional final status job -> outer Commit. Temporary scheduler store has nil streams; no nested settlement savepoint, replacement owner, pool fallback or new scheduling event.",
       "stale_result": "Existing completed replay remains no-op; wrong supervisor lease/current state/input or completion/settlement/final-job failure aborts the actual owner unit, including earlier staged receipt, assessment, request and scheduler writes. Owner commit errors propagate without a new retry or notification; unknown commit is not proof of rollback. Existing retry/error classification and optional-status-updater branch are retained.",
       "classification": "unfenced-needs-conversion",
       "migration": "0a actual callback composition only: the two-line change uses the publication owner's concrete tx rather than entering the top-level settlement wrapper. Pre-Begin StageOutcome/ReservePublication and independently committed send-intent/receipt reconciliation boundaries remain distinct; external GitHub publication is not made atomically transactional with PostgreSQL.",
@@ -11577,7 +11579,7 @@
         "internal/worker/code_review_recheck_settlement_postgres_test.go",
         "Actual publication-lock owner full-schema tests use known confirmed or locally reconciled receipts, not live GitHub; final status-job SQL failure validates genuine earlier receipt/assessment/request/scheduler writes before aborting.",
         "Replay, wrong lease, no-status-updater and owner commit-error cases preserve existing domain behavior; no new retry or replacement transaction.",
-        "A reserved send can be superseded when the policy disables the target. An uncertain send only reconciles its marker."
+        "A policy change can supersede an unsent reserved result. If a prior send is uncertain and no longer authorized, recovery only reconciles its marker."
       ]
     },
     {

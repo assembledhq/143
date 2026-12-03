@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/assembledhq/143/internal/api/middleware"
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )
 
@@ -18,6 +21,20 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 	if user == nil {
 		writeError(w, r, 401, "UNAUTHORIZED", "user is required")
 		return
+	}
+	// The scoped route cannot be served by a backend that predates this check.
+	// Legacy callers that send a workspace header must also agree with the
+	// authenticated scope, since authentication can fall back to another org.
+	expectedOrg := chi.URLParam(r, "org_id")
+	if expectedOrg == "" {
+		expectedOrg = strings.TrimSpace(r.Header.Get(middleware.ActiveOrgHeader))
+	}
+	if expectedOrg != "" {
+		requested, err := uuid.Parse(expectedOrg)
+		if err != nil || requested == uuid.Nil || requested != orgID {
+			writeError(w, r, http.StatusConflict, "CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft.")
+			return
+		}
 	}
 	var req struct {
 		organizationPolicyScopeHints

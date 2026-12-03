@@ -822,7 +822,7 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 			submitter := &capturingCodeReviewSubmitter{
 				submitResult: codereview.SubmitReviewResult{ID: 9001, URL: reviewURL, Body: finalBody},
 			}
-			submission, submitted, err := submitCodeReviewToGitHub(
+			submission, submitted, err := submitCodeReviewToGitHubWithOptions(
 				context.Background(),
 				&Stores{
 					CodeReviews:  db.NewCodeReviewStore(mock),
@@ -838,6 +838,11 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 				models.CodeReviewDecisionNeedsHumanReview,
 				finalBody,
 				[]codereview.PullRequestFile{{Filename: path, Patch: tt.patch}},
+				func(ctx context.Context, _ db.DBTX, request codereview.SubmitReviewRequest) (codereview.SubmitReviewResult, bool, error) {
+					result, err := submitter.SubmitReview(ctx, request)
+					return result, false, err
+				},
+				false,
 			)
 
 			require.NoError(t, err, "GitHub review submission should succeed under the publication lock")

@@ -338,3 +338,87 @@ func TestCodeReviewRepositoryPolicyPostgresFanoutWithAdmissions(t *testing.T) {
 		require.Equal(t, "initial parent instructions", policy.Config.ReviewInstructions, "equal-value pin should remain explicitly owned")
 	}
 }
+
+func TestCodeReviewPublicationPolicyFencePostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		organization bool
+	}{
+		{name: "repository edit"},
+		{name: "organization edit", organization: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pool, ctx := newRepositoryPolicyPostgres(t)
+			_, err := pool.Exec(ctx, repositoryPolicyMigration(t, "up"))
+			require.NoError(t, err, "apply repository policy migration")
+			orgID, repoA, repoB := uuid.New(), uuid.New(), uuid.New()
+			_, err = pool.Exec(ctx, `INSERT INTO organizations VALUES ($1)`, orgID)
+			require.NoError(t, err, "create tenant")
+			_, err = pool.Exec(ctx, `INSERT INTO repositories VALUES ($1,$3),($2,$3)`, repoA, repoB, orgID)
+			require.NoError(t, err, "create independent repositories")
+			store := NewCodeReviewStore(pool)
+			policy := models.DefaultCodeReviewPolicyConfig()
+			policy.ApprovalMode = models.CodeReviewApprovalModeApproveAcceptable
+			before, err := store.SavePolicy(ctx, orgID, policy, nil)
+			require.NoError(t, err, "enable approval before publication")
+			tx, err := pool.Begin(ctx)
+			require.NoError(t, err, "open the publisher transaction")
+			defer func() { _ = tx.Rollback(ctx) }()
+			written := make(chan error, 1)
+			err = RunWithCodeReviewPublicationPolicyFence(ctx, tx, orgID, repoA, func(fence DBTX) error {
+				current, readErr := NewCodeReviewStore(fence).ResolveRepositoryReviewPolicy(ctx, orgID, repoA)
+				require.NoError(t, readErr, "read effective policy under the send fence")
+				require.Equal(t, before.ID, current.Policy.ID, "the send must use the committed policy")
+				other, beginErr := pool.Begin(ctx)
+				require.NoError(t, beginErr, "open an independent publisher transaction")
+				defer func() { _ = other.Rollback(ctx) }()
+				require.NoError(t, RunWithCodeReviewPublicationPolicyFence(ctx, other, orgID, repoB, func(DBTX) error { return nil }), "shared policy fences must allow independent publications")
+				require.NoError(t, other.Rollback(ctx), "release the second publisher connection")
+				if !tt.organization {
+					_, editErr := store.EditRepositoryReviewPolicy(ctx, orgID, repoB, models.CodeReviewRepositoryPolicyEdit{
+						ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: before.Version},
+						Set:              map[string]json.RawMessage{"approval_mode": json.RawMessage(`"comment_only"`)},
+					}, nil, nil)
+					require.NoError(t, editErr, "an unrelated repository edit must commit during the send")
+				}
+				go func() {
+					if tt.organization {
+						policy.ApprovalMode = models.CodeReviewApprovalModeCommentOnly
+						_, err := store.SavePolicy(ctx, orgID, policy, nil)
+						written <- err
+						return
+					}
+					_, err := store.EditRepositoryReviewPolicy(ctx, orgID, repoA, models.CodeReviewRepositoryPolicyEdit{
+						ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: before.Version},
+						Set:              map[string]json.RawMessage{"approval_mode": json.RawMessage(`"comment_only"`)},
+					}, nil, nil)
+					written <- err
+				}()
+				require.Eventually(t, func() bool {
+					var waiting bool
+					queryErr := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+						WHERE application_name = current_setting('application_name')
+						AND wait_event = 'advisory' AND query LIKE 'SELECT pg_advisory_xact_lock%')`).Scan(&waiting)
+					return queryErr == nil && waiting
+				}, 3*time.Second, time.Millisecond, "the policy change must wait for the in-flight send")
+				stillActive, readErr := store.ResolveRepositoryReviewPolicy(ctx, orgID, repoA)
+				require.NoError(t, readErr, "policy reads must remain usable during publication")
+				require.Equal(t, before.ID, stillActive.Policy.ID, "the writer must leave the old policy committed until the send finishes")
+				return nil
+			})
+			require.NoError(t, err, "leave the isolated publication send fence")
+			select {
+			case err := <-written:
+				require.NoError(t, err, "the writer must commit after send while publisher settlement remains open")
+			case <-ctx.Done():
+				t.Fatal("the writer did not resume after the send fence")
+			}
+			current, err := store.ResolveRepositoryReviewPolicy(ctx, orgID, repoA)
+			require.NoError(t, err, "load the changed policy after the send")
+			require.Equal(t, models.CodeReviewApprovalModeCommentOnly, current.Config.ApprovalMode, "later publishers must observe the committed approval restriction")
+		})
+	}
+}

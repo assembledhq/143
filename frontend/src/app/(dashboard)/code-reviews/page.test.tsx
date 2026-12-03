@@ -1,5 +1,5 @@
 import { policyMerge, type PolicyPatch } from "@/lib/code-review-autosave";
-import { beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { act } from "react";
 import { notifyManager } from "@tanstack/react-query";
 import { useQueryState } from "nuqs";
@@ -8,6 +8,10 @@ import { createTestQueryClient, fireEvent, renderWithProviders as renderWithBase
 import { server } from "@/test/mocks/server";
 import { queryKeys } from "@/lib/query-keys";
 import * as pollIntervals from "@/lib/poll-intervals";
+import { setActiveOrgId } from "@/lib/active-org";
+
+beforeEach(() => setActiveOrgId("org-1"));
+afterEach(() => setActiveOrgId(null));
 
 const toast = vi.hoisted(() => ({
   success: vi.fn(),
@@ -96,6 +100,7 @@ const repo: Repository = {
 };
 
 const policy: CodeReviewResolvedPolicy = {
+  org_id: "org-1",
   source: "organization",
   config: {
     enabled: true,
@@ -492,7 +497,7 @@ function mockCodeReviewBaseHandlers(
     http.get("/api/v1/code-review-policies/versions", () =>
       HttpResponse.json({ data: [], meta: {} } satisfies ListResponse<CodeReviewPolicyVersionSummary>),
     ),
-    http.patch("/api/v1/code-review-policies", async ({ request }) => {
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
       const body = (await request.json()) as { config: CodeReviewPolicyConfig; source?: string };
       // Match SavePolicy's canonicalization so invalidation returns the exact
       // prompt value the production backend persists.
@@ -564,6 +569,94 @@ it("flushes a pending organization prompt when URL scope changes without a focus
   });
   expect(await screen.findByRole("heading", { name: "acme/api" })).toBeInTheDocument();
   await waitFor(() => expect(saved).toEqual(["Prompt typed immediately before leaving."]));
+});
+
+it("keeps an unflushed prompt out of a fallback workspace and offers retry only in its original workspace", async () => {
+  mockCodeReviewBaseHandlers();
+  const writes: unknown[] = [];
+  const policyReads: (string | null)[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => {
+      const org = request.headers.get("X-Active-Org-ID");
+      policyReads.push(org);
+      return HttpResponse.json({
+        data: { ...policy, org_id: org, config: { ...policy.config, automated_approval_policy: org === "org-2" ? "Workspace B prompt." : policy.config.automated_approval_policy } },
+      });
+    }),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ params, request }) => {
+      writes.push({ routeOrg: params.orgID, activeOrg: request.headers.get("X-Active-Org-ID"), body: await request.json() });
+      return HttpResponse.json({ data: { org_id: "org-1", version: 1 } });
+    }),
+  );
+  const queryClient = createTestQueryClient();
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" }, queryClient });
+  const getField = () => within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+  await waitFor(() => expect(getField()).toHaveValue(policy.config.automated_approval_policy));
+  act(() => {
+    getField().focus();
+    fireEvent.change(getField(), { target: { value: "Workspace A unsaved prompt." } });
+    setActiveOrgId(null);
+    queryClient.removeQueries({ queryKey: queryKeys.codeReviews.policy });
+  });
+  expect(getField()).toBeDisabled();
+  expect(writes).toEqual([]);
+  act(() => setActiveOrgId("org-2"));
+  await waitFor(() => expect(policyReads).toContain("org-2"));
+  await waitFor(() => expect(getField()).toHaveValue("Workspace B prompt."));
+  expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  act(() => {
+    setActiveOrgId("org-1");
+    queryClient.removeQueries({ queryKey: queryKeys.codeReviews.policy });
+  });
+  const retry = await screen.findByRole("button", { name: "Retry draft" });
+  await waitFor(() => expect(retry).toBeEnabled());
+  fireEvent.click(retry);
+  await waitFor(() => expect(writes).toEqual([{
+    routeOrg: "org-1",
+    activeOrg: "org-1",
+    body: {
+      config: { automated_approval_policy: "Workspace A unsaved prompt." },
+      expected_version: 0,
+      source: "manual",
+    },
+  }]));
+});
+
+it("retains a scoped draft when the write route is unavailable without falling back to an unscoped write", async () => {
+  mockCodeReviewBaseHandlers();
+  const scopedWrites: string[] = [];
+  const legacyWrites = vi.fn();
+  let routeAvailable = false;
+  server.use(
+    http.patch("/api/v1/code-review-policies", () => {
+      legacyWrites();
+      return HttpResponse.json({ data: { version: 1 } });
+    }),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ params, request }) => {
+      const body = (await request.json()) as { config: { automated_approval_policy: string } };
+      scopedWrites.push(`${params.orgID}: ${body.config.automated_approval_policy}`);
+      return routeAvailable
+        ? HttpResponse.json({ data: { org_id: "org-1", version: 1 } })
+        : new HttpResponse("404 page not found", { status: 404 });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  const getField = () => within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+  await waitFor(() => expect(getField()).toBeEnabled());
+  act(() => {
+    getField().focus();
+    fireEvent.change(getField(), { target: { value: "Policy during rollout." } });
+    fireEvent.blur(getField());
+  });
+  const retry = await screen.findByRole("button", { name: "Retry draft" });
+  await waitFor(() => expect(retry).toBeEnabled());
+  expect(scopedWrites).toEqual(["org-1: Policy during rollout."]);
+  expect(legacyWrites).not.toHaveBeenCalled();
+  routeAvailable = true;
+  fireEvent.click(retry);
+  await waitFor(() => expect(scopedWrites).toEqual(["org-1: Policy during rollout.", "org-1: Policy during rollout."]));
+  expect(legacyWrites).not.toHaveBeenCalled();
 });
 
 it("resolves blank approval guidance with the outcome in a single repository write", async () => {
@@ -4076,7 +4169,7 @@ describe("CodeReviewsPage", () => {
   it("retains local prompt text after a failed save", async () => {
     const user = userEvent.setup();
     mockCodeReviewBaseHandlers();
-    server.use(http.patch("/api/v1/code-review-policies", () => HttpResponse.json({ error: { code: "SAVE_FAILED", message: "failed" } }, { status: 500 })));
+    server.use(http.patch("/api/v1/organizations/:orgID/code-review-policy", () => HttpResponse.json({ error: { code: "SAVE_FAILED", message: "failed" } }, { status: 500 })));
     renderWithProviders(<CodeReviewsPage />);
     await user.click(await screen.findByRole("tab", { name: /Policy/i }));
     await user.click(screen.getByRole("button", { name: "Add instructions" }));
@@ -4101,7 +4194,7 @@ describe("CodeReviewsPage", () => {
       { ...policy.config, review_instructions: initialInstructions },
     );
     server.use(
-      http.patch("/api/v1/code-review-policies", () => {
+      http.patch("/api/v1/organizations/:orgID/code-review-policy", () => {
         attempts += 1;
         return HttpResponse.json({ error: { code: "SAVE_FAILED", message: "failed" } }, { status: 500 });
       }),
@@ -5154,7 +5247,7 @@ describe("CodeReviewsPage", () => {
   it("opens and focuses the relevant advanced subsection for structured field errors", async () => {
     const user = userEvent.setup();
     mockCodeReviewBaseHandlers();
-    server.use(http.patch("/api/v1/code-review-policies", () => HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_INVALID", message: "invalid code review policy", details: { field: "agent_roster" } } }, { status: 400 })));
+    server.use(http.patch("/api/v1/organizations/:orgID/code-review-policy", () => HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_INVALID", message: "invalid code review policy", details: { field: "agent_roster" } } }, { status: 400 })));
     renderWithProviders(<CodeReviewsPage />);
     await user.click(await screen.findByRole("tab", { name: "Policy" }));
     await user.click(screen.getByRole("switch", { name: "Code reviews enabled" }));
@@ -5178,7 +5271,7 @@ it("autosaves scheduling recommendations as a changed-field patch with a version
   const writes: { config: PolicyPatch; expected_version: number }[] = [];
   server.use(
     http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, config: current, policy: { ...current, id: "policy-7", version }, capabilities: { scheduling: true } } })),
-    http.patch("/api/v1/code-review-policies", async ({ request }) => {
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
       const body = await request.json() as { config: PolicyPatch; expected_version: number };
       writes.push(body);
       current = policyMerge(current as unknown as PolicyPatch, body.config) as unknown as CodeReviewPolicyConfig;

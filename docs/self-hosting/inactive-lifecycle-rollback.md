@@ -139,8 +139,9 @@ receipts throughout recovery so pending and uncertain sends can be reconciled.
 ### Rolling back a release with repository code review policies
 
 Deploy schema 399 and the repository-policy-aware API and workers before enabling
-`CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. Record the immutable compatible
-release as the minimum rollback target after enabling repository writes.
+`CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
+must use the same policy locks so a new GitHub approval observes a committed edit.
+Record that compatible release as the minimum rollback target.
 
 To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
 on the serving API. Keep schema 399 and a compatible API and workers so new

@@ -133,7 +133,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   const save = useMutation({
     mutationFn: (request: { patch: RepositoryPolicyPatch } | PreviewSelection) => {
       const activeOrganization = getActiveOrgId();
-      if (activeOrganization && organizationID && activeOrganization !== organizationID) {
+      if (!activeOrganization || activeOrganization !== organizationID) {
         throw new ApiError("CODE_REVIEW_POLICY_VERSION_CONFLICT", "Switch back to the organization to save this draft.");
       }
       return "patch" in request

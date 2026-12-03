@@ -575,18 +575,41 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 			}
 		}
 		if allowWrite {
-			if current.PublicationState == models.CodeReviewPublicationReserved {
-				// Commit send intent outside this callback's transaction. A crash
-				// after GitHub accepts must never roll the intent back to unsent.
-				if err := stores.CodeReviewAssessments.MarkPublicationAttemptUncertain(lockCtx, a.OrgID, a.ID, a.Generation, a.InputDigest); err != nil {
-					return err
+			var policyErr error
+			err = db.RunWithCodeReviewPublicationPolicyFence(lockCtx, tx, a.OrgID, a.RepositoryID, func(fence db.DBTX) error {
+				policyErr = verifyCodeReviewPublicationPolicy(lockCtx, fence, a.OrgID, a.RepositoryID, current.PolicyID, request.Decision)
+				if policyErr != nil {
+					return nil
 				}
-			}
-			result, err = services.CodeReviews.SubmitReview(lockCtx, request)
+				if current.PublicationState == models.CodeReviewPublicationReserved {
+					// Commit send intent outside this callback's transaction. A crash
+					// after GitHub accepts must never roll the intent back to unsent.
+					if err := stores.CodeReviewAssessments.MarkPublicationAttemptUncertain(lockCtx, a.OrgID, a.ID, a.Generation, a.InputDigest); err != nil {
+						return err
+					}
+				}
+				var submitErr error
+				result, submitErr = services.CodeReviews.SubmitReview(lockCtx, request)
+				return submitErr
+			})
 			if err != nil {
 				return reconcileRejectedCodeReviewPublication(lockCtx, stores, current, current.PublicationState == models.CodeReviewPublicationReserved, err)
 			}
-		} else {
+			if policyErr != nil {
+				if !errors.Is(policyErr, errFullAssessmentInputsChanged) {
+					return policyErr
+				}
+				allowWrite = false
+				inputsChanged = true
+				if current.PublicationState == models.CodeReviewPublicationReserved {
+					if errors.Is(policyErr, codereviewsvc.ErrReviewIneligible) {
+						return errCodeReviewUnsentIneligible
+					}
+					return errCodeReviewUnsentInputsChanged
+				}
+			}
+		}
+		if !allowWrite {
 			reconciler, ok := services.CodeReviews.(interface {
 				ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 			})

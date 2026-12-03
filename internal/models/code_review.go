@@ -1112,6 +1112,7 @@ func (r CodeReviewPolicyRecord) Config() CodeReviewPolicyConfig {
 }
 
 type CodeReviewResolvedPolicy struct {
+	OrgID        *uuid.UUID              `json:"org_id,omitempty"`
 	Capabilities map[string]bool         `json:"capabilities,omitempty"`
 	Config       CodeReviewPolicyConfig  `json:"config"`
 	Source       string                  `json:"source"`

@@ -47,6 +47,7 @@ func TestCodeReviewHandler_GetPolicyReturnsPromptFields(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code, "policy GET should succeed")
 	var response models.SingleResponse[models.CodeReviewResolvedPolicy]
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response), "policy GET response should be valid JSON")
+	require.Equal(t, &orgID, response.Data.OrgID, "policy GET should identify the authenticated organization")
 	require.Equal(t, config.ReviewInstructions, response.Data.Config.ReviewInstructions, "policy GET should return review instructions")
 	require.Equal(t, config.AutomatedApprovalPolicy, response.Data.Config.AutomatedApprovalPolicy, "policy GET should return automated approval policy")
 }
@@ -373,6 +374,8 @@ func TestCodeReviewHandler_PutPolicyRetainsEachOmittedPromptIndependently(t *tes
 			mock.ExpectQuery("SELECT COALESCE").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(2))
 			expectCodeReviewResolvedPolicy(t, mock, orgID, current)
 			mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+			mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + orgID.String()).
+				WillReturnResult(pgxmock.NewResult("SELECT", 1))
 			mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			mock.ExpectQuery("INSERT INTO code_review_policies").WithArgs(
 				orgID, (*uuid.UUID)(nil), true, 3, requested.Enabled, requested.ApprovalMode,

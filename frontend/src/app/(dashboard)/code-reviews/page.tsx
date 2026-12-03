@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ClipboardEvent, ComponentProps, KeyboardEvent, ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createParser, parseAsString, parseAsStringLiteral, useQueryState } from "nuqs";
@@ -55,7 +55,7 @@ import { ModelOptionGroups } from "@/components/model-option-groups";
 import { ApiError, api } from "@/lib/api";
 import { notify as toast } from "@/lib/notify";
 import { queryKeys } from "@/lib/query-keys";
-import { getActiveOrgId } from "@/lib/active-org";
+import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { ALL_CODE_REVIEW_REASONS, CODE_REVIEW_REASON_CODES, codeReviewReasonDescription, type CodeReviewReasonCode } from "@/lib/code-review-reasons";
 import { buildCodeReviewStreamURL, SSE_EVENT } from "@/lib/sse";
 import { useResourceSSE } from "@/lib/use-resource-sse";
@@ -531,10 +531,46 @@ function normalizeOrchestratorReasoningEffort(config: CodeReviewPolicyConfig): v
   config.agent_roster.reasoning_effort = normalizeReasoningEffortForAgent(config.agent_roster.orchestrator, config.agent_roster.reasoning_effort);
 }
 
+type OrganizationPolicyDraftError = { error: ApiError; draft: CodeReviewPolicyConfig };
+
 export default function CodeReviewsPage() {
+  const policyDraftOrg = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null) ?? "";
+  const [organizationDraftErrors, setOrganizationDraftErrors] = useState<Record<string, OrganizationPolicyDraftError | undefined>>({});
+  const saveSourceByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>());
+  const organizationByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, string>());
+  const [repositoryDraftStore] = useState(createRepositoryPolicyDraftStore);
+  // Query observers must mount with the workspace's QueryClient. Keep the
+  // retained drafts above the workspace so cleanup can defer a pending edit.
+  return (
+    <CodeReviewsWorkspace
+      key={policyDraftOrg}
+      policyDraftOrg={policyDraftOrg}
+      organizationDraftError={organizationDraftErrors[policyDraftOrg]}
+      setOrganizationDraftErrors={setOrganizationDraftErrors}
+      saveSourceByConfigRef={saveSourceByConfigRef}
+      organizationByConfigRef={organizationByConfigRef}
+      repositoryDraftStore={repositoryDraftStore}
+    />
+  );
+}
+
+function CodeReviewsWorkspace({
+  policyDraftOrg,
+  organizationDraftError,
+  setOrganizationDraftErrors,
+  saveSourceByConfigRef,
+  organizationByConfigRef,
+  repositoryDraftStore,
+}: {
+  policyDraftOrg: string;
+  organizationDraftError: OrganizationPolicyDraftError | undefined;
+  setOrganizationDraftErrors: React.Dispatch<React.SetStateAction<Record<string, OrganizationPolicyDraftError | undefined>>>;
+  saveSourceByConfigRef: React.RefObject<WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>>;
+  organizationByConfigRef: React.RefObject<WeakMap<CodeReviewPolicyConfig, string>>;
+  repositoryDraftStore: ReturnType<typeof createRepositoryPolicyDraftStore>;
+}) {
   const queryClient = useQueryClient();
   const { user } = useAuth();
-  const policyDraftOrg = getActiveOrgId() ?? user?.org_id ?? "";
   const canManagePolicy = user?.role === "admin";
   const canFileDisputes = user?.role === "admin" || user?.role === "member";
   const canRetryReviews = canFileDisputes;
@@ -566,10 +602,7 @@ export default function CodeReviewsPage() {
   );
   const [policyRepositoryID, setPolicyRepositoryID] = useQueryState("policy_repository_id", parseAsString.withOptions({ history: "push" }));
   const [organizationHistoryOpen, setOrganizationHistoryOpen] = useState(false);
-  const [organizationDraftErrors, setOrganizationDraftErrors] = useState<Record<string, { error: ApiError; draft: CodeReviewPolicyConfig } | undefined>>({});
-  const organizationDraftError = organizationDraftErrors[policyDraftOrg];
   const repositoryDraftKey = JSON.stringify([policyDraftOrg, policyRepositoryID]);
-  const [repositoryDraftStore] = useState(createRepositoryPolicyDraftStore);
   const [repositoryFilter, setRepositoryFilter] = useQueryState("repository", parseAsString.withDefault(ALL_REPOSITORIES));
   const [outcomeFilter, setOutcomeParam] = useQueryState("outcome", parseAsStringLiteral(OUTCOME_FILTER_VALUES).withDefault(ALL_OUTCOMES));
   const [timeRangeFilter, setTimeRangeParam] = useQueryState("range", TIME_RANGE_FILTER_PARSER);
@@ -632,8 +665,6 @@ export default function CodeReviewsPage() {
   const setInvalidPolicyField = (field: string | null, org = policyDraftOrg) =>
     setInvalidPolicyFields((previous) => ({ ...previous, [org]: field }));
   const promptDraftsRef = useRef<Partial<Record<"review_instructions" | "automated_approval_policy", PromptDraftHandle>>>({});
-  const saveSourceByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>());
-  const organizationByConfigRef = useRef(new WeakMap<CodeReviewPolicyConfig, string>());
   const persistedPromptsRef = useRef({
     scope: "",
     review_instructions: "",
@@ -915,7 +946,14 @@ export default function CodeReviewsPage() {
   });
   const policyQuery = useQuery({
     queryKey: queryKeys.codeReviews.policy,
-    queryFn: () => api.codeReviews.getPolicy(),
+    queryFn: async () => {
+      const response = await api.codeReviews.getPolicy();
+      if (response.data.org_id !== policyDraftOrg || getActiveOrgId() !== policyDraftOrg) {
+        throw new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "The active organization changed while loading its policy.");
+      }
+      return response;
+    },
+    enabled: Boolean(policyDraftOrg),
   });
   const settingsQuery = useQuery({
     queryKey: queryKeys.settings.all,
@@ -1019,11 +1057,9 @@ export default function CodeReviewsPage() {
     onError: () => toast.error("Dispute adjudication could not be saved"),
   });
 
-  // The policy is autosaved as a single whole-config PUT. Each control reads
-  // the live config straight from the query cache and commits a fully-merged
-  // config built from the freshest cache value (per settings/AGENTS.md), so
-  // back-to-back edits never clobber one another.
-  const config = policyQuery.data?.data.config ?? null;
+  // Build each edit from the latest policy verified for this organization.
+  // Autosave submits the changed fields against that organization's version.
+  const config = policyDraftOrg && policyQuery.data?.data.org_id === policyDraftOrg ? policyQuery.data.data.config : null;
   const repositoryScopeAvailable = policyQuery.data?.data.capabilities?.repository_policy_writes === true ||
     policyQuery.data?.data.capabilities?.repository_policy_history === true;
   const selectedPolicyRepository = repositories.find((repository) => repository.id === policyRepositoryID);
@@ -1036,9 +1072,9 @@ export default function CodeReviewsPage() {
   const selectedPolicyTrigger = githubTriggerStatuses.find((trigger) => trigger.repository_id === policyRepositoryID);
   const policyRepositoryName = (id: string) => repositories.find((repository) => repository.id === id)?.full_name ??
     githubTriggerStatuses.find((trigger) => trigger.repository_id === id)?.repository_full_name;
-  if (config && persistedPromptsRef.current.scope !== "organization") {
+  if (config && persistedPromptsRef.current.scope !== policyDraftOrg) {
     persistedPromptsRef.current = {
-      scope: "organization",
+      scope: policyDraftOrg,
       review_instructions: config.review_instructions,
       automated_approval_policy: config.automated_approval_policy,
     };
@@ -1060,54 +1096,78 @@ export default function CodeReviewsPage() {
     const org = organizationByConfigRef.current.get(incoming);
     if (org !== undefined) organizationByConfigRef.current.set(merged, org);
     return merged;
-  }, []);
+  }, [organizationByConfigRef, saveSourceByConfigRef]);
+  const retainOrganizationDraft = (org: string, error: ApiError, draft: CodeReviewPolicyConfig) => {
+    setOrganizationDraftErrors((previous) => {
+      const pending = previous[org]?.draft;
+      return { ...previous, [org]: { error, draft: pending ? coalescePolicy(pending, draft) : draft } };
+    });
+  };
+  const readOrganizationPolicy = (org: string) => {
+    const current = queryClient.getQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy);
+    return current?.data.org_id === org ? current : undefined;
+  };
   const autosave = useAutosave<CodeReviewPolicyConfig>({
     queryKey: queryKeys.codeReviews.policy,
     mutationFn: async (next: CodeReviewPolicyConfig) => {
+      const destination = organizationByConfigRef.current.get(next);
+      const current = destination && getActiveOrgId() === destination ? readOrganizationPolicy(destination) : undefined;
+      if (!destination || !current) {
+        throw new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft.");
+      }
       try {
-        const activeOrganization = getActiveOrgId();
-        const destination = organizationByConfigRef.current.get(next) ?? policyDraftOrg;
-        if (activeOrganization && destination && activeOrganization !== destination) {
-          throw new ApiError("CODE_REVIEW_POLICY_VERSION_CONFLICT", "Switch back to the organization to save this draft.");
-        }
-        const current = queryClient.getQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy);
-        const saved = await api.codeReviews.patchPolicy({
+        const saved = await api.codeReviews.patchPolicy(destination, {
           config: policyPatchFor(next),
-          expected_version: current?.data.policy?.version ?? 0,
+          expected_version: current.data.policy?.version ?? 0,
           source: saveSourceByConfigRef.current.get(next) ?? "manual",
         });
-        queryClient.setQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy, (previous) => previous ? { ...previous, data: { ...previous.data, policy: saved.data } } : previous);
+        if (getActiveOrgId() === destination && readOrganizationPolicy(destination)) {
+          queryClient.setQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy, (previous) => previous ? { ...previous, data: { ...previous.data, policy: saved.data } } : previous);
+        }
         return saved;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          throw new ApiError("CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", "Policy saving is temporarily unavailable. Retry your draft when it is available.");
+        }
+        throw error;
       } finally {
-        // Refetch the single resolved policy so the optimistic config is
-        // reconciled with the newly persisted version.
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.codeReviews.policy,
-        });
+        if (getActiveOrgId() === destination) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
+        }
       }
     },
-    applyOptimistic: applyCodeReviewPolicyOptimistic,
+    applyOptimistic: (previous, draft) => {
+      const destination = organizationByConfigRef.current.get(draft);
+      const current = previous as SingleResponse<CodeReviewResolvedPolicy> | undefined;
+      return destination && current?.data.org_id === destination
+        ? applyCodeReviewPolicyOptimistic(previous, draft)
+        : previous;
+    },
     coalesce: coalescePolicy,
     debounceMs: 0,
+    invalidateOnSettled: false,
     errorMessage: (error) => apiErrorMessage(error) ?? "Policy change could not be saved.",
     onError: (error, draft) => {
-      const org = organizationByConfigRef.current.get(draft) ?? policyDraftOrg;
-      if (error instanceof ApiError && (error.code === "CODE_REVIEW_POLICY_VERSION_CONFLICT" || error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT")) {
-        setOrganizationDraftErrors((previous) => ({ ...previous, [org]: { error, draft } }));
+      const org = organizationByConfigRef.current.get(draft);
+      if (!org) return;
+      if (error instanceof ApiError && (error.code === "CODE_REVIEW_POLICY_VERSION_CONFLICT" || error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT" || error.code === "CODE_REVIEW_POLICY_ORG_MISMATCH" || error.code === "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE")) {
+        retainOrganizationDraft(org, error, draft);
       }
       if (error instanceof ApiError && error.details && typeof error.details === "object" && "field" in error.details) {
         setInvalidPolicyField(String((error.details as { field: unknown }).field), org);
       }
     },
     onSuccess: (saved) => {
-      if (persistedPromptsRef.current.scope === "organization") {
+      const org = organizationByConfigRef.current.get(saved);
+      if (!org || getActiveOrgId() !== org) return;
+      if (persistedPromptsRef.current.scope === org) {
         persistedPromptsRef.current = {
-          scope: "organization",
+          scope: org,
           review_instructions: saved.review_instructions,
           automated_approval_policy: saved.automated_approval_policy,
         };
       }
-      setInvalidPolicyField(null, organizationByConfigRef.current.get(saved) ?? policyDraftOrg);
+      setInvalidPolicyField(null, org);
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
@@ -1115,7 +1175,7 @@ export default function CodeReviewsPage() {
     },
   });
   const readLatestConfig = (): CodeReviewPolicyConfig | null =>
-    queryClient.getQueryData<SingleResponse<CodeReviewResolvedPolicy>>(queryKeys.codeReviews.policy)?.data?.config ?? config;
+    readOrganizationPolicy(policyDraftOrg)?.data.config ?? config;
   const setupGitHubTrigger = useMutation({
     mutationFn: (targetRepositoryId: string) => api.codeReviews.setupGitHubTrigger(targetRepositoryId),
     onSuccess: (_data, targetRepositoryId) => {
@@ -1279,6 +1339,10 @@ export default function CodeReviewsPage() {
     if (next) {
       saveSourceByConfigRef.current.set(next, source);
       setInvalidPolicyField(null);
+      if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) {
+        retainOrganizationDraft(policyDraftOrg, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft."), next);
+        return;
+      }
       autosave.save(next);
     }
   };
@@ -1664,7 +1728,7 @@ export default function CodeReviewsPage() {
                 key={repositoryDraftKey}
                 repositoryID={policyRepositoryID}
                 repositoryName={selectedPolicyRepository?.full_name ?? selectedPolicyTrigger?.repository_full_name ?? "Selected repository"}
-                canManage={canManagePolicy}
+                canManage={canManagePolicy && Boolean(policyDraftOrg)}
                 organizationID={policyDraftOrg}
                 draftScope={repositoryDraftKey}
                 draftStore={repositoryDraftStore}
@@ -1698,6 +1762,7 @@ export default function CodeReviewsPage() {
               action={<AutosaveIndicator status={autosave.status} />}
               className="space-y-6"
             >
+              {policyQuery.isError ? <ErrorNotice title="Review policy could not be loaded" action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} /> : null}
               {!canManagePolicy ? (
               <p className="text-sm text-muted-foreground">You have view-only access to this policy. An organization administrator can change review behavior and GitHub setup.</p>
               ) : null}
@@ -1708,7 +1773,8 @@ export default function CodeReviewsPage() {
                 ) || "Your changes are available to retry on the latest version."} />
                 <div className="flex flex-wrap gap-2">
                   <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
-                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving"} onClick={() => {
+                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !config} onClick={() => {
+                      if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) return;
                       setOrganizationDraftErrors((previous) => ({ ...previous, [policyDraftOrg]: undefined }));
                       autosave.save(organizationDraftError.draft);
                     }}>Retry draft</Button>
@@ -1879,11 +1945,11 @@ export default function CodeReviewsPage() {
                   ) : null}
                 </div>
               </SectionGroup>
-            <CodeReviewPolicyHistory
+            {config ? <CodeReviewPolicyHistory
               initiallyOpen={organizationHistoryOpen}
               onClose={() => setOrganizationHistoryOpen(false)}
               repositoryName={policyRepositoryName}
-            />
+            /> : null}
             </SectionGroup>
             <CodeReviewPromptExampleDialog
               selection={promptExample}

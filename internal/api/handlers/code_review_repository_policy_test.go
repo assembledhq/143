@@ -193,6 +193,50 @@ func TestInternalPolicyByIDRejectsSiblingRepository(t *testing.T) {
 	require.NoError(t, fx.mock.ExpectationsWereMet(), "only the requested tenant-bound policy should be loaded")
 }
 
+func TestOrganizationPolicyPatchChecksAuthenticatedOrganization(t *testing.T) {
+	t.Parallel()
+
+	originOrg, fallbackOrg := uuid.New(), uuid.New()
+	tests := []struct {
+		name      string
+		pathOrg   string
+		headerOrg string
+		status    int
+		code      string
+	}{
+		{name: "scoped path refuses fallback with no header", pathOrg: originOrg.String(), status: http.StatusConflict, code: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "scoped path remains authoritative if header matches fallback", pathOrg: originOrg.String(), headerOrg: fallbackOrg.String(), status: http.StatusConflict, code: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "legacy patch refuses fallback with explicit header", headerOrg: originOrg.String(), status: http.StatusConflict, code: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "scoped path matching the authenticated workspace reaches payload validation", pathOrg: fallbackOrg.String(), status: http.StatusBadRequest, code: "CODE_REVIEW_POLICY_INVALID"},
+		{name: "legacy patch without a header reaches payload validation", status: http.StatusBadRequest, code: "CODE_REVIEW_POLICY_INVALID"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler := NewCodeReviewHandler(nil, nil)
+			url := "/api/v1/code-review-policies"
+			if tt.pathOrg != "" {
+				url = "/api/v1/organizations/" + tt.pathOrg + "/code-review-policy"
+			}
+			req := httptest.NewRequest(http.MethodPatch, url, strings.NewReader(`{"config":{"review_instructions":"synthetic draft"}}`))
+			if tt.pathOrg != "" {
+				req = withChiURLParam(req, "org_id", tt.pathOrg)
+			}
+			req.Header.Set(middleware.ActiveOrgHeader, tt.headerOrg)
+			ctx := middleware.WithOrgID(req.Context(), fallbackOrg)
+			req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: fallbackOrg, Role: models.RoleAdmin}))
+			rr := httptest.NewRecorder()
+
+			handler.PatchPolicy(rr, req)
+
+			require.Equal(t, tt.status, rr.Code, "scope checks should run before validating or saving the policy")
+			require.Contains(t, rr.Body.String(), tt.code, "the error should identify scope or payload validation")
+			require.NotContains(t, rr.Body.String(), "synthetic draft", "the response should omit draft content")
+		})
+	}
+}
+
 func TestOrganizationPolicyPatchRejectsRepositoryHints(t *testing.T) {
 	t.Parallel()
 	tests := []struct{ name, query, body string }{

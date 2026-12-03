@@ -1833,6 +1833,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Post("/api/v1/code-review-policies/versions/{policy_id}/restore", codeReviewHandler.RestorePolicyVersion)
 				r.Put("/api/v1/code-review-policies", codeReviewHandler.PutPolicy)
 				r.Patch("/api/v1/code-review-policies", codeReviewHandler.PatchPolicy)
+				r.Patch("/api/v1/organizations/{org_id}/code-review-policy", codeReviewHandler.PatchPolicy)
 
 				r.Post("/api/v1/code-review-github-trigger/setup", codeReviewHandler.SetupGitHubTrigger)
 				r.Delete("/api/v1/code-review-github-trigger", codeReviewHandler.DeleteGitHubTrigger)

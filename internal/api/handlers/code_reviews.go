@@ -1017,6 +1017,7 @@ func (h *CodeReviewHandler) GetPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load code review policy", err)
 		return
 	}
+	resolved.OrgID = &orgID
 	resolved.Capabilities = h.PolicyCapabilities()
 	history, err := h.store.HasRepositoryReviewPolicyHistory(r.Context(), orgID)
 	if err != nil {

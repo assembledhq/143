@@ -27,10 +27,14 @@ type fixedRecheckCapture struct {
 	calls           int
 	captureErr      error
 	failOnCall      int
+	onCapture       func(context.Context)
 }
 
-func (f *fixedRecheckCapture) CaptureAssessmentInputs(context.Context, codereviewsvc.AssessmentInputCaptureRequest) (codereviewsvc.AssessmentInputCaptureResult, error) {
+func (f *fixedRecheckCapture) CaptureAssessmentInputs(ctx context.Context, _ codereviewsvc.AssessmentInputCaptureRequest) (codereviewsvc.AssessmentInputCaptureResult, error) {
 	f.calls++
+	if f.onCapture != nil {
+		f.onCapture(ctx)
+	}
 	if f.captureErr != nil && (f.failOnCall == 0 || f.calls == f.failOnCall) {
 		return codereviewsvc.AssessmentInputCaptureResult{}, f.captureErr
 	}

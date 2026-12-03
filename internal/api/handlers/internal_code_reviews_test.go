@@ -552,6 +552,8 @@ func TestInternalCodeReviewHandler_UpdatePolicyMergesOntoActiveConfig(t *testing
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(2))
 	fx.mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Old instructions", preservedApproval)...))
 	fx.mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(fx.orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	fx.mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + fx.orgID.String()).
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	fx.mock.ExpectExec("UPDATE code_review_policies").WithArgs(fx.orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	// Named-arg order: org_id, version, enabled, approval_mode,

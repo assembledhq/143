@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -178,6 +179,8 @@ func ensureRepositoryPolicyInTx(ctx context.Context, tx pgx.Tx, orgID, repoID uu
 	return state.resolved(), nil
 }
 
+// Materialization only creates the first snapshot. A publisher without a
+// matching committed policy ID cannot send, so it does not need a write fence.
 func materializeOrgPolicy(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, state *repositoryPolicyState) error {
 	record, err := insertPolicyRecord(ctx, tx, policyInsert{
 		orgID: orgID, active: true, version: state.maxOrganizationVersion + 1, config: models.DefaultCodeReviewPolicyConfig(),
@@ -205,6 +208,51 @@ func beginPolicyTransaction(ctx context.Context, conn DBTX) (pgx.Tx, error) {
 func lockCodeReviewPolicy(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "code_review_policy:"+orgID.String()); err != nil {
 		return fmt.Errorf("acquire code review policy lock: %w", err)
+	}
+	return nil
+}
+
+// RunWithCodeReviewPublicationPolicyFence protects a final policy read and
+// outbound publication against committed organization and repository edits.
+// The caller already owns the PR publication transaction. Rolling back the
+// savepoint releases the read locks before receipt and scheduler settlement;
+// keep durable writes outside the savepoint.
+func RunWithCodeReviewPublicationPolicyFence(ctx context.Context, conn DBTX, orgID, repoID uuid.UUID, fn func(DBTX) error) (err error) {
+	tx, ok := conn.(pgx.Tx)
+	if !ok {
+		return errors.New("code review publication policy fence requires a transaction")
+	}
+	fence, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if releaseErr := fence.Rollback(releaseCtx); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("release code review publication policy fence: %w", releaseErr))
+		}
+	}()
+	if err := lockCodeReviewPolicyPublication(ctx, fence, orgID, nil, true); err != nil {
+		return err
+	}
+	if err := lockCodeReviewPolicyPublication(ctx, fence, orgID, &repoID, true); err != nil {
+		return err
+	}
+	return fn(fence)
+}
+
+func lockCodeReviewPolicyPublication(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, repoID *uuid.UUID, shared bool) error {
+	key := "code_review_policy_publication:" + orgID.String()
+	if repoID != nil {
+		key += ":" + repoID.String()
+	}
+	query := "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+	if shared {
+		query = "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+	}
+	if _, err := tx.Exec(ctx, query, key); err != nil {
+		return fmt.Errorf("acquire code review publication policy fence: %w", err)
 	}
 	return nil
 }
@@ -361,6 +409,9 @@ func (s *CodeReviewStore) EditRepositoryReviewPolicy(
 		if err := materializeOrgPolicy(ctx, tx, orgID, &state); err != nil {
 			return models.CodeReviewRepositoryPolicy{}, err
 		}
+	}
+	if err := lockCodeReviewPolicyPublication(ctx, tx, orgID, &repoID, false); err != nil {
+		return models.CodeReviewRepositoryPolicy{}, err
 	}
 	if err := deactivatePolicy(ctx, tx, orgID, &repoID); err != nil {
 		return models.CodeReviewRepositoryPolicy{}, err

@@ -142,6 +142,7 @@ func TestCodeReviewStore_SavePolicyVersionsInsertOnly(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(4))
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id"}))
 	mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + orgID.String()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery("INSERT INTO code_review_policies").
@@ -1489,6 +1490,7 @@ func TestCodeReviewStore_SavePolicyExpectingVersionIncrementsFromCurrent(t *test
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(3))
 	mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id"}))
 	mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + orgID.String()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec("UPDATE code_review_policies").WithArgs(orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	mock.ExpectQuery("INSERT INTO code_review_policies").

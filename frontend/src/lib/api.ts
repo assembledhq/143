@@ -462,7 +462,11 @@ export const api = {
       post<import('./types').SingleResponse<import('./types').CodeReviewRequestResponse>>(`/api/v1/pull-requests/${prID}/code-review/requests`, body),
     reviewNow: (prID: string, requestID: string) => api.codeReviews.requestReview(prID, { request_id: requestID, mode: 'review_now' }),
     pauseSchedule: (prID: string, paused: boolean) => request<import('./types').SingleResponse<import('./types').CodeReviewSchedule>>(`/api/v1/pull-requests/${prID}/code-review`, { method: 'PATCH', body: JSON.stringify({ automatic_paused: paused }) }),
-    patchPolicy: (body: { config: import('./code-review-autosave').PolicyPatch; expected_version: number; source?: import('./types').CodeReviewPolicyEditSource }) => request<import('./types').SingleResponse<import('./types').CodeReviewPolicyRecord>>('/api/v1/code-review-policies', { method: 'PATCH', body: JSON.stringify(body) }),
+    patchPolicy: (organizationId: string, body: { config: import('./code-review-autosave').PolicyPatch; expected_version: number; source?: import('./types').CodeReviewPolicyEditSource }) =>
+      request<import('./types').SingleResponse<import('./types').CodeReviewPolicyRecord>>(
+        `/api/v1/organizations/${encodeURIComponent(organizationId)}/code-review-policy`,
+        { method: 'PATCH', body: JSON.stringify(body) },
+      ),
     updatePolicy: (body: { config: import('./types').CodeReviewPolicyConfig; source?: import('./types').CodeReviewPolicyEditSource }) =>
       request<import('./types').SingleResponse<import('./types').CodeReviewPolicyRecord>>('/api/v1/code-review-policies', {
         method: 'PUT',

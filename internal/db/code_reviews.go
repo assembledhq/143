@@ -526,6 +526,9 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 	if err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}
+	if err := lockCodeReviewPolicyPublication(ctx, tx, orgID, nil, false); err != nil {
+		return models.CodeReviewPolicyRecord{}, err
+	}
 	if err := deactivatePolicy(ctx, tx, orgID, nil); err != nil {
 		return models.CodeReviewPolicyRecord{}, err
 	}

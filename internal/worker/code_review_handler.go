@@ -5228,11 +5228,7 @@ func codeReviewRecommendedHumanReviewers(reasons []models.CodeReviewRiskReason) 
 	return out
 }
 
-func submitCodeReviewToGitHub(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile) (codeReviewSubmission, bool, error) {
-	return submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, nil, nil, false)
-}
-
-func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), onSubmitError func(context.Context, error) error, requirePublicationReceipt bool) (codeReviewSubmission, bool, error) {
+func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, publish func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), requirePublicationReceipt bool) (codeReviewSubmission, bool, error) {
 	if services == nil || services.CodeReviews == nil {
 		return codeReviewSubmission{}, false, nil
 	}
@@ -5296,21 +5292,8 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	var result codereviewsvc.SubmitReviewResult
 	var reconciled bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
-		if preSubmit != nil {
-			var preSubmitErr error
-			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, submitRequest)
-			if preSubmitErr != nil {
-				return preSubmitErr
-			}
-			if reconciled {
-				return nil
-			}
-		}
 		var submitErr error
-		result, submitErr = services.CodeReviews.SubmitReview(lockCtx, submitRequest)
-		if submitErr != nil && onSubmitError != nil {
-			return onSubmitError(lockCtx, submitErr)
-		}
+		result, reconciled, submitErr = publish(lockCtx, tx, submitRequest)
 		return submitErr
 	})
 	if err != nil {
