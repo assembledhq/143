@@ -38,8 +38,8 @@ const CodeReviewPublicationFormalApprovalNotAttempted = "rolling_summary_pending
 
 const CodeReviewPublicationFormalApprovalFinalRepair = "operator_reconciliation_required: final rolling summary verification claimed; formal approval send not attempted"
 
-// An overdue assessment can retry local prerequisites for this long before
-// one guarded provider repair. The deadline survives supervisor replacement.
+// CodeReviewPublicationFinalRepairPreflightWindow bounds retries before the
+// final provider repair. The deadline survives supervisor replacement.
 const CodeReviewPublicationFinalRepairPreflightWindow = 15 * time.Minute
 const CodeReviewPublicationFormalApprovalRepairPendingPrefix = "rolling_summary_pending: final verification deadline "
 const CodeReviewPublicationFormalApprovalRepairExpired = "operator_reconciliation_required: rolling summary verification could not start before its deadline; formal approval send not attempted"
