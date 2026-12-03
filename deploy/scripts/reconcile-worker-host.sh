@@ -423,7 +423,26 @@ UNIT
 systemctl daemon-reload
 systemctl enable 143-sandbox-isolation-boot.service >/dev/null
 systemctl enable 143-sandbox-netpolicy.service >/dev/null
+# Wait for the restarted watcher's first verified check, so reconciliation
+# (and host preparation) only reports success once isolation is verified and
+# check-sandbox-isolation.sh will pass. The heartbeat is written only when
+# every bridge verifies and removed when a check fails.
+NETPOLICY_HEARTBEAT="/run/143/sandbox-netpolicy.last-sync"
+NETPOLICY_RESTART_MARKER="/run/143/.sandbox-netpolicy-restart"
+mkdir -p /run/143
+touch "$NETPOLICY_RESTART_MARKER"
 systemctl restart 143-sandbox-netpolicy.service
+heartbeat_deadline=$((SECONDS + ${NETPOLICY_FIRST_CHECK_TIMEOUT_SECONDS:-90}))
+until [ -f "$NETPOLICY_HEARTBEAT" ] && [ -n "$(find "$NETPOLICY_HEARTBEAT" -newer "$NETPOLICY_RESTART_MARKER" 2>/dev/null)" ]; do
+  if [ "$SECONDS" -ge "$heartbeat_deadline" ]; then
+    echo "ERROR: 143-sandbox-netpolicy did not verify sandbox bridge isolation within ${NETPOLICY_FIRST_CHECK_TIMEOUT_SECONDS:-90}s." >&2
+    echo "  Inspect: journalctl -u 143-sandbox-netpolicy -n 50" >&2
+    exit 1
+  fi
+  sleep 1
+done
+rm -f "$NETPOLICY_RESTART_MARKER"
+echo "Sandbox bridge isolation verified by 143-sandbox-netpolicy."
 
 if [ -x "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" ]; then
   "$DEPLOY_SCRIPT_DIR/sandbox-resolv-conf.sh" /etc/143/sandbox-resolv.conf 172.30.0.2

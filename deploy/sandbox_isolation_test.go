@@ -205,10 +205,15 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o755), "fixture should create the fake bin dir")
 	for name, body := range map[string]string{
-		"docker":               fakeDockerScript,
-		"iptables":             fakeIptablesScript,
-		"ip6tables":            fakeIP6tablesScript,
-		"iptables-restore":     fakeIptablesRestoreScript,
+		"docker":           fakeDockerScript,
+		"iptables":         fakeIptablesScript,
+		"ip6tables":        fakeIP6tablesScript,
+		"iptables-restore": fakeIptablesRestoreScript,
+		"ip6tables-restore": strings.NewReplacer(
+			`"$FAKE_NF/v4"`, `"$FAKE_NF/v6"`,
+			`$FAKE_NF/restores`, `$FAKE_NF/restores6`,
+			`echo "iptables-restore #$n"`, `echo "ip6tables-restore #$n"`,
+		).Replace(fakeIptablesRestoreScript),
 		"sysctl":               fakeSysctlScript,
 		"modprobe":             fakeLogOnlyScript,
 		"netfilter-persistent": fakeLogOnlyScript,
@@ -483,6 +488,11 @@ func TestSandboxFirewallEnforcesIntraBridgeIsolation(t *testing.T) {
 			}
 		}
 
+		if run == 2 {
+			for _, call := range f.calls() {
+				require.False(t, strings.HasPrefix(call, "ip6tables -D") || strings.HasPrefix(call, "ip6tables -I"), "the IPv6 drop must be replaced inside one ip6tables-restore, never as separate commands (saw %q)", call)
+			}
+		}
 		require.ElementsMatch(t, []string{
 			"-i br-aaaaaaaaaaaa -o br-aaaaaaaaaaaa -m comment --comment " + sandboxTag + " -j DROP",
 			"-i br-bbbbbbbbbbbb -o br-bbbbbbbbbbbb -m comment --comment " + staticTag + " -j DROP",
@@ -1102,6 +1112,12 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 	require.Contains(t, reconcile, "systemctl enable 143-sandbox-isolation-boot.service", "boot isolation should be enabled")
 	require.NotContains(t, reconcile, "systemctl start 143-sandbox-isolation-boot.service", "deploys must not empty live allow-lists")
 	require.NotContains(t, reconcile, "systemctl restart 143-sandbox-isolation-boot.service", "deploys must not empty live allow-lists")
+	require.Contains(t, reconcile, `touch "$NETPOLICY_RESTART_MARKER"`, "reconciliation should mark the watcher restart")
+	restartIdx := strings.Index(reconcile, "systemctl restart 143-sandbox-netpolicy.service")
+	waitIdx := strings.Index(reconcile, `find "$NETPOLICY_HEARTBEAT" -newer "$NETPOLICY_RESTART_MARKER"`)
+	require.NotEqual(t, -1, waitIdx, "reconciliation should wait for a heartbeat newer than the restart")
+	require.Less(t, restartIdx, waitIdx, "the wait must follow the watcher restart")
+	require.Contains(t, reconcile, "did not verify sandbox bridge isolation within", "reconciliation should fail if the first verified check never lands")
 	require.Contains(t, reconcile, "StartLimitIntervalSec=0", "a failing firewall rebuild should keep retrying instead of giving up with the bridges open")
 	require.Contains(t, reconcile, "systemctl enable 143-sandbox-netpolicy.service", "the watcher should start on boot")
 	require.Contains(t, reconcile, `"$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" ]`, "reconciler should fail loudly if the allow-list script is missing")

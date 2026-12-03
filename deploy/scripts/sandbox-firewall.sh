@@ -57,7 +57,8 @@
 # Idempotent: rebuilds its own chains and replaces any prior DOCKER-USER
 # rules tagged with this network's comment. Safe to call on every deploy.
 #
-# Requires: docker, iptables, iptables-restore, ip6tables, modprobe, sysctl,
+# Requires: docker, iptables, iptables-restore, ip6tables, ip6tables-restore,
+# modprobe, sysctl,
 # flock (to serialize concurrent applies),
 # sandbox-netpolicy.sh next to this script, netfilter-persistent (optional,
 # for reboot survival).
@@ -121,7 +122,7 @@ ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
 if [ "$VERIFY" -eq 1 ]; then
   REQUIRED_BINS=(iptables ip6tables docker)
 else
-  REQUIRED_BINS=(iptables iptables-restore ip6tables modprobe sysctl)
+  REQUIRED_BINS=(iptables iptables-restore ip6tables ip6tables-restore modprobe sysctl)
 fi
 if [ "$BOOT" -eq 0 ]; then
   REQUIRED_BINS+=(docker)
@@ -383,17 +384,18 @@ fi
 
 # Drop IPv6 between ports of this bridge first, so an ip6tables failure
 # aborts before any IPv4 rule changes. Replace any previous copy of the rule
-# so reruns stay idempotent.
-# The comment tag never contains spaces, so splitting the -S output on
-# whitespace reproduces the rule's arguments exactly.
+# (so reruns stay idempotent) and put the new one first in a single
+# ip6tables-restore transaction: there is never a moment without the drop,
+# and a failed update keeps the old one.
 OLD_IP6_RULES="$(ip6tables -S FORWARD | rules_with_tag "$COMMENT_TAG")"
-while IFS= read -r rule; do
-  [ -n "$rule" ] || continue
-  read -r -a rule_args <<< "${rule/#-A /-D }"
-  ip6tables "${rule_args[@]}"
-done <<< "$OLD_IP6_RULES"
-read -r -a ipv6_args <<< "$(ipv6_rule)"
-ip6tables -I FORWARD 1 "${ipv6_args[@]}"
+{
+  echo "*filter"
+  if [ -n "$OLD_IP6_RULES" ]; then
+    printf '%s\n' "$OLD_IP6_RULES" | sed 's/^-A /-D /'
+  fi
+  echo "-I FORWARD 1 $(ipv6_rule)"
+  echo "COMMIT"
+} | ip6tables-restore --noflush
 
 # Snapshot this network's existing DOCKER-USER rules before starting the
 # transaction (iptables-restore may hold the xtables lock while it reads).
