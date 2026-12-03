@@ -27,7 +27,7 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 	}{
 		{name: "repository edit admits replacement"},
 		{name: "inherited organization edit admits scheduled replacement", inherited: true, scheduled: true},
-		{name: "existing marker reconciles without replacement", receipt: true},
+		{name: "existing marker with no staged verdict leaves the original review intact", receipt: true},
 		{name: "uncertain marker lookup retries before replacement", lookupErr: true},
 		{name: "retirement retry preserves single durable starter", retirementErr: true},
 	}
@@ -36,6 +36,7 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 			t.Parallel()
 			f := seedStrandedReview(t, pool, "idle")
 			jobCtx := f.ctx()
+			leaseLegacyReviewController(t, pool, f)
 			f.job.TriggeringDisputeID = nil
 			_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
 			require.NoError(t, err, "fixture should represent a legacy controller without an assessment")
@@ -91,8 +92,9 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 				retirementFault.fail.Store(true)
 				f.stores.CodeReviews = db.NewCodeReviewStore(retirementFault)
 			}
+			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionCommentOnly, FinalReviewBody: "saved decision"}
 			publish := func() (codeReviewSubmission, error) {
-				submission, submitted, err := submitFullReviewWithAssessment(jobCtx, f.stores, services, f.job, metadata, nil, models.CodeReviewDecisionCommentOnly, "saved decision", []codereviewsvc.PullRequestFile{})
+				submission, submitted, err := submitFullReviewWithAssessment(jobCtx, f.stores, services, f.job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
 				require.False(t, submitted, "obsolete work must never send a new GitHub review")
 				require.Empty(t, publisher.requests, "obsolete work must never invoke the GitHub publisher")
 				return submission, err
@@ -106,8 +108,9 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 				return count
 			}
 			if tt.receipt {
-				require.NoError(t, err, "a prior external send should finish reconciliation")
-				require.Equal(t, new(int64(77)), submission.GitHubReviewID, "reconciliation must preserve the historical receipt")
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "a historical marker alone cannot establish the original decision")
+				require.Nil(t, submission.GitHubReviewID, "the current verdict must not claim the historical receipt")
 				require.Zero(t, legacyCount(), "a historical receipt must not trigger replacement")
 				return
 			}

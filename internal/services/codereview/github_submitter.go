@@ -106,6 +106,7 @@ type SubmitReviewComment struct {
 }
 
 type SubmitReviewResult struct {
+	SummaryRestored    bool    `json:"-"`
 	SubmittedCommitSHA string  `json:"submitted_commit_sha,omitempty"`
 	ReviewState        string  `json:"review_state,omitempty"`
 	FormalApprovalID   *int64  `json:"formal_approval_id,omitempty"`

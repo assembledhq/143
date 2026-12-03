@@ -53,6 +53,7 @@ type runCodeReviewPayload struct {
 	TriggeringDisputeID     *uuid.UUID                          `json:"triggering_dispute_id,omitempty"`
 
 	RepositoryGuidance *models.CodeReviewRepositoryGuidance `json:"-"`
+	LegacyPublication  *legacyCodeReviewPublication         `json:"legacy_publication,omitempty"`
 }
 
 const codeReviewRawOutputInlineLimit = 32 * 1024
@@ -188,6 +189,12 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 				enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 			}
 			return err
+		}
+		if job.LegacyPublication != nil {
+			err := resumeLegacyCodeReviewPublication(reviewLog.WithContext(ctx), stores, services, logger, job)
+			if !errors.Is(err, errLegacyPublicationRevalidate) {
+				return err
+			}
 		}
 		metadata, err := stores.CodeReviews.MarkRunning(ctx, job.OrgID, job.SessionID)
 		if err != nil {
@@ -606,8 +613,19 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if _, err := stores.CodeReviews.SetOperationalPhase(ctx, job.OrgID, job.SessionID, models.CodeReviewPhasePublishing); err != nil {
 			return fmt.Errorf("set code review publishing phase: %w", err)
 		}
+		var additions, deletions *int
+		if changedFilesAvailable {
+			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
+			additions = &additionCount
+			deletions = &deletionCount
+		}
+		completion := db.CompleteCodeReviewParams{
+			SessionID: job.SessionID, Decision: decision.Decision, Acceptable: decision.Acceptable,
+			FinalReviewBody: body, Additions: additions, Deletions: deletions,
+			RiskReasonDetails: decision.RiskReasonDetails, SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+		}
 		publicationStage := observability.BeginStage(true, reviewLog, "github_publication")
-		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, &completion)
 		publicationStage.End(codeReviewStageOutcome(ctx, err))
 		if err != nil {
 			if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -615,29 +633,11 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			}
 			return err
 		}
-		finalReviewBody := body
-		if strings.TrimSpace(submission.FinalReviewBody) != "" {
-			finalReviewBody = submission.FinalReviewBody
+		if job.LegacyPublication != nil {
+			completion = job.LegacyPublication.Completion
 		}
-		var additions, deletions *int
-		if changedFilesAvailable {
-			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
-			additions = &additionCount
-			deletions = &deletionCount
-		}
+		setCodeReviewCompletionReceipt(&completion, submission)
 		removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-		completion := db.CompleteCodeReviewParams{
-			SessionID:                job.SessionID,
-			Decision:                 decision.Decision,
-			Acceptable:               decision.Acceptable,
-			GitHubReviewID:           submission.GitHubReviewID,
-			GitHubReviewURL:          submission.GitHubReviewURL,
-			FinalReviewBody:          finalReviewBody,
-			Additions:                additions,
-			Deletions:                deletions,
-			RiskReasonDetails:        decision.RiskReasonDetails,
-			SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-		}
 		completionStage := observability.BeginStage(true, reviewLog, "review_completion_persist")
 		var completionErr error
 		if assessment != nil {
@@ -3998,8 +3998,14 @@ func completeCodeReviewAfterStableDeterministicFailure(
 			return fmt.Errorf("refresh early-stop assessment before publication: %w", err)
 		}
 	}
+	additions, deletions := codeReviewLineChanges(changedFiles)
+	completion := db.CompleteCodeReviewParams{
+		SessionID: job.SessionID, Decision: decision.Decision, Acceptable: decision.Acceptable,
+		FinalReviewBody: body, Additions: &additions, Deletions: &deletions,
+		RiskReasonDetails: decision.RiskReasonDetails, SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+	}
 	publicationStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "github_publication")
-	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, &completion)
 	publicationStage.End(codeReviewStageOutcome(ctx, err))
 	if err != nil {
 		if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -4007,24 +4013,11 @@ func completeCodeReviewAfterStableDeterministicFailure(
 		}
 		return err
 	}
-	finalReviewBody := body
-	if strings.TrimSpace(submission.FinalReviewBody) != "" {
-		finalReviewBody = submission.FinalReviewBody
+	if job.LegacyPublication != nil {
+		completion = job.LegacyPublication.Completion
 	}
-	additions, deletions := codeReviewLineChanges(changedFiles)
+	setCodeReviewCompletionReceipt(&completion, submission)
 	removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-	completion := db.CompleteCodeReviewParams{
-		SessionID:                job.SessionID,
-		Decision:                 decision.Decision,
-		Acceptable:               decision.Acceptable,
-		GitHubReviewID:           submission.GitHubReviewID,
-		GitHubReviewURL:          submission.GitHubReviewURL,
-		FinalReviewBody:          finalReviewBody,
-		Additions:                &additions,
-		Deletions:                &deletions,
-		RiskReasonDetails:        decision.RiskReasonDetails,
-		SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-	}
 	completionStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "review_completion_persist")
 	var completionErr error
 	if assessment != nil {

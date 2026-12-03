@@ -141,7 +141,10 @@ receipts throughout recovery so pending and uncertain sends can be reconciled.
 Deploy schema 399 and the repository-policy-aware API and workers before enabling
 `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
 must use the same policy locks so a new GitHub approval observes a committed edit.
-Record that compatible release as the minimum rollback target.
+Workers must also recover the original verdict saved before a GitHub send.
+Record that compatible release as the minimum rollback target. If an older
+worker sent a review before it could save that verdict, recovery leaves the
+existing GitHub review intact when the original outcome cannot be verified.
 
 To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
 on the serving API. Keep schema 399 and a compatible API and workers so new

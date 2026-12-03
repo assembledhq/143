@@ -500,6 +500,28 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.LockLegacyCodeReviewPublicationJob:sql:1",
+      "source_sha256": "4e95dfdcf399d478cdaf9960b8b2ba5c86b2e328944abff83cd9bb88b403b8bf",
+      "classification": "lease-owned",
+      "action_0a": "Retain the exact running controller, live lease, tenant, session and output-key guards. A parked controller must not stage or publish.",
+      "reason": "The row lock prevents lease reclaim from overlapping receipt recovery or a provider send.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:29",
+        "status = 'running'"
+      ]
+    },
+    {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.StageLegacyCodeReviewPublication:sql:1",
+      "source_sha256": "07ab255a1b75a81588b367f5d943781af3f004c435c4600c9808c82846a6c91b",
+      "classification": "lease-owned",
+      "action_0a": "Retain the exact running controller, live lease, tenant, session and output-key guards. A parked controller must not stage or publish.",
+      "reason": "The stage write freezes the provider request and completion before a first send.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:15",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.RepairMissingWakes:sql:1",
       "source_sha256": "95988f901846ccc3b20cef03f301dfdde822f602fd4a61fb347808aebda7e2c5",
       "classification": "unrelated-domain",

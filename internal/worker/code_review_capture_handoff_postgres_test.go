@@ -245,7 +245,7 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 				err = completeCodeReviewAfterStableDeterministicFailure(callCtx, f.stores, services, zerolog.Nop(), f.job, metadata, models.DefaultCodeReviewPolicyConfig(), models.PullRequest{}, []codereviewsvc.PullRequestFile{}, models.CodeReviewRiskEvaluation{Acceptable: false}, &assessment)
 			default:
 				if tt.change == "lease" || tt.change == "generation_before" || tt.change == "generation_during" || tt.change == "head_before" || tt.mode == "unstaged" {
-					_, _, err = submitFullReviewWithAssessment(callCtx, f.stores, services, f.job, metadata, &assessment, models.CodeReviewDecisionNeedsHumanReview, "original saved review", []codereviewsvc.PullRequestFile{})
+					_, _, err = submitFullReviewWithAssessment(callCtx, f.stores, services, f.job, metadata, &assessment, models.CodeReviewDecisionNeedsHumanReview, "original saved review", []codereviewsvc.PullRequestFile{}, nil)
 				} else {
 					err = resumeStagedFullAssessment(callCtx, f.stores, services, f.job, metadata, assessment, []codereviewsvc.PullRequestFile{})
 				}

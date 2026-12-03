@@ -10967,7 +10967,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:resumeStagedFullAssessment",
-      "source_sha256": "8b976a965c5c5edcdd4a7c040164c207300188b6c015bd92e040032bc2cf64e1",
+      "source_sha256": "fc1a4514fac581156b9c2f6dbb9c1016aeeda472d427541f1657c0dea7bbe8fc",
       "operation": "resumeStagedFullAssessment: indirect lifecycle caller",
       "owner": "resumeStagedFullAssessment in internal/worker",
       "predicate": "AST-observed guard expressions: assessment.Status == models.CodeReviewAssessmentSuperseded && assessment.FailureDetail != nil | metadata.Status == models.CodeReviewSessionStatusRunning || metadata.Status == models.CodeReviewSessionStatusQueued",
@@ -11016,12 +11016,12 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
-      "source_sha256": "085ebe25a6dddf131e5d515d609b0468ded70d9e86b7f6146824681be289bfe3",
+      "source_sha256": "a966015b8f0de356c803bcb6f4c7f69889dd088bf72d8fc167ce3b4c5f5f88ae",
       "operation": "Publish a saved review or reconcile its GitHub receipt",
       "owner": "Code review publication worker",
       "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",
       "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. The savepoint-scoped shared policy fences order the final policy read and GitHub send against the committed policy writer, without holding the fences during evidence capture, reconciliation, or settlement. Assessment reservation and uncertainty are durable before an external send.",
-      "stale_result": "Recover an existing receipt read-only. If only a legacy rolling approval summary was posted, restore the prior summary and marker before retirement after verifying the exact GitHub review ID and staged marker. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
+      "stale_result": "Recover an existing receipt using the immutable legacy job payload or the full assessment outcome. Restore the prior summary and marker for a verified partial legacy approval that has lost eligibility. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve the existing publication, lease and receipt boundaries when converting parent session lifecycle reconciliation.",
       "evidence": [
@@ -11101,7 +11101,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure",
-      "source_sha256": "971abc2ba575def1aa936f9f757af25016c619284b376bdb8f44702edf7589ac",
+      "source_sha256": "05c5dfa6ff24471580ae2c9e523109d9e6abce59ea87ff898526d3923502954f",
       "operation": "completeCodeReviewAfterStableDeterministicFailure: indirect lifecycle caller",
       "owner": "completeCodeReviewAfterStableDeterministicFailure in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment; completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body) -> internal/worker/code_review_assessment.go:completeFullAssessment; reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; reconcileCodeReviewSessionSuccess(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; no independent authorization proof inferred.",
@@ -11214,7 +11214,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "65414ba8a862c6bb7f2120fefc1aee0527b45a1c9203e4a097f2e6e2ed74d530",
+      "source_sha256": "06856b19db8974bbe5eb8a6807560a15486fdb4e969e6d72c02a722a76041176",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
@@ -11482,6 +11482,21 @@
         "Boundary/call candidate: threads.CreateThread -> internal/api/handlers/session_threads.go:SessionThreadHandler.CreateThread",
         "Boundary/call candidate: threads.CreateThread -> internal/services/reviewloop/service.go:RuntimeAdapter.CreateThread",
         "Boundary/call candidate: threads.CreateThread -> internal/services/thread/service.go:Service.CreateThread"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_legacy_publication.go:resumeLegacyCodeReviewPublication",
+      "source_sha256": "200d4caf4b1e327c0a3f428cde7674724be8c226d039fc05657986ebed3bb8f1",
+      "operation": "Recover a staged legacy GitHub review publication",
+      "owner": "Leased run_code_review controller",
+      "predicate": "Require the original staged output key, head, session, captured policy and matching current metadata. Use the saved provider request and completion evidence. A missing receipt goes through current eligibility before any new send.",
+      "lock": "Existing PR publication transaction and exact active job row lease. Effective policy fences order a possible new send against policy writers. Verified completion and inline finding receipt updates use the publication transaction.",
+      "stale_result": "Confirm the original receipt independent of current policy. Restore only a verified partial rolling approval whose original approval no longer qualifies. Preserve uncertainty when the outcome cannot be confirmed.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Retain immutable legacy job payload, provider receipt recovery and the live lease when converting parent lifecycle projection.",
+      "evidence": [
+        "TestLegacyPublicationFreezesOriginalOutcomePostgres",
+        "TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval"
       ]
     },
     {

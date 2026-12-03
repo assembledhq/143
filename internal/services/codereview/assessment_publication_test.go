@@ -205,9 +205,10 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				require.Equal(t, int64(11), *result.FormalApprovalID, "retain the valid approval receipt")
 			}
 			if tt.putStatus != 0 {
-				_, found, err = submitter.ReconcileLegacyPublication(t.Context(), request)
+				result, found, err = submitter.ReconcileLegacyPublication(t.Context(), request)
 				require.NoError(t, err, "retry should observe the previously restored marker")
 				require.False(t, found, "a restored body does not imply formal approval")
+				require.True(t, result.SummaryRestored, "the exact restored body and absence of a formal approval should settle recovery")
 			}
 			require.Equal(t, tt.wantPuts, puts, "only the original partial approval may trigger a body correction")
 		})

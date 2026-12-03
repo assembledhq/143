@@ -252,7 +252,7 @@ func verifyCodeReviewPublicationPolicy(ctx context.Context, tx db.DBTX, orgID, r
 	return nil
 }
 
-func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, assessment *models.CodeReviewAssessment, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile) (codeReviewSubmission, bool, error) {
+func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, assessment *models.CodeReviewAssessment, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, completion *db.CompleteCodeReviewParams) (codeReviewSubmission, bool, error) {
 	if assessment != nil {
 		job.OutputKey = assessment.PublicationKey
 	}
@@ -276,35 +276,14 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	var publish func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 	if assessment == nil {
+		if metadata.GitHubReviewID != nil && job.LegacyPublication == nil {
+			return codeReviewSubmission{}, false, pendingLegacyCodeReviewReceipt("legacy publication receipt has no original staged outcome")
+		}
+		if completion == nil {
+			return codeReviewSubmission{}, false, errors.New("legacy review publication requires its completion data")
+		}
 		publish = func(lockCtx context.Context, lockDB db.DBTX, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
-			var result codereviewsvc.SubmitReviewResult
-			var policyErr error
-			err := db.RunWithCodeReviewPublicationPolicyFence(lockCtx, lockDB, job.OrgID, job.RepositoryID, func(fence db.DBTX) error {
-				policyErr = verifyCodeReviewPublicationPolicy(lockCtx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision)
-				if policyErr != nil {
-					return nil
-				}
-				var submitErr error
-				result, submitErr = services.CodeReviews.SubmitReview(lockCtx, request)
-				return submitErr
-			})
-			if err != nil || !errors.Is(policyErr, errFullAssessmentInputsChanged) {
-				return result, false, errors.Join(err, policyErr)
-			}
-			// A previous attempt may have updated the rolling summary before
-			// GitHub issued a formal approval. Reconcile or restore that body
-			// under the PR lock before retiring the legacy review.
-			reconciler, ok := services.CodeReviews.(interface {
-				ReconcileLegacyPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-			})
-			if !ok {
-				return codereviewsvc.SubmitReviewResult{}, false, errors.New("stale legacy code review requires publication reconciliation")
-			}
-			result, found, err := reconciler.ReconcileLegacyPublication(lockCtx, request)
-			if err != nil || found {
-				return result, found, err
-			}
-			return result, false, policyErr
+			return publishLegacyCodeReview(lockCtx, lockDB, stores, services, job, request, *completion)
 		}
 	} else {
 		publish = func(lockCtx context.Context, lockDB db.DBTX, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
@@ -425,7 +404,16 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, publish, assessment != nil)
 	if err != nil {
+		if errors.Is(err, errLegacyPublicationRestored) {
+			if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, "")); settleErr != nil {
+				return submission, submitted, settleErr
+			}
+			return submission, submitted, errCodeReviewPublicationSuperseded
+		}
 		if assessment == nil && errors.Is(err, errFullAssessmentInputsChanged) {
+			if job.LegacyPublication != nil {
+				return submission, submitted, pendingLegacyCodeReviewReceipt("waiting for legacy review receipt after policy changed")
+			}
 			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
 				if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, "")); settleErr != nil {
 					return submission, submitted, settleErr
@@ -813,7 +801,7 @@ func resumeStagedFullAssessment(ctx context.Context, stores *Stores, services *S
 			return fmt.Errorf("restore staged review publishing phase: %w", err)
 		}
 	}
-	submission, _, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, &assessment, *assessment.Decision, *assessment.RenderedBody, changedFiles)
+	submission, _, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, &assessment, *assessment.Decision, *assessment.RenderedBody, changedFiles, nil)
 	if err != nil {
 		return err
 	}
@@ -853,7 +841,7 @@ func resumeStagedFullAssessment(ctx context.Context, stores *Stores, services *S
 // stable ID lets a worker retry restore the same visual snapshot after a crash.
 // Legacy jobs and disabled deployments continue without an assessment.
 func prepareFullAssessment(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata) (*models.CodeReviewAssessment, *codereviewsvc.AssessmentInputCaptureResult, error) {
-	if stores == nil || services == nil || stores.CodeReviewAssessments == nil || !services.CodeReviewAssessmentsEnabled || services.CodeReviewInputCapture == nil {
+	if job.LegacyPublication != nil || stores == nil || services == nil || stores.CodeReviewAssessments == nil || !services.CodeReviewAssessmentsEnabled || services.CodeReviewInputCapture == nil {
 		return nil, nil, nil
 	}
 	assessmentID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-review-full:"+job.SessionID.String()))

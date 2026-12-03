@@ -462,6 +462,13 @@ func TestWorkspaceStoppedRaceKeepsDeadLetterGuardPostgres(t *testing.T) {
 	}
 }
 
+func leaseLegacyReviewController(t *testing.T, pool *pgxpool.Pool, f strandedReviewFixture) {
+	t.Helper()
+	tag, err := pool.Exec(f.ctx(), `UPDATE jobs SET lease_expires_at=now()+interval '1 hour' WHERE org_id=$1 AND id=$2 AND lock_token=$3`, f.job.OrgID, f.jobID, f.token)
+	require.NoError(t, err, "establish a live lease for the original publication controller")
+	require.EqualValues(t, 1, tag.RowsAffected(), "the fixture must own its original controller")
+}
+
 func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
 	t.Parallel()
 	pool := fullRecoveryPostgresPoolWithMaxConns(t, context.Background(), 5)
@@ -471,13 +478,14 @@ func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
 	}{
 		{name: "unchanged inherited policy sends"},
 		{name: "disabled repository suppresses unsent decision", disabled: true},
-		{name: "disabled repository recovers an existing receipt", disabled: true, receipt: true},
+		{name: "disabled repository retains a marker from before publication staging", disabled: true, receipt: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			f := seedStrandedReview(t, pool, "idle")
 			ctx := f.ctx()
+			leaseLegacyReviewController(t, pool, f)
 			parent, err := f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, models.DefaultCodeReviewPolicyConfig(), nil)
 			require.NoError(t, err, "materialize the complete baseline policy")
 			f.job.PolicyID, f.job.PolicyVersion = parent.ID, parent.Version
@@ -498,9 +506,10 @@ func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
 			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "load the admitted review")
 			pub := &legacyReceiptPublisher{found: tt.receipt, result: codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", SubmittedCommitSHA: "head"}}
-			submission, submitted, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: pub}, f.job, metadata, nil, models.CodeReviewDecisionCommentOnly, "saved review", []codereviewsvc.PullRequestFile{})
+			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionCommentOnly, FinalReviewBody: "saved review"}
+			submission, submitted, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: pub}, f.job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
 			require.Equal(t, !tt.disabled, submitted, "only a current policy can produce a new send")
-			require.Equal(t, tt.disabled, len(pub.lookups) == 1, "a stale job checks its marker before being superseded")
+			require.Len(t, pub.lookups, 1, "a controller without staged publication checks for an existing marker")
 			require.Equal(t, !tt.disabled, len(pub.requests) == 1, "an obsolete review should never write to GitHub")
 			if tt.disabled && !tt.receipt {
 				require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "unsent work should be superseded")
@@ -518,8 +527,12 @@ func TestRepositoryPolicyAtLegacyPublicationPostgres(t *testing.T) {
 				err = pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID).Scan(&status)
 				require.NoError(t, err, "load the legacy request after settlement")
 				require.Equal(t, "failed", status, "disablement must terminally settle the legacy request")
+			} else if tt.receipt {
+				var retry *RetryableError
+				require.ErrorAs(t, err, &retry, "a pre-staging receipt must not settle using a recomputed verdict")
+				require.Nil(t, submission.GitHubReviewID, "a historical marker cannot prove the new decision")
 			} else {
-				require.NoError(t, err, "current or already published review can complete")
+				require.NoError(t, err, "the enabled review can publish its staged verdict")
 				require.NotNil(t, submission.GitHubReviewID, "a completed publication has a receipt")
 			}
 		})
