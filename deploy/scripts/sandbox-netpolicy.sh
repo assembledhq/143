@@ -226,6 +226,25 @@ render_chain() {
 }
 
 sync_network() {
+  local rc=0
+  # Serialize read-render-commit so an overlapping sync (the watcher and a
+  # deploy's firewall run) can't commit an older view of Docker last. Every
+  # return path below closes fd 8, which releases the lock before the caller
+  # does anything else (the watcher's repair runs a sync in a child process).
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"${NETPOLICY_LOCK_FILE:-/run/143-sandbox-netpolicy.lock}"
+    if ! flock -w 60 8; then
+      exec 8>&-
+      log "timed out waiting for another allow-list sync of $1"
+      return 1
+    fi
+  fi
+  sync_network_locked "$1" || rc=$?
+  exec 8>&-
+  return "$rc"
+}
+
+sync_network_locked() {
   local network="$1"
   local payload rc=0
   payload="$(render_chain "$network")" || rc=$?

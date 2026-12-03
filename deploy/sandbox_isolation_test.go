@@ -147,6 +147,12 @@ printf '%s\n' "$payload" > "$FAKE_NF/restores/$n"
 echo "iptables-restore #$n" >> "$FAKE_LOG"
 while IFS= read -r line; do
   case "$line" in
+    "-D FORWARD "*|"-I FORWARD "*)
+      # FAKE_FORWARD_BROKEN: nothing can hook DOCKER-USER on this host.
+      if [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then continue; fi
+      ;;
+  esac
+  case "$line" in
     '*filter'|COMMIT|'') ;;
     :*) chain="${line#:}"; chain="${chain%% *}"; : > "$chains/$chain" ;;
     "-A "*) rest="${line#-A }"; chain="${rest%% *}"; echo "${rest#* }" >> "$chains/$chain" ;;
@@ -222,6 +228,8 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 		"NETPOLICY_STATE_DIR="+filepath.Join(root, "run"),
 		"FIREWALL_STATE_DIR="+filepath.Join(root, "etc", "143", "sandbox-firewall"),
 		"FIREWALL_LOCK_FILE="+filepath.Join(root, "sandbox-firewall.lock"),
+		"NETPOLICY_LOCK_FILE="+filepath.Join(root, "sandbox-netpolicy.lock"),
+		"SAVED_RULES_V4="+filepath.Join(root, "etc", "iptables", "rules.v4"),
 	)
 	return f
 }
@@ -504,6 +512,13 @@ func TestSandboxFirewallEnforcesIntraBridgeIsolation(t *testing.T) {
 	require.Less(t, allowRestore, isolationRestore, "allow-list must be populated before default-deny is swapped in")
 	require.Less(t, isolationRestore, modprobe, "br_netfilter must be enabled only after the isolation rules exist")
 	require.Less(t, modprobe, indexOfCall(first, "netfilter-persistent save"), "rules should be saved after they are complete")
+	f.write(filepath.Join("etc", "iptables", "rules.v4"), "*filter\n:"+sandboxChain+"-A - [0:0]\n-A "+sandboxChain+"-A -s 172.30.0.3/32 -j ACCEPT\n-A DOCKER-USER -j "+sandboxChain+"\nCOMMIT\n")
+	out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+	require.NoError(t, err, "re-apply should succeed: %s", out)
+	saved, err := os.ReadFile(filepath.Join(f.root, "etc", "iptables", "rules.v4"))
+	require.NoError(t, err, "test should read the saved rules")
+	require.Equal(t, "*filter\n:"+sandboxChain+"-A - [0:0]\n-A DOCKER-USER -j "+sandboxChain+"\nCOMMIT\n", string(saved), "saved rules should keep the empty allow-list chain but none of its live entries")
+
 	restore, err := os.ReadFile(filepath.Join(f.root, "nf", "restores", "2"))
 	require.NoError(t, err, "test should read the isolation restore payload")
 	require.Contains(t, string(restore), "-D DOCKER-USER -s 172.30.0.0/24 -d 172.30.0.0/24 -m comment --comment "+sandboxTag+" -j RETURN", "the legacy RETURN should be removed in the same transaction that installs isolation")
@@ -845,8 +860,17 @@ func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
 		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
 		require.Error(t, err, "any other chain ahead of DOCKER-USER could accept bridge traffic first, so verify must fail: %s", out)
 		require.Contains(t, out, "FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic: -j ts-forward", "verify should name the rule")
+		require.NoError(t, os.Remove(f.logPath), "test should reset the call log")
 		out, err = f.run("sandbox-firewall.sh", nil, sandboxNet)
 		require.NoError(t, err, "re-apply should move DOCKER-USER ahead of other chains: %s", out)
+		for _, call := range f.calls() {
+			require.False(t, strings.HasPrefix(call, "iptables -D FORWARD") || strings.HasPrefix(call, "iptables -I FORWARD"), "the hook must move inside the atomic restore, never as separate commands (saw %q)", call)
+		}
+		restores, err := os.ReadDir(filepath.Join(f.root, "nf", "restores"))
+		require.NoError(t, err, "test should list restore payloads")
+		last, err := os.ReadFile(filepath.Join(f.root, "nf", "restores", fmt.Sprint(len(restores))))
+		require.NoError(t, err, "test should read the last restore payload")
+		require.Contains(t, string(last), "-D FORWARD -j DOCKER-USER\n-I FORWARD 1 -j DOCKER-USER\n", "the hook move should be part of the isolation transaction")
 		require.Equal(t, []string{"-j DOCKER-USER", "-j ts-forward"}, f.chain("v4", "FORWARD"), "DOCKER-USER should run first; other chains keep their relative order after it")
 		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
 		require.NoError(t, err, "repaired order should verify: %s", out)

@@ -329,6 +329,18 @@ if [ "$VERIFY" -eq 1 ]; then
   exit 1
 fi
 
+# strip_saved_allow_lists: remove sandbox allow-list entries from the saved
+# IPv4 rules (keeping the empty chains). install-static-egress-worker.sh does
+# the same after its own save.
+strip_saved_allow_lists() {
+  local saved="${SAVED_RULES_V4:-/etc/iptables/rules.v4}"
+  if [ -f "$saved" ]; then
+    sed -E '/^-A 143SBX-[0-9]+-A /d' "$saved" > "$saved.tmp"
+    chmod --reference="$saved" "$saved.tmp" 2>/dev/null || true
+    mv -f "$saved.tmp" "$saved"
+  fi
+}
+
 # Serialize applies host-wide: deploy reconciliation and the watcher's repair
 # can run this at the same time, and the IPv6 delete-then-insert and the
 # DOCKER-USER rewrite must not interleave.
@@ -349,11 +361,13 @@ fi
 # chain that might accept bridge traffic), move it to the top. Docker keeps an
 # existing jump and also moves it to the top. Traffic that DOCKER-USER doesn't
 # decide falls through to those chains unchanged.
+# The move happens inside the iptables-restore transaction below, so there is
+# never a moment without the hook, and a failed update keeps the old one.
 iptables -N DOCKER-USER 2>/dev/null || true
+HOOK_JUMPS_TO_REMOVE=-1
 if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
   || [ -n "$(iptables -S FORWARD | first_rule_before FORWARD "-j DOCKER-USER")" ]; then
-  while iptables -D FORWARD -j DOCKER-USER 2>/dev/null; do :; done
-  iptables -I FORWARD 1 -j DOCKER-USER
+  HOOK_JUMPS_TO_REMOVE="$(iptables -S FORWARD | grep -cxF -- "-A FORWARD -j DOCKER-USER" || true)"
 fi
 
 # The ALLOW chain belongs to sandbox-netpolicy.sh. Create it if missing.
@@ -396,6 +410,12 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
 # subnet, so broadcast and multicast between containers are covered too.
 {
   echo "*filter"
+  if [ "$HOOK_JUMPS_TO_REMOVE" -ge 0 ]; then
+    for ((i = 0; i < HOOK_JUMPS_TO_REMOVE; i++)); do
+      echo "-D FORWARD -j DOCKER-USER"
+    done
+    echo "-I FORWARD 1 -j DOCKER-USER"
+  fi
   if [ "$BOOT" -eq 1 ]; then
     echo ":$ALLOW_CHAIN - [0:0]"
   fi
@@ -450,9 +470,13 @@ if [ "$BOOT" -eq 0 ]; then
   printf 'SUBNET=%s\nDNS_IP=%s\nBRIDGE_IF=%s\n' "$SUBNET" "$DNS_IP" "$BRIDGE_IF" > "$STATE_FILE.tmp"
   mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 
-  # Persist across reboots if iptables-persistent is installed.
+  # Persist across reboots if iptables-persistent is installed. Drop the
+  # allow-list entries from the saved copy: they name live containers, and a
+  # later restore of this file must not revive grants for addresses Docker has
+  # since reassigned. The watcher rebuilds them from live state.
   if command -v netfilter-persistent >/dev/null 2>&1; then
     netfilter-persistent save >/dev/null
+    strip_saved_allow_lists
   fi
 fi
 
