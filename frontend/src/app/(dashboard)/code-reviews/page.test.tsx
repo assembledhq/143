@@ -416,6 +416,12 @@ function mockCodeReviewBaseHandlers(
   let currentConfig: CodeReviewPolicyConfig = initialConfig;
   let disputes: CodeReviewDispute[] = [];
   server.use(
+    http.get("/api/v1/auth/memberships", () => HttpResponse.json({ data: {
+      active_org_id: "org-1", active_role: "admin", memberships: [
+        { org_id: "org-1", org_name: "First workspace", role: "admin" },
+        { org_id: "org-2", org_name: "Second workspace", role: "admin" },
+      ],
+    } })),
     http.get("/api/v1/repositories", () =>
       HttpResponse.json({
         data: [repo],
@@ -556,6 +562,111 @@ function repositoryPolicyFixture(repositoryID: string, overrides: Partial<Reposi
     ...overrides,
   };
 }
+
+it.each(["debounce", "unmount"])("retains a pending prompt on %s after a legacy policy refetch", async (flush) => {
+  mockCodeReviewBaseHandlers();
+  const client = createTestQueryClient();
+  const reviews = <DashboardDrafts><CodeReviewsPage /></DashboardDrafts>;
+  const writes: unknown[] = [];
+  let verified = true;
+  let version = 1;
+  let releaseSave!: () => void;
+  const saving = new Promise<void>((resolve) => { releaseSave = resolve; });
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({
+      data: { ...policy, org_id: verified ? "org-1" : undefined, policy: { version } },
+    })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request, params }) => {
+      writes.push({ org: params.orgID, body: await request.json() });
+      if (writes.length === 1) await saving;
+      return HttpResponse.json({ data: { org_id: "org-1", version: ++version } });
+    }),
+  );
+  const { rerender } = renderWithBaseProviders(reviews, { queryClient: client, searchParams: { tab: "policy" } });
+  try {
+    const clear = await screen.findByRole("button", { name: "Restore recommended policy" });
+    await waitFor(() => expect(clear).toBeEnabled());
+    await userEvent.click(clear);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const prompt = within(screen.getByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+    act(() => {
+      prompt.focus();
+      fireEvent.change(prompt, { target: { value: "Pending approval guidance." } });
+      verified = false;
+      releaseSave();
+    });
+    await waitFor(() => expect(prompt).toBeDisabled());
+    if (flush === "unmount") {
+      rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+      rerender(reviews);
+    }
+    const retry = await screen.findByRole("button", { name: "Retry draft" }, { timeout: 8_000 });
+    expect(retry).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+    verified = true;
+    rerender(reviews);
+    await act(async () => client.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }));
+    const verifiedRetry = await screen.findByRole("button", { name: "Retry draft" });
+    await waitFor(() => expect(verifiedRetry).toBeEnabled());
+    await userEvent.click(verifiedRetry);
+    await waitFor(() => expect(writes.slice(1)).toEqual([{
+      org: "org-1", body: { config: { automated_approval_policy: "Pending approval guidance." }, expected_version: 2, source: "manual" },
+    }]));
+  } finally {
+    releaseSave();
+  }
+});
+
+it.each([
+  { access: "viewer", nextRole: "viewer", nextOrg: "org-1" },
+  { access: "admin in another workspace", nextRole: "admin", nextOrg: "org-2" },
+] as const)("retains a pending prompt when the editor loses access ($access)", async ({ nextRole, nextOrg }) => {
+  mockCodeReviewBaseHandlers();
+  const client = createTestQueryClient();
+  let role: User["role"] = "viewer";
+  let roleOrg = "org-1";
+  const writes: unknown[] = [];
+  server.use(
+    http.get("/api/v1/auth/memberships", () => HttpResponse.json({ data: {
+      active_org_id: roleOrg, active_role: role, memberships: [{ org_id: "org-1", org_name: "First workspace", role: "viewer" }],
+    } })),
+    http.get("/api/v1/auth/me", () => HttpResponse.json({ data: {
+      id: "user-1", org_id: roleOrg, name: "Policy editor", email: "editor@example.com", role, created_at: "2026-01-01T00:00:00Z",
+    } satisfies User })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ data: { org_id: "org-1", version: 1 } });
+    }),
+  );
+  const reviews = <DashboardDrafts><CodeReviewsPage /></DashboardDrafts>;
+  const { rerender } = renderWithBaseProviders(reviews, { queryClient: client, searchParams: { tab: "policy" } });
+  const refreshRole = async (next: User["role"], org = "org-1") => {
+    role = next;
+    roleOrg = org;
+    await act(async () => client.invalidateQueries({ queryKey: ["auth", "me"] }));
+  };
+  const prompt = await screen.findByDisplayValue(policy.config.automated_approval_policy);
+  expect(prompt).toBeDisabled();
+  await userEvent.type(prompt, "View-only change");
+  await refreshRole("admin");
+  await waitFor(() => expect(prompt).toBeEnabled());
+  expect(prompt).toHaveValue(policy.config.automated_approval_policy);
+  expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+  fireEvent.change(prompt, { target: { value: "Typed before role change." } });
+  await refreshRole(nextRole, nextOrg);
+  await waitFor(() => expect(prompt).toBeDisabled());
+  rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
+  rerender(reviews);
+  const blockedRetry = screen.queryByRole("button", { name: "Retry draft" });
+  if (blockedRetry) expect(blockedRetry).toBeDisabled();
+  expect(writes).toEqual([]);
+  await refreshRole("admin");
+  await userEvent.click(await screen.findByRole("button", { name: "Retry draft" }));
+  await waitFor(() => expect(writes).toEqual([{
+    config: { automated_approval_policy: "Typed before role change." }, expected_version: 0, source: "manual",
+  }]));
+});
 
 it("flushes a pending organization prompt when URL scope changes without a focus event", async () => {
   const saved: string[] = [];

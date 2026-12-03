@@ -115,8 +115,10 @@ import type {
   CodeReviewAutomatedApprovalExampleOption,
   CodeReviewSessionStatus,
   ListResponse,
+  MembershipSummary,
   OrgSettings,
   SingleResponse,
+  User,
 } from "@/lib/types";
 
 const CODE_REVIEW_TAB_VALUES = ["reviews", "queue", "analytics", "disputes", "policy"] as const;
@@ -537,6 +539,12 @@ export default function CodeReviewsPage() {
   return <CodeReviewsWorkspace key={policyDraftOrg} policyDraftOrg={policyDraftOrg} />;
 }
 
+function isPolicyAdministrator(org: string, user?: User | null, memberships?: MembershipSummary[]) {
+  if (!user) return false;
+  if (user.org_id === org) return user.role === "admin";
+  return memberships?.some((membership) => membership.org_id === org && membership.role === "admin") ?? false;
+}
+
 function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
   const drafts = useCodeReviewDrafts();
   const organizationDraftError = useSyncExternalStore(
@@ -545,7 +553,13 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     () => undefined,
   );
   const queryClient = useQueryClient();
-  const { user } = useAuth();
+  const { user, isUnauthorized, isTransientError } = useAuth();
+  // /auth/me is user-scoped and can resolve to a different workspace than this tab.
+  const policyMemberships = useQuery({
+    queryKey: queryKeys.auth.memberships,
+    queryFn: () => api.auth.memberships(),
+    enabled: Boolean(user && policyDraftOrg && user.org_id !== policyDraftOrg),
+  });
   const canManagePolicy = user?.role === "admin";
   const canFileDisputes = user?.role === "admin" || user?.role === "member";
   const canRetryReviews = canFileDisputes;
@@ -1032,7 +1046,10 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     ? policyQuery.data.data : undefined;
   const config = visiblePolicy?.config ?? null;
   const verifiedPolicy = visiblePolicy?.org_id === policyDraftOrg;
-  const canEditPolicy = canManagePolicy && verifiedPolicy;
+  const canManageOrganizationPolicy = !isUnauthorized && !isTransientError && isPolicyAdministrator(
+    policyDraftOrg, user, policyMemberships.isSuccess ? policyMemberships.data.data.memberships : undefined,
+  );
+  const canEditPolicy = canManageOrganizationPolicy && verifiedPolicy;
   const repositoryScopeAvailable = visiblePolicy?.capabilities?.repository_policy_writes === true ||
     visiblePolicy?.capabilities?.repository_policy_history === true;
   const selectedPolicyRepository = repositories.find((repository) => repository.id === policyRepositoryID);
@@ -1068,13 +1085,21 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     return current?.status === "success" && current.data?.requestOrganizationId === org && current.data.data.org_id === org
       ? current.data : undefined;
   };
+  const readWritableOrganizationPolicy = (org: string) => {
+    const auth = queryClient.getQueryState<Awaited<ReturnType<typeof api.auth.me>>>(["auth", "me"]);
+    const editor = auth?.data?.data;
+    if (getActiveOrgId() !== org || auth?.status !== "success" || !editor || editor.id !== user?.id) return;
+    const memberships = queryClient.getQueryState<Awaited<ReturnType<typeof api.auth.memberships>>>(queryKeys.auth.memberships);
+    if (!isPolicyAdministrator(org, editor, memberships?.status === "success" ? memberships.data?.data.memberships : undefined)) return;
+    return readOrganizationPolicy(org);
+  };
   const autosave = useAutosave<CodeReviewPolicyConfig>({
     queryKey: queryKeys.codeReviews.policy,
     mutationFn: async (next: CodeReviewPolicyConfig) => {
       const destination = drafts.organizationByConfig.get(next);
-      const current = destination && getActiveOrgId() === destination ? readOrganizationPolicy(destination) : undefined;
+      const current = destination ? readWritableOrganizationPolicy(destination) : undefined;
       if (!drafts.isActive() || !destination || !current) {
-        throw new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft.");
+        throw new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Retry this draft when administrator access to its organization is verified.");
       }
       try {
         const saved = await api.codeReviews.patchPolicy(destination, {
@@ -1099,10 +1124,10 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     },
     applyOptimistic: (previous, draft) => {
       const destination = drafts.organizationByConfig.get(draft);
-      const current = previous as Awaited<ReturnType<typeof api.codeReviews.getPolicy>> | undefined;
-      return destination && current?.requestOrganizationId === destination && current.data.org_id === destination
+      // Returning undefined leaves an unverified query untouched before the write guard runs.
+      return destination && readWritableOrganizationPolicy(destination)
         ? applyCodeReviewPolicyOptimistic(previous, draft)
-        : previous;
+        : undefined;
     },
     coalesce: drafts.coalesceOrganization,
     debounceMs: 0,
@@ -1316,8 +1341,8 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     if (next) {
       drafts.sourceByConfig.set(next, source);
       setInvalidPolicyField(null);
-      if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) {
-        drafts.settleOrganization(policyDraftOrg, next, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft."));
+      if (!readWritableOrganizationPolicy(policyDraftOrg)) {
+        drafts.settleOrganization(policyDraftOrg, next, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Retry this draft when administrator access to its organization is verified."));
         return;
       }
       autosave.save(next);
@@ -1743,12 +1768,12 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
               className="space-y-6"
             >
               {policyQuery.isError ? <ErrorNotice title="Review policy could not be loaded" action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} /> : null}
-              {!canManagePolicy ? (
+              {!canManageOrganizationPolicy ? (
               <p className="text-sm text-muted-foreground">You have view-only access to this policy. An organization administrator can change review behavior and GitHub setup.</p>
               ) : config && !verifiedPolicy ? (
                 <p className="text-sm text-muted-foreground">Policy editing is unavailable until the server verifies this workspace.</p>
               ) : null}
-              {canManagePolicy && organizationDraftError ? <div className="space-y-2">
+              {canManageOrganizationPolicy && organizationDraftError ? <div className="space-y-2">
                 <ErrorNotice title={organizationDraftError.error.message} description={policyInheritanceConflictDetails(
                   organizationDraftError.error.details,
                   policyRepositoryName,
@@ -1756,7 +1781,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                 <div className="flex flex-wrap gap-2">
                   <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
                     <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={() => {
-                      if (getActiveOrgId() !== policyDraftOrg || !readOrganizationPolicy(policyDraftOrg)) return;
+                      if (!readWritableOrganizationPolicy(policyDraftOrg)) return;
                       const retry = drafts.retryOrganization(policyDraftOrg);
                       if (retry) autosave.save(retry);
                     }}>Retry draft</Button>
@@ -2248,14 +2273,19 @@ function CodeReviewPromptComposerBase({
   // trailing newline) is stripped.
   const requiresValue = Boolean(required && !inactive && !disabled);
   const invalidValue = (next: string) => [...next.trim()].length > CODE_REVIEW_PROMPT_MAX_LENGTH || Boolean(requiresValue && !next.trim());
+  // Bind pending text to the verified editor where it was typed. A later
+  // read-only render can still retain the edit when the debounce fires.
+  const pendingCommit = useRef<((next: string) => void) | null>(null);
   const field = useDebouncedTextField({
     serverValue: value,
     onCommit: (next) => {
-      if (!invalidValue(next)) onCommit(next);
+      const commit = pendingCommit.current;
+      pendingCommit.current = null;
+      commit?.(next);
     },
     debounceMs: CODE_REVIEW_TEXTAREA_DEBOUNCE_MS,
     preserveLocalOnServerChange: autosave.status === "error",
-    flushOnUnmount: !disabled,
+    flushOnUnmount: true,
     valuesEqual: codeReviewPromptValuesEqual,
   });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2333,7 +2363,11 @@ function CodeReviewPromptComposerBase({
               value={field.value}
               disabled={disabled}
               rows={secondary ? 5 : 12}
-              onChange={(event) => field.onChange(event.target.value)}
+              onChange={(event) => {
+                if (disabled) return;
+                pendingCommit.current = (next) => { if (!invalidValue(next)) onCommit(next); };
+                field.onChange(event.target.value);
+              }}
               onBlur={field.onBlur}
               aria-invalid={invalid || focusOnError}
               aria-describedby={showCount ? countId : undefined}
