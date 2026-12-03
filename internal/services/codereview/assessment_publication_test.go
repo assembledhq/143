@@ -41,9 +41,9 @@ func TestReconcileAssessmentPublication(t *testing.T) {
 				require.Equal(t, http.MethodGet, r.Method, "reconciliation must never replay an external mutation")
 				body := "[]"
 				if strings.HasSuffix(r.URL.Path, "/reviews") {
-					reviews := []githubReviewListItem{{ID: 10, HTMLURL: "https://github.test/summary", Body: withCodeReviewOutputMarker("summary", key)}}
+					reviews := []githubReviewListItem{{ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, HTMLURL: "https://github.test/summary", Body: withCodeReviewOutputMarker("summary", key)}}
 					if tt.includeApproval {
-						reviews = append(reviews, githubReviewListItem{ID: 11, HTMLURL: "https://github.test/approval", Body: withCodeReviewOutputMarker("", key+":formal-approval"), CommitID: tt.approvalHead, State: tt.approvalState})
+						reviews = append(reviews, githubReviewListItem{ID: 11, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, HTMLURL: "https://github.test/approval", Body: withCodeReviewOutputMarker("", key+":formal-approval"), CommitID: tt.approvalHead, State: tt.approvalState})
 					}
 					raw, err := json.Marshal(reviews)
 					require.NoError(t, err, "fixture reviews must encode")
@@ -110,7 +110,7 @@ func TestFormalApprovalMarkerMustConfirmCommitAndState(t *testing.T) {
 			t.Parallel()
 			s := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(&http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodGet, r.Method, "an existing marker must never trigger duplicate approval")
-				body, err := json.Marshal([]githubReviewListItem{{ID: 42, CommitID: tt.head, State: tt.state, Body: withCodeReviewOutputMarker("", "output:formal-approval")}})
+				body, err := json.Marshal([]githubReviewListItem{{ID: 42, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, CommitID: tt.head, State: tt.state, Body: withCodeReviewOutputMarker("", "output:formal-approval")}})
 				require.NoError(t, err, "fixture should encode")
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
 			})}))
@@ -154,9 +154,9 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				switch {
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews"):
 					lists++
-					reviews := []githubReviewListItem{{ID: 10, Body: visible}}
+					reviews := []githubReviewListItem{{ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: visible}}
 					if tt.approval {
-						reviews = append(reviews, githubReviewListItem{ID: 11, CommitID: "head", State: "APPROVED", Body: withCodeReviewOutputMarker("", outputKey+":formal-approval")})
+						reviews = append(reviews, githubReviewListItem{ID: 11, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, CommitID: "head", State: "APPROVED", Body: withCodeReviewOutputMarker("", outputKey+":formal-approval")})
 					}
 					raw, err := json.Marshal(reviews)
 					require.NoError(t, err, "marshal review receipts")
@@ -168,7 +168,7 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 					if tt.oldSummary {
 						visible = withCodeReviewOutputMarker("A newer result.", "newer-output")
 					}
-					raw, err := json.Marshal(githubReviewListItem{ID: 10, Body: visible})
+					raw, err := json.Marshal(githubReviewListItem{ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: visible})
 					require.NoError(t, err, "marshal the current body on the exact review ID")
 					body = string(raw)
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):

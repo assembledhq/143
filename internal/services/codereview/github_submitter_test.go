@@ -166,31 +166,31 @@ func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 			name:          "retains the complete approval before removing progress",
 			body:          "✅ **143 Code Reviewer approved this PR**\n\n**Why:** Tests and policy passed.\n\n[View full review](https://143.test/sessions/review)",
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->\nReview is running","performed_via_github_app":{"id":143}}]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
 		},
 		{
 			name:          "retains the complete human review result",
 			body:          "❌ **143 Code Reviewer needs human review**\n\n**Human judgment needed:** Review the workflow change.",
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->\nOld duplicate summary","performed_via_github_app":{"id":143}}]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
 		},
 		{
 			name: "already removed progress is idempotent",
 			body: "143 Code Reviewer completed its review.", comments: `[]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
 		},
 		{
 			name:          "a retried finalization does not create another result",
 			body:          "143 Code Reviewer completed its review.\n\nFull assessment details.",
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->","performed_via_github_app":{"id":143}}]`,
 			repeat:        true,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331", "GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
 		},
 		{
 			name:          "preserves human and other app comments with copied markers",
 			body:          "143 Code Reviewer completed its review.",
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->\nHuman comment"},{"id":7332,"body":"<!-- 143-code-review-status -->\nAnother app","performed_via_github_app":{"id":999}}]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
 		},
 		{
 			name:          "restores a prior full result without removing current progress",
@@ -208,27 +208,27 @@ func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 		{
 			name: "preserves progress when formal review update fails",
 			body: "143 Code Reviewer completed its review.", updateStatus: http.StatusServiceUnavailable,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143"},
 			expectedError: "finalize GitHub review summary",
 		},
 		{
 			name: "retries a failed progress lookup",
 			body: "143 Code Reviewer completed its review.", listStatus: http.StatusServiceUnavailable,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100"},
 			expectedError: "list GitHub pull request issue comments",
 		},
 		{
 			name: "retries a failed deletion without clearing the full result",
 			body: "143 Code Reviewer completed its review.", deleteStatus: http.StatusServiceUnavailable,
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->","performed_via_github_app":{"id":143}}]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
 			expectedError: "delete GitHub progress comment",
 		},
 		{
 			name: "concurrent deletion is harmless",
 			body: "143 Code Reviewer completed its review.", deleteStatus: http.StatusNotFound,
 			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->","performed_via_github_app":{"id":143}}]`,
-			expectedCalls: []string{"PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
+			expectedCalls: []string{"GET /repos/acme/repo/pulls/42/reviews/143", "PUT /repos/acme/repo/pulls/42/reviews/143", "GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
 		},
 	}
 	for _, tt := range tests {
@@ -256,7 +256,7 @@ func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 						if tt.newerReview {
 							outputKey = "newer-output"
 						}
-						require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 143, "body": withCodeReviewOutputMarker("Existing review", outputKey)}), "review readback should identify its exact publication")
+						require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 143, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143}, "body": withCodeReviewOutputMarker("Existing review", outputKey)}), "review readback should identify its exact publication")
 						return
 					}
 					if tt.listStatus != 0 {
@@ -550,7 +550,7 @@ func TestGitHubSubmitter_SubmitReviewReturnsExistingMarkedReview(t *testing.T) {
 			err := json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       123,
 				"html_url": "https://github.com/acme/repo/pull/42#pullrequestreview-123",
-				"body":     codeReviewOutputMarker("review-output-key"),
+				"body":     codeReviewOutputMarker("review-output-key"), "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143}, "commit_id": "abc123", "state": "APPROVED",
 			}})
 			require.NoError(t, err, "test response should write existing review")
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/123/comments":
@@ -616,6 +616,8 @@ func TestGitHubSubmitter_SubmitReviewUpdatesExistingAssessment(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, err := w.Write([]byte(`{"id":456}`))
 			require.NoError(t, err, "test response should write inline update")
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
+			require.NoError(t, json.NewEncoder(w).Encode(githubReviewListItem{ID: 143, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}}), "return the App-owned rolling review")
 		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&reviewUpdate), "review update should decode")
 			w.Header().Set("Content-Type", "application/json")
@@ -680,6 +682,8 @@ func TestGitHubSubmitter_SubmitReviewPreservesExistingApproval(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, err := w.Write([]byte(`[]`))
 			require.NoError(t, err, "test response should write no inline comments")
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
+			require.NoError(t, json.NewEncoder(w).Encode(githubReviewListItem{ID: 143, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}}), "return the App-owned rolling review")
 		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&reviewUpdate), "approved review update should decode")
 			w.Header().Set("Content-Type", "application/json")
@@ -736,6 +740,8 @@ func TestGitHubSubmitter_SubmitReviewPromotesUpdatedAssessmentWithFormalApproval
 			w.Header().Set("Content-Type", "application/json")
 			_, err := w.Write([]byte(`[]`))
 			require.NoError(t, err, "test response should write no inline comments")
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
+			require.NoError(t, json.NewEncoder(w).Encode(githubReviewListItem{ID: 143, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}}), "return the App-owned rolling review")
 		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/143":
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&reviewUpdate), "sticky review update should decode")
 			w.Header().Set("Content-Type", "application/json")
@@ -750,7 +756,7 @@ func TestGitHubSubmitter_SubmitReviewPromotesUpdatedAssessmentWithFormalApproval
 			}
 			err := json.NewEncoder(w).Encode([]map[string]any{{
 				"id": 144, "html_url": "https://github.com/acme/repo/pull/42#pullrequestreview-144",
-				"body": codeReviewOutputMarker("approved-output:formal-approval"),
+				"body": codeReviewOutputMarker("approved-output:formal-approval"), "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143}, "commit_id": "new-head", "state": "APPROVED",
 			}})
 			require.NoError(t, err, "test response should report the existing formal approval")
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/144/comments":

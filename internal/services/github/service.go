@@ -66,7 +66,9 @@ type InstallationPermissions struct {
 }
 
 type InstallationDetails struct {
-	ID      int64 `json:"id"`
+	ID      int64  `json:"id"`
+	AppID   int64  `json:"app_id"`
+	AppSlug string `json:"app_slug"`
 	Account struct {
 		Login string `json:"login"`
 		Type  string `json:"type"`

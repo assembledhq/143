@@ -17,10 +17,12 @@ import (
 
 var errLegacyPublicationRevalidate = errors.New("legacy publication retry needs current eligibility")
 var errLegacyPublicationRestored = errors.New("unconfirmed legacy approval summary restored")
+var errLegacyHistoricalPublicationRecorded = errors.New("historical legacy review receipt recorded")
 
 type legacyCodeReviewPublication struct {
-	Request    codereviewsvc.SubmitReviewRequest
-	Completion db.CompleteCodeReviewParams
+	Request          codereviewsvc.SubmitReviewRequest
+	Completion       db.CompleteCodeReviewParams
+	NoWriteAttempted bool `json:"no_write_attempted,omitempty"`
 }
 
 type legacyCodeReviewReceiptReader interface {
@@ -46,14 +48,19 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		return result, false, errors.New("legacy review receipt reconciliation unavailable")
 	}
 	if staged := job.LegacyPublication; staged != nil {
-		if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
-			return result, false, err
-		}
-		result, found, err := reader.ReconcileAssessmentPublication(ctx, staged.Request)
-		if err != nil || found {
-			return result, found, err
+		if !staged.NoWriteAttempted {
+			if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+				return result, false, err
+			}
+			result, found, err := reader.ReconcileAssessmentPublication(ctx, staged.Request)
+			if err != nil || found {
+				return result, found, err
+			}
 		}
 		if staged.Request.Decision == codereviewsvc.SubmitReviewDecisionApproved && request.Decision != staged.Request.Decision {
+			if staged.NoWriteAttempted {
+				return result, false, fmt.Errorf("%w: %w", errLegacyPublicationRestored, codereviewsvc.ErrReviewIneligible)
+			}
 			repaired, found, err := repairLegacyApprovalSummary(ctx, services, staged.Request)
 			if err != nil || found {
 				return repaired, found, err
@@ -68,22 +75,40 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 			if err := verifyCodeReviewPublicationPolicy(ctx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision); err != nil {
 				return err
 			}
+			if staged.NoWriteAttempted {
+				if err := stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, false); err != nil {
+					return err
+				}
+				if err := db.NewCodeReviewStore(fence).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+					return err
+				}
+			}
 			var submitErr error
 			result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
 			return submitErr
 		})
+		if staged.NoWriteAttempted && errors.Is(err, codereviewsvc.ErrReviewPublicationNotAttempted) {
+			err = errors.Join(err, stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, true))
+		}
 		return result, false, err
 	}
 	// A controller created before durable send intent may already have sent.
 	// Detect its marker without interpreting or altering it using a new verdict.
 	probe := request
 	probe.Decision = codereviewsvc.SubmitReviewDecisionCommentOnly
-	_, found, err := reader.ReconcileAssessmentPublication(ctx, probe)
+	probed, found, err := reader.ReconcileAssessmentPublication(ctx, probe)
 	if err != nil {
 		return result, false, err
 	}
 	if found {
-		return result, false, pendingLegacyCodeReviewReceipt("legacy publication marker exists without its original staged outcome")
+		locked := db.NewCodeReviewStore(tx)
+		if err := locked.LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+			return result, false, err
+		}
+		if err := locked.CompleteHistoricalCodeReview(ctx, job.OrgID, job.SessionID, job.OutputKey, probed.ID, probed.URL, probed.ProviderBody); err != nil {
+			return result, false, err
+		}
+		return result, false, errLegacyHistoricalPublicationRecorded
 	}
 	request.RequirePublicationReceipt = true
 	staged := legacyCodeReviewPublication{Request: request, Completion: completion}
@@ -105,6 +130,9 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
 		return submitErr
 	})
+	if errors.Is(err, codereviewsvc.ErrReviewPublicationNotAttempted) {
+		err = errors.Join(err, stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, true))
+	}
 	return result, false, err
 }
 
@@ -146,27 +174,33 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		if err := locked.LockLegacyCodeReviewPublicationJob(lockCtx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
 			return err
 		}
-		if metadata.GitHubReviewID != nil {
-			setCodeReviewCompletionReceipt(&completion, codeReviewSubmission{GitHubReviewID: metadata.GitHubReviewID, GitHubReviewURL: metadata.GitHubReviewURL, FinalReviewBody: stringPtrValue(metadata.FinalReviewBody)})
-			_, err := locked.CompleteReview(lockCtx, job.OrgID, completion)
-			return err
-		}
+
 		reader, ok := services.CodeReviews.(legacyCodeReviewReceiptReader)
 		if !ok {
 			return errors.New("legacy review receipt reconciliation unavailable")
 		}
-		result, found, err := reader.ReconcileAssessmentPublication(lockCtx, request)
-		if err != nil {
-			return err
+		var result codereviewsvc.SubmitReviewResult
+		var found bool
+		var err error
+		if !staged.NoWriteAttempted || metadata.GitHubReviewID != nil {
+			lookup := request
+			lookup.ExpectedReviewID = int64PtrValue(metadata.GitHubReviewID)
+			result, found, err = reader.ReconcileAssessmentPublication(lockCtx, lookup)
+			if err != nil {
+				return err
+			}
 		}
 		if !found {
+			if metadata.GitHubReviewID != nil {
+				return pendingLegacyCodeReviewReceipt("waiting to verify recorded GitHub review ownership")
+			}
 			err = db.RunWithCodeReviewPublicationPolicyFence(lockCtx, tx, job.OrgID, job.RepositoryID, func(fence db.DBTX) error {
 				return verifyCodeReviewPublicationPolicy(lockCtx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision)
 			})
 			if err == nil {
 				return errLegacyPublicationRevalidate
 			}
-			if errors.Is(err, errFullAssessmentInputsChanged) && request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
+			if !staged.NoWriteAttempted && errors.Is(err, errFullAssessmentInputsChanged) && request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
 				var repairErr error
 				result, found, repairErr = repairLegacyApprovalSummary(lockCtx, services, request)
 				if repairErr != nil {
@@ -200,7 +234,7 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 	})
 	if err != nil {
 		if errors.Is(err, errFullAssessmentInputsChanged) {
-			if summaryRestored {
+			if summaryRestored || staged.NoWriteAttempted {
 				if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
 					return retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, ""))
 				}
@@ -236,4 +270,64 @@ func repairLegacyApprovalSummary(ctx context.Context, services *Services, reques
 func pendingLegacyCodeReviewReceipt(reason string) error {
 	delay, window := 15*time.Second, githubRateLimitMaxRetryDuration
 	return &RetryableError{Err: errors.New(reason), RetryAfter: &delay, MaxRetryDuration: &window}
+}
+
+// recoverHistoricalCodeReviewReceipt completes an old attempt that had already
+// persisted its provider receipt before durable verdict staging was available.
+func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata) error {
+	jobID, hasJob := jobctx.JobIDFromContext(ctx)
+	token, hasLease := jobctx.LockTokenFromContext(ctx)
+	if !hasJob || !hasLease {
+		return errors.New("historical legacy review requires an active controller lease")
+	}
+	if metadata.GitHubReviewID == nil || metadata.ID != job.MetadataID || metadata.RepositoryID != job.RepositoryID || metadata.PullRequestID != job.PullRequestID {
+		return db.ErrCodeReviewAssessmentState
+	}
+	if services == nil {
+		return pendingLegacyCodeReviewReceipt("historical GitHub review verification unavailable")
+	}
+	reader, ok := services.CodeReviews.(legacyCodeReviewReceiptReader)
+	if !ok {
+		return pendingLegacyCodeReviewReceipt("historical GitHub review verification unavailable")
+	}
+	repo, err := stores.Repositories.GetByID(ctx, job.OrgID, job.RepositoryID)
+	if err != nil {
+		return err
+	}
+	pr, err := stores.PullRequests.GetByID(ctx, job.OrgID, job.PullRequestID)
+	if err != nil {
+		return err
+	}
+	request := codereviewsvc.SubmitReviewRequest{
+		InstallationID: repo.InstallationID, Repository: pr.GitHubRepo, PullNumber: pr.GitHubPRNumber,
+		HeadSHA: job.HeadSHA, OutputKey: job.OutputKey, ExistingReviewID: int64PtrValue(job.ExistingGitHubReviewID),
+		ExpectedReviewID: *metadata.GitHubReviewID, Decision: codereviewsvc.SubmitReviewDecisionCommentOnly,
+	}
+	if strings.TrimSpace(request.Repository) == "" {
+		request.Repository = repo.FullName
+	}
+	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
+		locked := db.NewCodeReviewStore(tx)
+		if err := locked.LockLegacyCodeReviewPublicationJob(lockCtx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+			return err
+		}
+		receipt, found, err := reader.ReconcileAssessmentPublication(lockCtx, request)
+		if err != nil {
+			return err
+		}
+		if !found || receipt.ID != request.ExpectedReviewID {
+			return pendingLegacyCodeReviewReceipt("waiting to verify historical GitHub review ownership")
+		}
+		return locked.CompleteHistoricalCodeReview(lockCtx, job.OrgID, job.SessionID, job.OutputKey, receipt.ID, receipt.URL, receipt.ProviderBody)
+	})
+	if err != nil {
+		return classifyGitHubJobError(err, job.SessionID.String())
+	}
+	finishHistoricalCodeReview(ctx, stores, services, logger, job)
+	return nil
+}
+
+func finishHistoricalCodeReview(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) {
+	reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
+	enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 }

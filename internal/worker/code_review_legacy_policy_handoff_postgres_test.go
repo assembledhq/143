@@ -108,9 +108,13 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 				return count
 			}
 			if tt.receipt {
-				var retry *RetryableError
-				require.ErrorAs(t, err, &retry, "a historical marker alone cannot establish the original decision")
+				require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "stop the retry after recording its historical receipt")
 				require.Nil(t, submission.GitHubReviewID, "the current verdict must not claim the historical receipt")
+				historical, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "load the historical review outcome")
+				require.Equal(t, models.CodeReviewSessionStatusCompleted, historical.Status, "verified publication is complete locally")
+				require.Nil(t, historical.Decision, "the historical marker cannot prove the original verdict")
+				require.Equal(t, &publisher.result.ID, historical.GitHubReviewID, "preserve the verified provider receipt")
 				require.Zero(t, legacyCount(), "a historical receipt must not trigger replacement")
 				return
 			}
@@ -137,6 +141,19 @@ func TestLegacyPublicationPolicyHandoffPostgres(t *testing.T) {
 			source, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "read original review after replacement handoff")
 			require.Equal(t, models.CodeReviewSessionStatusStale, source.Status, "replacement must durably supersede the source")
+			queued, err := f.stores.CodeReviews.HasQueuedReplacement(ctx, f.job.OrgID, f.job.PullRequestID, f.job.SessionID)
+			require.NoError(t, err, "read replacement admission before session allocation")
+			require.True(t, queued, "both the scheduler and legacy starter must identify their source review")
+			for _, scope := range []struct{ org, pr, session uuid.UUID }{
+				{uuid.New(), f.job.PullRequestID, f.job.SessionID},
+				{f.job.OrgID, uuid.New(), f.job.SessionID},
+				{f.job.OrgID, f.job.PullRequestID, uuid.New()},
+			} {
+				found, err := f.stores.CodeReviews.HasQueuedReplacement(ctx, scope.org, scope.pr, scope.session)
+				require.NoError(t, err, "check replacement evidence against the supplied scope")
+				require.False(t, found, "unrelated work cannot establish a replacement")
+			}
+
 			if tt.scheduled {
 				var wakeID uuid.UUID
 				lease := uuid.New()

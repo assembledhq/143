@@ -3,8 +3,6 @@ package codereview
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net/url"
 	"strings"
 )
 
@@ -36,7 +34,14 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 	if err != nil {
 		return SubmitReviewResult{}, false, err
 	}
-	result, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey)
+	expectedID := req.ExistingReviewID
+	if req.ExpectedReviewID != 0 {
+		if expectedID != 0 && req.ExpectedReviewID != expectedID {
+			return SubmitReviewResult{}, false, errors.New("stored GitHub receipt differs from the rolling review ID")
+		}
+		expectedID = req.ExpectedReviewID
+	}
+	result, found, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey, expectedID)
 	if err != nil {
 		return result, false, err
 	}
@@ -44,30 +49,30 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 		if restoreSummary && req.ExistingReviewID != 0 && req.Decision == SubmitReviewDecisionApproved && req.PreviousOutputKey != "" {
 			// A completed corrective PUT can lose its response. Confirm the
 			// exact previous body and ensure the approval marker is absent.
-			approval, approvalFound, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey+":formal-approval")
+			approval, approvalFound, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
 			if err != nil || approvalFound && approval.SubmittedCommitSHA == req.HeadSHA && approval.ReviewState == "APPROVED" {
 				return result, false, err
 			}
-			current, err := s.readLegacyPublicationSummary(ctx, token, owner, repo, req)
+			current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
 			if err != nil {
 				return result, false, err
 			}
-			result.SummaryRestored = current.ID == req.ExistingReviewID && strings.TrimSpace(current.Body) == legacyPublicationSummaryRestoreBody(req)
+			result.SummaryRestored = strings.TrimSpace(current.Body) == legacyPublicationSummaryRestoreBody(req)
 		}
 		return result, false, nil
 	}
-	if restoreSummary && req.ExistingReviewID != 0 && result.ID != req.ExistingReviewID {
-		return SubmitReviewResult{}, false, errors.New("publication marker belongs to an unexpected GitHub review")
+	if req.ExistingReviewID == 0 && !strings.EqualFold(result.SubmittedCommitSHA, req.HeadSHA) {
+		return result, false, nil
 	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		if req.ExistingReviewID == 0 {
-			if result.SubmittedCommitSHA != req.HeadSHA || result.ReviewState != "APPROVED" {
+			if result.ReviewState != "APPROVED" {
 				return result, false, nil
 			}
 			result.FormalApprovalID = &result.ID
 			result.FormalApprovalURL = &result.URL
 		} else {
-			approval, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey+":formal-approval")
+			approval, found, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
 			if err != nil {
 				return result, false, err
 			}
@@ -113,24 +118,15 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 // Restore only a body that still carries this attempt's marker. Restoring the
 // previous marker makes an ambiguous successful PUT harmless on retry.
 func (s *GitHubSubmitter) restoreLegacyPublicationSummary(ctx context.Context, token, owner, repo string, req SubmitReviewRequest) (bool, error) {
-	current, err := s.readLegacyPublicationSummary(ctx, token, owner, repo, req)
+	current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
 	if err != nil {
 		return false, err
 	}
-	if current.ID != req.ExistingReviewID || !strings.Contains(current.Body, codeReviewOutputMarker(req.OutputKey)) {
+	if !hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.OutputKey)) {
 		return false, nil
 	}
 	_, err = s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, legacyPublicationSummaryRestoreBody(req))
 	return err == nil, err
-}
-
-func (s *GitHubSubmitter) readLegacyPublicationSummary(ctx context.Context, token, owner, repo string, req SubmitReviewRequest) (githubReviewListItem, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber, req.ExistingReviewID)
-	var current githubReviewListItem
-	if _, err := s.getGitHubJSONPage(ctx, token, path, &current); err != nil {
-		return current, fmt.Errorf("read legacy GitHub review summary: %w", err)
-	}
-	return current, nil
 }
 
 func legacyPublicationSummaryRestoreBody(req SubmitReviewRequest) string {

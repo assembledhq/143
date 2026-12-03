@@ -277,7 +277,10 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	var publish func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 	if assessment == nil {
 		if metadata.GitHubReviewID != nil && job.LegacyPublication == nil {
-			return codeReviewSubmission{}, false, pendingLegacyCodeReviewReceipt("legacy publication receipt has no original staged outcome")
+			if err := recoverHistoricalCodeReviewReceipt(ctx, stores, services, *zerolog.Ctx(ctx), job, metadata); err != nil {
+				return codeReviewSubmission{}, false, err
+			}
+			return codeReviewSubmission{}, false, errCodeReviewPublicationSuperseded
 		}
 		if completion == nil {
 			return codeReviewSubmission{}, false, errors.New("legacy review publication requires its completion data")
@@ -404,6 +407,10 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, publish, assessment != nil)
 	if err != nil {
+		if errors.Is(err, errLegacyHistoricalPublicationRecorded) {
+			finishHistoricalCodeReview(ctx, stores, services, *zerolog.Ctx(ctx), job)
+			return submission, submitted, errCodeReviewPublicationSuperseded
+		}
 		if errors.Is(err, errLegacyPublicationRestored) {
 			if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, "")); settleErr != nil {
 				return submission, submitted, settleErr
@@ -411,7 +418,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 			return submission, submitted, errCodeReviewPublicationSuperseded
 		}
 		if assessment == nil && errors.Is(err, errFullAssessmentInputsChanged) {
-			if job.LegacyPublication != nil {
+			if job.LegacyPublication != nil && !job.LegacyPublication.NoWriteAttempted {
 				return submission, submitted, pendingLegacyCodeReviewReceipt("waiting for legacy review receipt after policy changed")
 			}
 			if errors.Is(err, codereviewsvc.ErrReviewIneligible) {

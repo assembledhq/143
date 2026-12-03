@@ -11016,7 +11016,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
-      "source_sha256": "a966015b8f0de356c803bcb6f4c7f69889dd088bf72d8fc167ce3b4c5f5f88ae",
+      "source_sha256": "83a3c65a0ad9c43db1f9483a9be0ac273f7c61223cd744df7b17e28d6b62163e",
       "operation": "Publish a saved review or reconcile its GitHub receipt",
       "owner": "Code review publication worker",
       "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",
@@ -11214,7 +11214,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "06856b19db8974bbe5eb8a6807560a15486fdb4e969e6d72c02a722a76041176",
+      "source_sha256": "8c4b98bef92c6b63b08559e89ef70875bd92efb0110f1a02c9025a127cb6bc2f",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
@@ -11482,6 +11482,36 @@
         "Boundary/call candidate: threads.CreateThread -> internal/api/handlers/session_threads.go:SessionThreadHandler.CreateThread",
         "Boundary/call candidate: threads.CreateThread -> internal/services/reviewloop/service.go:RuntimeAdapter.CreateThread",
         "Boundary/call candidate: threads.CreateThread -> internal/services/thread/service.go:Service.CreateThread"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_legacy_publication.go:finishHistoricalCodeReview",
+      "source_sha256": "4a541befe7145e6cdba477300aa5ba5ba9a487ad463228b0dbdd899cf98ac77a",
+      "operation": "Reconcile parent and status for a verified historical GitHub receipt",
+      "owner": "Leased legacy code review controller",
+      "predicate": "Only after the null-verdict historical state is durably committed.",
+      "lock": "Delegate projection and status enqueue to their existing owners.",
+      "stale_result": "Keep the provider review visible without rewriting its summary.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve receipt identity, unknown verdict and read-only provider evidence when converting parent lifecycle projection.",
+      "evidence": [
+        "TestLegacyPublicationPersistsDefinitePreSendFailurePostgres",
+        "TestRepositoryPolicyAtLegacyPublicationPostgres"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_legacy_publication.go:recoverHistoricalCodeReviewReceipt",
+      "source_sha256": "ae6f64cecbbf137581ff62f14d3c1d05a181a2d8f07fa9b59ad716111feae634",
+      "operation": "Verify and retain an old controller’s recorded historical GitHub receipt",
+      "owner": "Leased legacy code review controller",
+      "predicate": "Match admitted metadata, provider bot identity, marker, head or rolling review identity, and the exact recorded receipt ID.",
+      "lock": "Existing PR publication transaction and exact active job lease.",
+      "stale_result": "Retain the verified receipt and report an unknown historical verdict. Retry lookup if ownership cannot be verified.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve receipt identity, unknown verdict and read-only provider evidence when converting parent lifecycle projection.",
+      "evidence": [
+        "TestLegacyPublicationPersistsDefinitePreSendFailurePostgres",
+        "TestRepositoryPolicyAtLegacyPublicationPostgres"
       ]
     },
     {

@@ -87,6 +87,23 @@ func (s *CodeReviewScheduleStore) GetAssessmentByID(ctx context.Context, orgID, 
 	return pgx.CollectOneRow(rows, pgx.RowToStructByName[models.CodeReviewAssessment])
 }
 
+// HasQueuedReplacement checks for admitted work belonging to this exact source
+// session during the interval before the replacement has a session ID.
+func (s *CodeReviewStore) HasQueuedReplacement(ctx context.Context, orgID, pullRequestID, sourceSessionID uuid.UUID) (bool, error) {
+	var queued bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_review_pr_state
+		WHERE org_id=$1 AND pull_request_id=$2 AND state IN ('waiting','running')
+		  AND pending_input #>> '{input,prior_session_id}'=$3::text
+	) OR EXISTS (
+		SELECT 1 FROM jobs
+		WHERE org_id=$1 AND queue='agent' AND job_type='start_code_review_reassessment'
+		  AND status IN ('pending','running')
+		  AND payload->>'pull_request_id'=$2::text AND payload->>'prior_session_id'=$3::text
+	)`, orgID, pullRequestID, sourceSessionID).Scan(&queued)
+	return queued, err
+}
+
 // MarkFallbackQueued records that the forced full request was durably admitted.
 // Repeated supervisors can safely call this after observing the same request.
 func (s *CodeReviewScheduleStore) MarkFallbackQueued(ctx context.Context, orgID, assessmentID uuid.UUID) error {

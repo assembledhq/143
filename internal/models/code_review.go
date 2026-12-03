@@ -91,6 +91,10 @@ func (p CodeReviewPhase) Validate() error {
 	}
 }
 
+// CodeReviewHistoricalPublicationMessage identifies a verified receipt whose
+// original verdict predates durable publication staging.
+const CodeReviewHistoricalPublicationMessage = "The GitHub review was published before 143 recorded its original verdict. Open the GitHub review to see its result."
+
 // CodeReviewStatusCode is a stable machine-readable explanation for an
 // operational wait or terminal failure. StatusMessage carries the concise
 // operator-facing action.

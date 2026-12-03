@@ -511,6 +511,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.SetLegacyCodeReviewPublicationNoWriteProof:sql:1",
+      "source_sha256": "3a540c13c6c88e161af8fa6ea4b76ff028ab3a13c76e9f34c17b2261d1c9a903",
+      "classification": "lease-owned",
+      "action_0a": "Retain the exact active controller, live lease, tenant, session and output-key guards. Clear the proof before authorizing another provider attempt.",
+      "reason": "Only the owner of the staged send can record affirmative evidence that no provider mutation was attempted.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:43",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.StageLegacyCodeReviewPublication:sql:1",
       "source_sha256": "07ab255a1b75a81588b367f5d943781af3f004c435c4600c9808c82846a6c91b",
       "classification": "lease-owned",
@@ -576,6 +587,17 @@
       "evidence": [
         "internal/db/code_review_scheduling.go:316",
         "j . status in ( 'succeeded' , 'failed' , 'cancelled' , 'dead_letter' )"
+      ]
+    },
+    {
+      "id": "internal/db/code_review_scheduling.go:CodeReviewStore.HasQueuedReplacement:sql:1",
+      "source_sha256": "29457128c520ea24308ebb48fb5928659ff34812caa1fa44a59a5b174ca4ba51",
+      "classification": "observation",
+      "action_0a": "Show pending replacement work only for the exact source session and pull request. A status comment does not own the starter or change its state.",
+      "reason": "A pending or running reassessment starter can confirm a replacement before it has a session ID.",
+      "evidence": [
+        "internal/db/code_review_scheduling.go:94",
+        "status in ( 'pending' , 'running' )"
       ]
     },
     {

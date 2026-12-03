@@ -240,6 +240,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			}
 			return fmt.Errorf("mark code review running: %w", err)
 		}
+		if job.LegacyPublication == nil && metadata.GitHubReviewID != nil {
+			return recoverHistoricalCodeReviewReceipt(ctx, stores, services, logger, job, metadata)
+		}
 		policy, err := stores.CodeReviews.GetPolicyByID(ctx, job.OrgID, job.PolicyID)
 		if err != nil {
 			return fmt.Errorf("load captured code review policy: %w", err)
@@ -5283,14 +5286,21 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 		RequirePublicationReceipt: requirePublicationReceipt,
 	}
 	var result codereviewsvc.SubmitReviewResult
-	var reconciled bool
+	var reconciled, historical bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
 		var submitErr error
 		result, reconciled, submitErr = publish(lockCtx, tx, submitRequest)
+		if errors.Is(submitErr, errLegacyHistoricalPublicationRecorded) {
+			historical = true
+			return nil
+		}
 		return submitErr
 	})
 	if err != nil {
 		return codeReviewSubmission{}, false, classifyGitHubJobError(fmt.Errorf("submit code review to GitHub: %w", err), job.SessionID.String())
+	}
+	if historical {
+		return codeReviewSubmission{}, false, errLegacyHistoricalPublicationRecorded
 	}
 	finalReviewBody := strings.TrimSpace(result.Body)
 	if finalReviewBody == "" {

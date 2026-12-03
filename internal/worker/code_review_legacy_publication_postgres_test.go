@@ -132,3 +132,97 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 		})
 	}
 }
+
+type legacyPublicationHandoffRecorder struct {
+	codeReviewLifecycleStub
+	replacements []codereviewsvc.ReviewChangedInput
+}
+
+func (r *legacyPublicationHandoffRecorder) QueueCapturedIdentityReplacement(_ context.Context, input codereviewsvc.ReviewChangedInput) (codereviewsvc.ReviewRequestedResult, error) {
+	r.replacements = append(r.replacements, input)
+	return codereviewsvc.ReviewRequestedResult{Processed: true}, nil
+}
+
+func TestLegacyPublicationPersistsDefinitePreSendFailurePostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		noWrite        bool
+		disable        bool
+		wantHandoff    bool
+		ambiguousRetry bool
+	}{
+		{name: "changed policy replaces an attempt with proof of no write", noWrite: true, wantHandoff: true},
+		{name: "disabled policy retires an attempt with proof of no write", noWrite: true, disable: true},
+		{name: "transport ambiguity remains receipt-only"},
+		{name: "a later ambiguous retry cannot retain earlier no-write proof", noWrite: true, ambiguousRetry: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+			require.NoError(t, err, "seed a legacy review")
+			_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+			require.NoError(t, err, "seed a live controller lease")
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "read the admitted legacy review")
+			provider := &legacyReceiptPublisher{}
+			transient := errors.New("provider temporarily unavailable")
+			provider.submitErr = transient
+			if tt.noWrite {
+				provider.submitErr = errors.Join(codereviewsvc.ErrReviewPublicationNotAttempted, transient)
+			}
+			handoff := &legacyPublicationHandoffRecorder{}
+			services := &Services{CodeReviews: provider, CodeReviewLifecycle: handoff}
+			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionNeedsHumanReview, FinalReviewBody: "Original decision."}
+			_, _, err = submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
+			require.ErrorIs(t, err, transient, "provider failure should retain its original cause")
+			var payload json.RawMessage
+			require.NoError(t, pool.QueryRow(ctx, `SELECT payload FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&payload), "reload staged publication on retry")
+			var job runCodeReviewPayload
+			require.NoError(t, json.Unmarshal(payload, &job), "read the immutable request and send proof")
+			require.NotNil(t, job.LegacyPublication, "preserve the original outcome")
+			require.Equal(t, tt.noWrite, job.LegacyPublication.NoWriteAttempted, "record affirmative no-write proof only when provided")
+			if tt.ambiguousRetry {
+				provider.submitErr = transient
+				provider.cancelSubmit = func() {
+					var affirmative bool
+					queryErr := pool.QueryRow(ctx, `SELECT COALESCE((payload->'legacy_publication'->>'no_write_attempted')::boolean,false) FROM jobs WHERE org_id=$1 AND id=$2`, job.OrgID, f.jobID).Scan(&affirmative)
+					require.NoError(t, queryErr, "observe the durable proof during the next attempt")
+					require.False(t, affirmative, "clear affirmative proof before another attempt can reach GitHub")
+				}
+				_, _, err = submitFullReviewWithAssessment(f.ctx(), f.stores, services, job, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
+				require.ErrorIs(t, err, transient, "retain the ambiguous provider outcome")
+				require.NoError(t, pool.QueryRow(ctx, `SELECT payload FROM jobs WHERE org_id=$1 AND id=$2`, job.OrgID, f.jobID).Scan(&payload), "reload after the second failure")
+				require.NoError(t, json.Unmarshal(payload, &job), "read the cleared proof")
+				require.False(t, job.LegacyPublication.NoWriteAttempted, "an ambiguous retry must not restore no-write proof")
+			}
+			config := models.DefaultCodeReviewPolicyConfig()
+			config.Enabled = !tt.disable
+			_, err = f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, config, nil)
+			require.NoError(t, err, "change the effective policy before retry")
+			err = resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), job)
+			sendCount := 1
+			if tt.ambiguousRetry {
+				sendCount++
+			}
+			require.Len(t, provider.requests, sendCount, "do not resend after policy changes")
+			if !tt.noWrite || tt.ambiguousRetry {
+				var pending *RetryableError
+				require.ErrorAs(t, err, &pending, "a possibly sent review must keep receipt recovery")
+				require.Len(t, provider.lookups, 2, "read the original provider receipt")
+				require.Empty(t, handoff.replacements, "never replace uncertain work")
+				return
+			}
+			require.NoError(t, err, "settle work proven not to have reached the provider")
+			require.Len(t, provider.lookups, 1, "the no-write proof makes another external lookup unnecessary")
+			require.Equal(t, tt.wantHandoff, len(handoff.replacements) == 1, "replace only while repository is still enabled")
+			after, err := f.stores.CodeReviews.GetBySessionID(ctx, job.OrgID, job.SessionID)
+			require.NoError(t, err, "read the settled original legacy review")
+			require.Equal(t, models.CodeReviewSessionStatusStale, after.Status, "obsolete unsent review must retire")
+		})
+	}
+}
