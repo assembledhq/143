@@ -2,15 +2,21 @@
 # check-sandbox-isolation.sh — read-only check that sandbox bridge isolation
 # is set up and live on this host. Needs no root.
 #
-# Passes only when, for every sandbox bridge:
-#   - sandbox-firewall.sh has completed a verified run (it writes its boot
-#     state only after confirming FORWARD reaches the isolation chain);
-# and on the host:
+# Passes only when:
+#   - bridged traffic goes through iptables/ip6tables right now (the
+#     br_netfilter sysctls are readable without root);
 #   - the 143-sandbox-isolation-boot unit is enabled (Docker requires it, so
 #     isolation is enforced before Docker starts after a reboot);
-#   - the 143-sandbox-netpolicy service is active (its start re-applies the
-#     firewall for both bridges, so active means that run succeeded);
-#   - the allow-list watcher has synced recently.
+#   - the 143-sandbox-netpolicy watcher is active and, within the last
+#     MAX_SYNC_AGE_MINUTES, verified the live rules for every bridge (it runs
+#     `sandbox-firewall.sh --verify` each cycle, repairs drift, and only then
+#     writes its heartbeat), and the bridge interface it verified is each
+#     network's current bridge;
+#   - every bridge has had a verified sandbox-firewall.sh run, so boot mode
+#     can rebuild it.
+# Reading iptables needs root, so the live rule check itself is the watcher's
+# (root) `--verify`; this script checks that it passed recently for the
+# bridges Docker is using now.
 #
 # `make single-node-up` runs this before starting the stack, so an upgraded
 # MODE=all process can't consume jobs on a host whose bridges still have the
@@ -23,6 +29,7 @@ set -euo pipefail
 
 FIREWALL_STATE_DIR="${FIREWALL_STATE_DIR:-/etc/143/sandbox-firewall}"
 LAST_SYNC_FILE="${NETPOLICY_STATE_DIR:-/run/143}/sandbox-netpolicy.last-sync"
+BR_NETFILTER_SYSCTL_DIR="${BR_NETFILTER_SYSCTL_DIR:-/proc/sys/net/bridge}"
 MAX_SYNC_AGE_MINUTES="${NETPOLICY_MAX_SYNC_AGE_MINUTES:-2}"
 
 networks=("$@")
@@ -43,6 +50,12 @@ for network in "${networks[@]}"; do
   fi
 done
 
+for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
+  if [ "$(cat "$BR_NETFILTER_SYSCTL_DIR/$key" 2>/dev/null || true)" != "1" ]; then
+    fail "net.bridge.$key is not 1, so bridged traffic bypasses the isolation rules"
+  fi
+done
+
 if ! systemctl is-enabled --quiet 143-sandbox-isolation-boot.service 2>/dev/null; then
   fail "143-sandbox-isolation-boot.service is not enabled"
 fi
@@ -50,7 +63,21 @@ if ! systemctl is-active --quiet 143-sandbox-netpolicy.service 2>/dev/null; then
   fail "143-sandbox-netpolicy.service is not active"
 fi
 if [ ! -r "$LAST_SYNC_FILE" ] || [ -z "$(find "$LAST_SYNC_FILE" -mmin "-$MAX_SYNC_AGE_MINUTES" 2>/dev/null)" ]; then
-  fail "the allow-list watcher has not synced in the last $MAX_SYNC_AGE_MINUTES minutes ($LAST_SYNC_FILE)"
+  fail "the watcher has not verified the live isolation rules in the last $MAX_SYNC_AGE_MINUTES minutes ($LAST_SYNC_FILE)"
+else
+  for network in "${networks[@]}"; do
+    verified="$(awk -v n="$network" '$1 == n { print $2; exit }' "$LAST_SYNC_FILE")"
+    network_id="$(docker network inspect "$network" -f '{{.Id}}' 2>/dev/null || true)"
+    current="$(docker network inspect "$network" -f '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)"
+    if [ -z "$current" ] || [ "$current" = "<no value>" ]; then
+      current="${network_id:+br-${network_id:0:12}}"
+    fi
+    if [ -z "$current" ]; then
+      fail "docker network $network not found"
+    elif [ "$verified" != "$current" ]; then
+      fail "the last verification for $network covered bridge '${verified:-none}', but its current bridge is $current"
+    fi
+  done
 fi
 
 if [ "$failed" -ne 0 ]; then

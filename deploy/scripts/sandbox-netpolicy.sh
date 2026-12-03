@@ -38,8 +38,12 @@
 # can't be read the chain is left as it is.
 #
 # Usage:
-#   sandbox-netpolicy.sh sync  [network...]   one-shot reconcile
-#   sandbox-netpolicy.sh watch [network...]   reconcile on every network
+#   sandbox-netpolicy.sh sync  [network...]   one-shot allow-list reconcile
+#   sandbox-netpolicy.sh check [network...]   sync, then verify the live
+#                                              isolation rules (repairing drift
+#                                              by re-running sandbox-firewall.sh)
+#                                              and record the heartbeat
+#   sandbox-netpolicy.sh watch [network...]   `check` on every network
 #                                              connect/disconnect event and at
 #                                              least every RESYNC_SECONDS
 #   sandbox-netpolicy.sh render <network>      print the chain (debugging)
@@ -53,6 +57,7 @@ set -euo pipefail
 
 RESYNC_SECONDS="${RESYNC_SECONDS:-30}"
 STATE_DIR="${NETPOLICY_STATE_DIR:-/run/143}"
+FIREWALL_SCRIPT="${FIREWALL_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sandbox-firewall.sh}"
 DEFAULT_NETWORKS=(143-sandbox 143-sandbox-static-egress)
 
 # Label keys. Keep in sync with internal/services/agent/providers/docker.go
@@ -243,9 +248,47 @@ sync_all() {
   for network in "$@"; do
     sync_network "$network" || failed=1
   done
+  return "$failed"
+}
+
+# verify_network NETWORK: print the verified bridge interface, or fail.
+verify_network() {
+  local out
+  out="$("$FIREWALL_SCRIPT" --verify "$1" 2>&1)" || {
+    printf '%s\n' "$out" >&2
+    return 1
+  }
+  printf '%s\n' "$out" | sed -n 's/^Verified sandbox isolation ([^,]*, \([^)]*\))\.$/\1/p' | tail -1
+}
+
+# check_all NETWORK...: sync the allow-lists, then confirm the live isolation
+# rules for every network. Drift (for example a stale firewall snapshot
+# restored over the rules) is repaired by re-running sandbox-firewall.sh. The
+# heartbeat, which check-sandbox-isolation.sh trusts, is written only when
+# every network verifies, and records each network's verified bridge.
+check_all() {
+  local network bridge failed=0 heartbeat=""
+  sync_all "$@" || failed=1
+  for network in "$@"; do
+    if ! docker network inspect "$network" >/dev/null 2>&1; then
+      log "network $network does not exist; isolation not verified"
+      failed=1
+      continue
+    fi
+    if ! bridge="$(verify_network "$network")" || [ -z "$bridge" ]; then
+      log "isolation for $network did not verify; re-applying sandbox-firewall.sh"
+      if ! "$FIREWALL_SCRIPT" "$network" >/dev/null || ! bridge="$(verify_network "$network")" || [ -z "$bridge" ]; then
+        log "isolation for $network is not enforced and could not be repaired"
+        failed=1
+        continue
+      fi
+    fi
+    heartbeat+="$network $bridge"$'\n'
+  done
   if [ "$failed" -eq 0 ]; then
     mkdir -p "$STATE_DIR"
-    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STATE_DIR/sandbox-netpolicy.last-sync"
+    printf '%s' "$heartbeat" > "$STATE_DIR/sandbox-netpolicy.last-sync.tmp"
+    mv -f "$STATE_DIR/sandbox-netpolicy.last-sync.tmp" "$STATE_DIR/sandbox-netpolicy.last-sync"
   fi
   return "$failed"
 }
@@ -259,7 +302,7 @@ watch_networks() {
 
   # Subscribe before the first sync so no event between the two is missed.
   exec 3< <(docker events "${filters[@]}" --format '{{.Action}}')
-  sync_all "$@" || log "initial sync failed; retrying"
+  check_all "$@" || log "initial check failed; retrying"
   while :; do
     if read -r -t "$RESYNC_SECONDS" -u 3 _; then
       # Coalesce a burst of events (a container start connects several
@@ -277,7 +320,7 @@ watch_networks() {
         exit 1
       fi
     fi
-    sync_all "$@" || log "sync failed; retrying"
+    check_all "$@" || log "check failed; retrying"
   done
 }
 
@@ -292,6 +335,9 @@ main() {
     sync)
       sync_all "${networks[@]}"
       ;;
+    check)
+      check_all "${networks[@]}"
+      ;;
     watch)
       watch_networks "${networks[@]}"
       ;;
@@ -299,7 +345,7 @@ main() {
       render_chain "${networks[0]}"
       ;;
     *)
-      echo "Usage: $0 {sync|watch|render} [network...]" >&2
+      echo "Usage: $0 {sync|check|watch|render} [network...]" >&2
       exit 64
       ;;
   esac

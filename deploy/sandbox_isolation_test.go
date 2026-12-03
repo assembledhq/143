@@ -735,7 +735,11 @@ esac
 		for _, network := range []string{sandboxNet, staticEgressNet} {
 			f.write(filepath.Join("etc", "143", "sandbox-firewall", network+".env"), "SUBNET=x\n")
 		}
-		f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), "now\n")
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, nil)
+		f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "1\n")
+		f.write(filepath.Join("proc-bridge", "bridge-nf-call-ip6tables"), "1\n")
+		f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), sandboxNet+" br-aaaaaaaaaaaa\n"+staticEgressNet+" br-bbbbbbbbbbbb\n")
 		return f
 	}
 
@@ -753,12 +757,21 @@ esac
 		"bridge never isolated": {mutate: func(t *testing.T, f *sandboxNetFixture) {
 			require.NoError(t, os.Remove(filepath.Join(f.root, "etc", "143", "sandbox-firewall", staticEgressNet+".env")), "test should drop one bridge's state")
 		}, want: "no verified sandbox-firewall.sh run for " + staticEgressNet},
+		"bridged traffic bypasses iptables": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "0\n")
+		}, want: "net.bridge.bridge-nf-call-iptables is not 1"},
+		"verified bridge is not the current one": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), sandboxNet+" br-aaaaaaaaaaaa\n"+staticEgressNet+" br-000000000000\n")
+		}, want: "covered bridge 'br-000000000000', but its current bridge is br-bbbbbbbbbbbb"},
+		"bridge never verified by the watcher": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), sandboxNet+" br-aaaaaaaaaaaa\n")
+		}, want: "covered bridge 'none'"},
 		"boot unit not enabled": {env: []string{"FAKE_BOOT_ENABLED=0"}, want: "143-sandbox-isolation-boot.service is not enabled"},
 		"watcher not running":   {env: []string{"FAKE_NETPOLICY_ACTIVE=0"}, want: "143-sandbox-netpolicy.service is not active"},
 		"watcher not syncing": {mutate: func(t *testing.T, f *sandboxNetFixture) {
 			old := time.Now().Add(-10 * time.Minute)
 			require.NoError(t, os.Chtimes(filepath.Join(f.root, "run", "sandbox-netpolicy.last-sync"), old, old), "test should age the last sync")
-		}, want: "has not synced"},
+		}, want: "has not verified the live isolation rules"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -786,6 +799,142 @@ esac
 	info, err := os.Stat("scripts/check-sandbox-isolation.sh")
 	require.NoError(t, err, "check-sandbox-isolation.sh should exist")
 	require.NotZero(t, info.Mode()&0o111, "check-sandbox-isolation.sh should be executable in git")
+}
+
+// TestSandboxFirewallVerifyDetectsDrift checks the read-only --verify mode
+// against tampering the watcher must catch, e.g. a stale firewall snapshot
+// restored over the rules after host preparation.
+func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
+	t.Parallel()
+
+	apply := func(t *testing.T) *sandboxNetFixture {
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, nil)
+		for _, network := range []string{sandboxNet, staticEgressNet} {
+			out, err := f.run("sandbox-firewall.sh", nil, network)
+			require.NoError(t, err, "apply should succeed for %s: %s", network, out)
+		}
+		return f
+	}
+	prepend := func(t *testing.T, f *sandboxNetFixture, family, chain, rule string) {
+		f.setChain(family, chain, append([]string{rule}, f.chain(family, chain)...)...)
+	}
+
+	t.Run("clean", func(t *testing.T) {
+		t.Parallel()
+		f := apply(t)
+		out, err := f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+		require.NoError(t, err, "freshly applied rules should verify: %s", out)
+		require.Contains(t, out, "Verified sandbox isolation (143-sandbox, br-aaaaaaaaaaaa).", "verify should name the bridge it checked")
+		f.setChain("v4", "FORWARD", "-j ts-forward", "-j DOCKER-USER")
+		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+		require.NoError(t, err, "an unrelated chain ahead of DOCKER-USER (tailscale) should not fail verification: %s", out)
+	})
+
+	sandboxChain := sandboxChainBase(t, sandboxNet)
+	for name, tc := range map[string]struct {
+		tamper func(t *testing.T, f *sandboxNetFixture)
+		want   string
+	}{
+		"restored blanket RETURN ahead of isolation": {func(t *testing.T, f *sandboxNetFixture) {
+			prepend(t, f, "v4", "DOCKER-USER", "-s 172.30.0.0/24 -d 172.30.0.0/24 -j RETURN")
+		}, "DOCKER-USER can accept 143-sandbox traffic before its isolation rules"},
+		"Docker forwarding ahead of DOCKER-USER": {func(t *testing.T, f *sandboxNetFixture) {
+			prepend(t, f, "v4", "FORWARD", "-j DOCKER-FORWARD")
+		}, "FORWARD can accept traffic before DOCKER-USER"},
+		"FORWARD hook removed": {func(t *testing.T, f *sandboxNetFixture) {
+			f.setChain("v4", "FORWARD")
+		}, "FORWARD does not jump to DOCKER-USER"},
+		"isolation chain flushed": {func(t *testing.T, f *sandboxNetFixture) {
+			f.setChain("v4", sandboxChain)
+		}, "isolation chain " + sandboxChain + " for 143-sandbox differs"},
+		"DOCKER-USER jump removed": {func(t *testing.T, f *sandboxNetFixture) {
+			f.setChain("v4", "DOCKER-USER", expectedDockerUserRules(staticEgressNet, "172.31.0.0/24", "br-bbbbbbbbbbbb", sandboxChainBase(t, staticEgressNet))...)
+		}, "DOCKER-USER rules for 143-sandbox differ"},
+		"IPv6 drop removed": {func(t *testing.T, f *sandboxNetFixture) {
+			f.setChain("v6", "FORWARD", "-i br-bbbbbbbbbbbb -o br-bbbbbbbbbbbb -m comment --comment 143-sandbox-egress-143-sandbox-static-egress -j DROP")
+		}, "IPv6 drop for br-aaaaaaaaaaaa is missing"},
+		"IPv6 accept ahead of the drop": {func(t *testing.T, f *sandboxNetFixture) {
+			prepend(t, f, "v6", "FORWARD", "-j ACCEPT")
+		}, "IPv6 FORWARD can accept traffic before the br-aaaaaaaaaaaa drop"},
+		"bridge netfilter off": {func(t *testing.T, f *sandboxNetFixture) {
+			f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "0\n")
+		}, "net.bridge.bridge-nf-call-iptables is not 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := apply(t)
+			tc.tamper(t, f)
+			out, err := f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+			require.Error(t, err, "verify must fail: %s", name)
+			require.Contains(t, out, tc.want, "verify should explain the drift")
+		})
+	}
+}
+
+// TestSandboxNetpolicyCheckRepairsAndRecordsVerifiedBridges covers the
+// watcher cycle: drift is repaired by re-running the firewall, and the
+// heartbeat is written only when every bridge verifies.
+func TestSandboxNetpolicyCheckRepairsAndRecordsVerifiedBridges(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T) *sandboxNetFixture {
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, nil)
+		for _, network := range []string{sandboxNet, staticEgressNet} {
+			out, err := f.run("sandbox-firewall.sh", nil, network)
+			require.NoError(t, err, "apply should succeed for %s: %s", network, out)
+		}
+		return f
+	}
+	heartbeat := func(f *sandboxNetFixture) string {
+		data, err := os.ReadFile(filepath.Join(f.root, "run", "sandbox-netpolicy.last-sync"))
+		if os.IsNotExist(err) {
+			return ""
+		}
+		require.NoError(t, err, "test should read the heartbeat")
+		return string(data)
+	}
+
+	t.Run("repairs drift", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		// A stale snapshot restored over the rules: the blanket RETURN is back
+		// on top and the isolation chain is empty.
+		restored := "-s 172.30.0.0/24 -d 172.30.0.0/24 -j RETURN"
+		f.setChain("v4", "DOCKER-USER", append([]string{restored}, f.chain("v4", "DOCKER-USER")...)...)
+		f.setChain("v4", sandboxChainBase(t, sandboxNet))
+		out, err := f.run("sandbox-netpolicy.sh", nil, "check", sandboxNet, staticEgressNet)
+		require.NoError(t, err, "check should repair drift by re-applying the firewall: %s", out)
+		require.Contains(t, out, "re-applying sandbox-firewall.sh", "check should say it repaired drift")
+		require.Equal(t, sandboxNet+" br-aaaaaaaaaaaa\n"+staticEgressNet+" br-bbbbbbbbbbbb\n", heartbeat(f), "heartbeat should record each verified bridge")
+		require.Equal(t, expectedIsolationChain(sandboxNet, "172.30.0.2", sandboxChainBase(t, sandboxNet)+"-A"), f.chain("v4", sandboxChainBase(t, sandboxNet)), "the flushed isolation chain should be rebuilt")
+		userRules := f.chain("v4", "DOCKER-USER")
+		restoredAt, ourJumpAt := -1, -1
+		for i, rule := range userRules {
+			switch {
+			case rule == restored:
+				restoredAt = i
+			case strings.HasSuffix(rule, "-j "+sandboxChainBase(t, sandboxNet)):
+				ourJumpAt = i
+			}
+		}
+		require.Less(t, ourJumpAt, restoredAt, "after repair the isolation jump must come before the restored RETURN")
+		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+		require.NoError(t, err, "repaired rules should verify: %s", out)
+	})
+
+	t.Run("unrepairable", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.setChain("v4", "FORWARD")
+		out, err := f.run("sandbox-netpolicy.sh", []string{"FAKE_FORWARD_BROKEN=1"}, "check", sandboxNet, staticEgressNet)
+		require.Error(t, err, "check must fail when isolation can't be enforced: %s", out)
+		require.Contains(t, out, "could not be repaired", "check should say isolation is not enforced")
+		require.Empty(t, heartbeat(f), "no heartbeat when a bridge can't be verified")
+	})
 }
 
 func TestSandboxIsolationChainNamesAgree(t *testing.T) {

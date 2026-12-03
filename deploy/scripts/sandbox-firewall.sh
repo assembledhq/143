@@ -73,14 +73,23 @@
 # worker or any sandbox can start, whether or not netfilter-persistent
 # restored anything. The allow-list stays empty until sandbox-netpolicy.sh
 # rebuilds it from live containers.
+#
+# --verify: read-only. Exit 0 only if the live rules for the network's current
+# bridge are exactly what this script installs and nothing ahead of them can
+# accept the traffic first: FORWARD reaches DOCKER-USER, this network's
+# DOCKER-USER rules and isolation chain match, the IPv6 drop is in place, and
+# bridged traffic goes through iptables/ip6tables. sandbox-netpolicy.sh runs
+# it every cycle, repairs drift by re-running this script, and only then
+# records the heartbeat that check-sandbox-isolation.sh trusts.
 
 set -euo pipefail
 
 BOOT=0
-if [ "${1:-}" = "--boot" ]; then
-  BOOT=1
-  shift
-fi
+VERIFY=0
+case "${1:-}" in
+  --boot) BOOT=1; shift ;;
+  --verify) VERIFY=1; shift ;;
+esac
 NETWORK="${1:-143-sandbox}"
 NETWORK_TAG="${NETWORK//[^A-Za-z0-9_.-]/-}"
 COMMENT_TAG="143-sandbox-egress-${NETWORK_TAG}"
@@ -108,7 +117,11 @@ sandbox_chain_base() {
 ISOLATION_CHAIN="$(sandbox_chain_base "$NETWORK")"
 ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
 
-REQUIRED_BINS=(iptables iptables-restore ip6tables modprobe sysctl)
+if [ "$VERIFY" -eq 1 ]; then
+  REQUIRED_BINS=(iptables ip6tables docker)
+else
+  REQUIRED_BINS=(iptables iptables-restore ip6tables modprobe sysctl)
+fi
 if [ "$BOOT" -eq 0 ]; then
   REQUIRED_BINS+=(docker)
 fi
@@ -139,7 +152,7 @@ if [ "$BOOT" -eq 1 ]; then
     exit 1
   fi
 else
-  if [ ! -x "$NETPOLICY_SCRIPT" ]; then
+  if [ "$VERIFY" -eq 0 ] && [ ! -x "$NETPOLICY_SCRIPT" ]; then
     echo "ERROR: $NETPOLICY_SCRIPT is missing or not executable; it must populate the bridge allow-list before isolation is enabled." >&2
     exit 1
   fi
@@ -206,6 +219,115 @@ rules_with_tag() {
   }'
 }
 
+# The rules this script owns, as `iptables -S` prints them (without the
+# leading "-A CHAIN "). Apply mode installs exactly these; verify mode
+# compares the live chains against them.
+isolation_rules() {
+  echo "-d $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-d $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-s $DNS_IP/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-s $DNS_IP/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-m comment --comment $COMMENT_TAG -j $ALLOW_CHAIN"
+  echo "-m comment --comment $COMMENT_TAG -j DROP"
+}
+# In order: the same-bridge jump first, then the egress drops.
+docker_user_rules() {
+  local dest
+  echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
+  for dest in "${BLOCKED_DESTS[@]}"; do
+    echo "-s $SUBNET -d $dest -m comment --comment $COMMENT_TAG -j DROP"
+  done
+}
+ipv6_rule() {
+  echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j DROP"
+}
+
+# rule_bodies CHAIN: the chain's rules from `iptables -S` style input on stdin,
+# without the "-A CHAIN " prefix.
+rule_bodies() {
+  awk -v prefix="-A $1 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }'
+}
+
+# first_permissive_before CHAIN TARGET_LINE [strict]: print the first rule in
+# CHAIN (stdin, `-S` output) before TARGET_LINE that could let traffic through
+# ahead of it. Always flagged: ACCEPT, RETURN and jumps to Docker's own chains
+# (DOCKER-FORWARD and friends accept same-bridge traffic); DROPs, the
+# DOCKER-USER jump and other sandbox bridges' isolation chains are fine. In
+# strict mode (DOCKER-USER) any other jump is flagged too; in FORWARD, jumps to
+# unrelated chains (e.g. tailscale's ts-forward) are left alone. Prints nothing
+# if there is no such rule or TARGET_LINE is absent.
+first_permissive_before() {
+  awk -v prefix="-A $1 " -v target="$2" -v strict="${3:-}" '
+    index($0, prefix) != 1 { next }
+    { body = substr($0, length(prefix) + 1) }
+    body == target { exit }
+    {
+      n = split(body, w, " "); jump = ""
+      for (i = 1; i < n; i++) if (w[i] == "-j" || w[i] == "-g") jump = w[i + 1]
+      if (jump == "DROP" || jump == "DOCKER-USER" || jump ~ /^143SBX-[0-9]+$/) next
+      if (jump == "ACCEPT" || jump == "RETURN" || jump ~ /^DOCKER/ || strict != "") { print body; exit }
+    }
+  '
+}
+
+verify_isolation() {
+  local ok=0 key live expected first last_rule
+  for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
+    if [ "$(cat "$BR_NETFILTER_SYSCTL_DIR/$key" 2>/dev/null || true)" != "1" ]; then
+      echo "VERIFY: net.bridge.$key is not 1" >&2
+      ok=1
+    fi
+  done
+  live="$(iptables -S FORWARD 2>/dev/null || true)"
+  if ! printf '%s\n' "$live" | rule_bodies FORWARD | grep -Fxq -- "-j DOCKER-USER"; then
+    echo "VERIFY: FORWARD does not jump to DOCKER-USER" >&2
+    ok=1
+  else
+    first="$(printf '%s\n' "$live" | first_permissive_before FORWARD "-j DOCKER-USER")"
+    if [ -n "$first" ]; then
+      echo "VERIFY: FORWARD can accept traffic before DOCKER-USER: $first" >&2
+      ok=1
+    fi
+  fi
+  live="$(iptables -S DOCKER-USER 2>/dev/null || true)"
+  expected="$(docker_user_rules)"
+  if [ "$(printf '%s\n' "$live" | rules_with_tag "$COMMENT_TAG" | rule_bodies DOCKER-USER)" != "$expected" ]; then
+    echo "VERIFY: DOCKER-USER rules for $NETWORK differ from what sandbox-firewall.sh installs" >&2
+    ok=1
+  else
+    last_rule="$(printf '%s\n' "$expected" | tail -1)"
+    first="$(printf '%s\n' "$live" | first_permissive_before DOCKER-USER "$last_rule" strict)"
+    if [ -n "$first" ]; then
+      echo "VERIFY: DOCKER-USER can accept $NETWORK traffic before its isolation rules: $first" >&2
+      ok=1
+    fi
+  fi
+  if [ "$(iptables -S "$ISOLATION_CHAIN" 2>/dev/null | rule_bodies "$ISOLATION_CHAIN")" != "$(isolation_rules)" ]; then
+    echo "VERIFY: isolation chain $ISOLATION_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs" >&2
+    ok=1
+  fi
+  live="$(ip6tables -S FORWARD 2>/dev/null || true)"
+  if [ "$(printf '%s\n' "$live" | rules_with_tag "$COMMENT_TAG" | rule_bodies FORWARD)" != "$(ipv6_rule)" ]; then
+    echo "VERIFY: IPv6 drop for $BRIDGE_IF is missing or duplicated" >&2
+    ok=1
+  else
+    first="$(printf '%s\n' "$live" | first_permissive_before FORWARD "$(ipv6_rule)")"
+    if [ -n "$first" ]; then
+      echo "VERIFY: IPv6 FORWARD can accept traffic before the $BRIDGE_IF drop: $first" >&2
+      ok=1
+    fi
+  fi
+  return "$ok"
+}
+
+if [ "$VERIFY" -eq 1 ]; then
+  if verify_isolation; then
+    echo "Verified sandbox isolation ($NETWORK, $BRIDGE_IF)."
+    exit 0
+  fi
+  exit 1
+fi
+
 # DOCKER-USER is hooked into FORWARD by Docker when it starts. Create the
 # chain and the hook ourselves too: at boot Docker hasn't started yet, and a
 # chain nothing jumps to would let this script report isolation that no packet
@@ -237,8 +359,8 @@ while IFS= read -r rule; do
   read -r -a rule_args <<< "${rule/#-A /-D }"
   ip6tables "${rule_args[@]}"
 done <<< "$OLD_IP6_RULES"
-ip6tables -I FORWARD 1 -i "$BRIDGE_IF" -o "$BRIDGE_IF" \
-  -m comment --comment "$COMMENT_TAG" -j DROP
+read -r -a ipv6_args <<< "$(ipv6_rule)"
+ip6tables -I FORWARD 1 "${ipv6_args[@]}"
 
 # Snapshot this network's existing DOCKER-USER rules before starting the
 # transaction (iptables-restore may hold the xtables lock while it reads).
@@ -259,25 +381,19 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
     echo ":$ALLOW_CHAIN - [0:0]"
   fi
   echo ":$ISOLATION_CHAIN - [0:0]"
-  echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
-  echo "-A $ISOLATION_CHAIN -d $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
-  echo "-A $ISOLATION_CHAIN -s $DNS_IP/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
-  echo "-A $ISOLATION_CHAIN -s $DNS_IP/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
-  echo "-A $ISOLATION_CHAIN -m comment --comment $COMMENT_TAG -j $ALLOW_CHAIN"
-  echo "-A $ISOLATION_CHAIN -m comment --comment $COMMENT_TAG -j DROP"
+  isolation_rules | sed "s/^/-A $ISOLATION_CHAIN /"
   if [ -n "$OLD_DOCKER_USER_RULES" ]; then
     printf '%s\n' "$OLD_DOCKER_USER_RULES" | sed 's/^-A /-D /'
   fi
-  echo "-I DOCKER-USER 1 -i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
-  position=2
-  for dest in "${BLOCKED_DESTS[@]}"; do
-    echo "-I DOCKER-USER $position -s $SUBNET -d $dest -m comment --comment $COMMENT_TAG -j DROP"
+  position=1
+  while IFS= read -r rule; do
+    echo "-I DOCKER-USER $position $rule"
     position=$((position + 1))
-  done
+  done < <(docker_user_rules)
   echo "COMMIT"
 } | iptables-restore --noflush
 
-# Verify the policy is reachable from the forwarding path, not just present.
+# Fail fast if FORWARD can't reach the isolation chain at all.
 if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
   || ! iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG" | grep -q -- "-j $ISOLATION_CHAIN\$"; then
   echo "ERROR: FORWARD does not reach the $NETWORK isolation chain; isolation is not enforced." >&2
@@ -295,6 +411,11 @@ for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
     exit 1
   fi
 done
+# Full read-only check of the result before recording it as good.
+if ! verify_isolation; then
+  echo "ERROR: $NETWORK isolation did not verify after applying it." >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$MODULES_LOAD_FILE")" "$(dirname "$SYSCTL_FILE")"
 printf 'br_netfilter\n' > "$MODULES_LOAD_FILE"
 cat > "$SYSCTL_FILE" <<'SYSCTL'
