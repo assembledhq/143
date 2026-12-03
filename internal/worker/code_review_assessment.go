@@ -332,11 +332,23 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				}
 				return result, true, nil
 			}
-			fresh, freshnessErr := captureFreshFullAssessment(lockCtx, services, job, current)
-			if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
-				freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
+			finalRepair := stringPtrValue(current.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair
+			var freshnessErr error
+			if hasAssessmentFormalApprovalNotAttempted(current) {
+				// Revoked policy is sufficient for guarded rollback. Do not
+				// let another evidence fetch consume the final recovery attempt.
+				freshnessErr = db.RunWithCodeReviewPublicationPolicyFence(lockCtx, lockDB, job.OrgID, job.RepositoryID, func(fence db.DBTX) error {
+					return verifyCodeReviewPublicationPolicy(lockCtx, fence, job.OrgID, job.RepositoryID, current.PolicyID, request.Decision)
+				})
 			}
-			if freshnessErr == nil {
+			if freshnessErr == nil && !finalRepair {
+				var fresh codereviewsvc.AssessmentInputCaptureResult
+				fresh, freshnessErr = captureFreshFullAssessment(lockCtx, services, job, current)
+				if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
+					freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
+				}
+			}
+			if freshnessErr == nil && !finalRepair {
 				var result codereviewsvc.SubmitReviewResult
 				attemptStartedReserved := false
 				err := db.RunWithCodeReviewPublicationPolicyFence(lockCtx, lockDB, job.OrgID, job.RepositoryID, func(fence db.DBTX) error {
@@ -365,36 +377,39 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 						attemptStartedReserved = true
 					}
 					var submitErr error
-					result, submitErr = services.CodeReviews.SubmitReview(lockCtx, request)
+					result, submitErr = submitAssessmentPublication(lockCtx, stores, services, current, request, attemptStartedReserved)
 					return submitErr
 				})
 				if err != nil {
-					return result, false, reconcileRejectedCodeReviewPublication(lockCtx, stores, current, attemptStartedReserved, err)
+					return result, false, err
 				}
 				if freshnessErr == nil {
-					return result, false, err
+					return result, false, nil
 				}
 			}
 			err = freshnessErr
-			if !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
+			if err != nil && !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
 				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
 			if current.PublicationState == models.CodeReviewPublicationNotStarted || current.PublicationState == models.CodeReviewPublicationReserved {
 				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
-			reconciler, ok := services.CodeReviews.(interface {
-				ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-			})
-			if !ok {
-				return codereviewsvc.SubmitReviewResult{}, false, errors.New("uncertain full assessment requires read-only publication reconciliation")
-			}
-			result, found, reconcileErr := reconciler.ReconcileAssessmentPublication(lockCtx, request)
+			allowRepair := errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)
+			result, found, restored, reconcileErr := reconcileAssessmentPublication(lockCtx, stores, services, current, request, allowRepair)
 			if reconcileErr != nil {
 				return codereviewsvc.SubmitReviewResult{}, false, reconcileErr
 			}
+			if restored {
+				return codereviewsvc.SubmitReviewResult{}, false, err
+			}
 			if !found {
-				if noteErr := stores.CodeReviewAssessments.NoteUncertainPublication(lockCtx, current.OrgID, current.ID, current.Generation, current.InputDigest, "review marker not found; pending reconciliation"); noteErr != nil {
-					return codereviewsvc.SubmitReviewResult{}, false, noteErr
+				if !hasAssessmentFormalApprovalNotAttempted(current) {
+					if noteErr := stores.CodeReviewAssessments.NoteUncertainPublication(lockCtx, current.OrgID, current.ID, current.Generation, current.InputDigest, "review marker not found; pending reconciliation"); noteErr != nil {
+						return codereviewsvc.SubmitReviewResult{}, false, noteErr
+					}
+				}
+				if finalRepair {
+					return codereviewsvc.SubmitReviewResult{}, false, errCodeReviewPublicationPaused
 				}
 				return codereviewsvc.SubmitReviewResult{}, false, errors.New("full assessment publication uncertain: review marker not found; pending reconciliation")
 			}

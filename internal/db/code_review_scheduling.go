@@ -277,9 +277,12 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
 	 WHERE status='publishing' AND publication_state='uncertain' AND result_origin IS NOT NULL
 	 AND created_at <= now()-make_interval(secs => $2)
 	 AND COALESCE(failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
+	 AND failure_detail IS DISTINCT FROM $3
 	 ORDER BY created_at,id LIMIT 100) expired
 	 WHERE a.org_id=expired.org_id AND a.id=expired.id
-	 AND a.status='publishing' AND a.publication_state='uncertain'`, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds())
+	 AND a.status='publishing' AND a.publication_state='uncertain'
+	 AND COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
+	 AND a.failure_detail IS DISTINCT FROM $3`, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted)
 	if err != nil {
 		return err
 	}

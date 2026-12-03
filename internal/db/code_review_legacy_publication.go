@@ -36,19 +36,20 @@ func (s *CodeReviewStore) LockLegacyCodeReviewPublicationJob(ctx context.Context
 	`, orgID, jobID, token, sessionID, outputKey).Scan(&id)
 }
 
-// SetLegacyCodeReviewPublicationNoWriteProof records whether the staged output
-// has affirmative evidence that no provider mutation was attempted.
-func (s *CodeReviewStore) SetLegacyCodeReviewPublicationNoWriteProof(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string, noWrite bool) error {
+// SetLegacyCodeReviewPublicationSendProof records affirmative evidence about
+// provider write boundaries before the next attempt can change them.
+func (s *CodeReviewStore) SetLegacyCodeReviewPublicationSendProof(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string, noWrite, noFormalApproval bool) error {
 	var id uuid.UUID
 	return s.db.QueryRow(ctx, `
 		UPDATE jobs
-		SET payload = jsonb_set(payload, '{legacy_publication,no_write_attempted}', to_jsonb($6::boolean))
+		SET payload = jsonb_set(jsonb_set(payload, '{legacy_publication,no_write_attempted}', to_jsonb($6::boolean)),
+		                        '{legacy_publication,formal_approval_not_attempted}', to_jsonb($7::boolean))
 		WHERE org_id=$1 AND id=$2 AND lock_token=$3 AND status='running' AND job_type='run_code_review'
 		  AND lease_expires_at > clock_timestamp()
 		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
 		  AND payload ? 'legacy_publication'
 		RETURNING id
-	`, orgID, jobID, token, sessionID, outputKey, noWrite).Scan(&id)
+	`, orgID, jobID, token, sessionID, outputKey, noWrite, noFormalApproval).Scan(&id)
 }
 
 // CompleteHistoricalCodeReview records a verified provider receipt from before

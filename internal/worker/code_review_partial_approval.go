@@ -1,0 +1,108 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/assembledhq/143/internal/db"
+	"github.com/assembledhq/143/internal/models"
+	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+)
+
+// submitAssessmentPublication runs while the PR and worker lease are locked.
+// Receipt uncertainty must be marked by the caller before invoking it.
+func submitAssessmentPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, attemptStartedReserved bool) (codereviewsvc.SubmitReviewResult, error) {
+	store := stores.CodeReviewAssessments
+	if stringPtrValue(assessment.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair {
+		return codereviewsvc.SubmitReviewResult{}, errCodeReviewPublicationPaused
+	}
+	hadProof := hasAssessmentFormalApprovalNotAttempted(assessment)
+	if hadProof {
+		// Invalidate the earlier proof before a new attempt can reach the
+		// provider. A later pre-POST error can establish it again.
+		if err := store.NoteUncertainPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest, "retrying rolling summary publication"); err != nil {
+			return codereviewsvc.SubmitReviewResult{}, err
+		}
+	}
+	result, err := services.CodeReviews.SubmitReview(ctx, request)
+	if (attemptStartedReserved || hadProof) && request.ExistingReviewID != 0 && request.Decision == codereviewsvc.SubmitReviewDecisionApproved &&
+		(errors.Is(err, codereviewsvc.ErrReviewFormalApprovalNotAttempted) || hadProof && errors.Is(err, codereviewsvc.ErrReviewPublicationNotAttempted)) {
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if noteErr := store.NoteUncertainPublication(recoveryCtx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest, db.CodeReviewPublicationFormalApprovalNotAttempted); noteErr != nil {
+			err = errors.Join(err, fmt.Errorf("record rolling approval send boundary: %w", noteErr))
+		}
+	}
+	return result, reconcileRejectedCodeReviewPublication(ctx, stores, assessment, attemptStartedReserved, err)
+}
+
+func hasAssessmentFormalApprovalNotAttempted(assessment models.CodeReviewAssessment) bool {
+	detail := stringPtrValue(assessment.FailureDetail)
+	return assessment.PublicationState == models.CodeReviewPublicationUncertain &&
+		(detail == db.CodeReviewPublicationFormalApprovalNotAttempted || detail == db.CodeReviewPublicationFormalApprovalFinalRepair)
+}
+
+// Reconcile exact receipts after publication eligibility changes. Restoring the
+// summary may only clear uncertainty when no formal approval POST was attempted.
+func reconcileAssessmentPublication(ctx context.Context, stores *Stores, services *Services, assessment models.CodeReviewAssessment, request codereviewsvc.SubmitReviewRequest, allowRepair bool) (result codereviewsvc.SubmitReviewResult, found, restored bool, err error) {
+	if allowRepair && hasAssessmentFormalApprovalNotAttempted(assessment) && request.ExistingReviewID != 0 &&
+		request.Decision == codereviewsvc.SubmitReviewDecisionApproved && assessment.PreviousPublishedAssessmentID != nil {
+		repairer, ok := services.CodeReviews.(interface {
+			RepairIncompleteApprovalPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+		})
+		if ok {
+			request.PreviousPublishedBody, err = previousAssessmentPublicationBody(ctx, stores, assessment, request)
+			if err != nil {
+				return result, false, false, err
+			}
+			result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request)
+			if err != nil || found || !result.SummaryRestored {
+				return result, found, false, err
+			}
+			err = stores.CodeReviewAssessments.RestoreRepairedApprovalPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+			return result, false, err == nil, err
+		}
+	}
+	reconciler, ok := services.CodeReviews.(interface {
+		ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	})
+	if !ok {
+		return result, false, false, errors.New("assessment publication reconciliation unavailable")
+	}
+	result, found, err = reconciler.ReconcileAssessmentPublication(ctx, request)
+	return result, found, false, err
+}
+
+// Full reviews save the published text with their GitHub receipt. Evidence-only
+// assessments save the staged text. Rebuild their visible history using the same
+// immutable predecessor that the publisher used when it rendered that summary.
+func previousAssessmentPublicationBody(ctx context.Context, stores *Stores, current models.CodeReviewAssessment, req codereviewsvc.SubmitReviewRequest) (string, error) {
+	previous, err := stores.CodeReviewAssessments.GetByID(ctx, current.OrgID, *current.PreviousPublishedAssessmentID)
+	if err != nil {
+		return "", err
+	}
+	if previous.PublicationState != models.CodeReviewPublicationConfirmed || int64PtrValue(previous.GitHubReviewID) != req.ExistingReviewID || previous.PublicationKey != req.PreviousOutputKey {
+		return "", db.ErrCodeReviewAssessmentState
+	}
+	if previous.ReviewScope == models.CodeReviewScopeFull {
+		metadata, err := stores.CodeReviews.GetBySessionID(ctx, previous.OrgID, previous.SessionID)
+		if err != nil {
+			return "", err
+		}
+		if metadata.ID == previous.MetadataID && metadata.ReviewOutputKey == previous.PublicationKey && int64PtrValue(metadata.GitHubReviewID) == req.ExistingReviewID && stringPtrValue(metadata.FinalReviewBody) != "" {
+			return *metadata.FinalReviewBody, nil
+		}
+	}
+	if previous.PreviousPublishedAssessmentID == nil {
+		return stringPtrValue(previous.RenderedBody), nil
+	}
+	base, err := stores.CodeReviewAssessments.GetByID(ctx, previous.OrgID, *previous.PreviousPublishedAssessmentID)
+	if err != nil {
+		return "", err
+	}
+	render := codereviewsvc.SubmitReviewRequest{Body: stringPtrValue(previous.RenderedBody), ExistingReviewID: int64PtrValue(base.GitHubReviewID),
+		PreviousBody: stringPtrValue(base.RenderedBody), PreviousDecision: codeReviewSubmitDecisionPtr(base.Decision), PreviousDecidedAt: timePtrValue(base.CompletedAt)}
+	return render.VisibleBody(), nil
+}

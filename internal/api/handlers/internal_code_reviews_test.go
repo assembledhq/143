@@ -511,6 +511,7 @@ func TestInternalCodeReviewHandler_UpdatePolicyVersionConflict(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
 			AddRow(internalCodeReviewPolicyRow(fx.orgID, 3, "Current instructions", "Current approvals")...))
 	fx.mock.ExpectBegin()
+	fx.mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	fx.mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + fx.orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
@@ -544,6 +545,7 @@ func TestInternalCodeReviewHandler_UpdatePolicyMergesOntoActiveConfig(t *testing
 		WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
 			AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Old instructions", preservedApproval)...))
 	fx.mock.ExpectBegin()
+	fx.mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	fx.mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + fx.orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))

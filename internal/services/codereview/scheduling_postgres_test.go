@@ -114,6 +114,7 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 		run  func(*testing.T, *pgxpool.Pool, uuid.UUID, uuid.UUID, uuid.UUID, *schedulingSnapshotFixture)
 	}{
 		{"repository policy is selected at intake and dispatch", testRepositoryPolicySchedule},
+		{"policy change keeps new same-head review requests pending", testSchedulingJoinAfterPolicyChange},
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
@@ -525,6 +526,62 @@ func testRepositoryPolicySchedule(t *testing.T, pool *pgxpool.Pool, org, repo, p
 	pinned, err := store.GetPolicyByID(ctx, org, m.PolicyID)
 	require.NoError(t, err, "retrieve the immutable policy for the historical review")
 	require.Equal(t, "Inspect accessibility", pinned.Config().ReviewInstructions, "reset must preserve the admitted review's instructions")
+}
+
+func testSchedulingJoinAfterPolicyChange(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	service, claim, originalID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	original, err := store.MarkRunning(ctx, org, originalID)
+	require.NoError(t, err, "start the original session on the unchanged head")
+	requester := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
+	require.NoError(t, err, "create the dashboard requester")
+	earlier := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	joined, err := service.RequestScheduledReview(ctx, earlier)
+	require.NoError(t, err, "accept an equivalent request before the edit")
+	require.Equal(t, &originalID, joined.SessionID, "the earlier request belongs to the original policy session")
+
+	revised, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: 1},
+		Set:              map[string]json.RawMessage{"review_instructions": json.RawMessage(`"Check accessibility."`)},
+	}, nil, nil)
+	require.NoError(t, err, "commit an enabled repository revision before the original publication settles")
+	later := earlier
+	later.RequestID = uuid.New()
+	for range 2 {
+		queued, err := service.RequestScheduledReview(ctx, later)
+		require.NoError(t, err, "accept and replay a distinct same-head request after the edit")
+		require.Equal(t, models.CodeReviewRequestQueued, queued.Disposition, "the new request stays queued until a matching session exists")
+		require.Nil(t, queued.SessionID, "the superseded policy cannot satisfy the new request")
+	}
+	service.cfg.TeamSlugs = []string{"reviewers"}
+	delivery := ReviewRequestedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, GitHubRepo: "test/repo", GitHubPRNumber: snapshot.snapshot.Number,
+		HeadSHA: original.HeadSHA, BaseSHA: original.BaseSHA, RequestedTeam: "reviewers", DeliveryID: uuid.NewString()}
+	intake, err := service.HandleReviewRequested(ctx, delivery)
+	require.NoError(t, err, "hydrate a reviewer-picker delivery while the old policy session remains active")
+	require.Equal(t, ReviewRequestedResult{Processed: true, Deferred: true}, intake, "GitHub intake must keep both pending requests off the old session")
+
+	completeSchedulingTeamReview(t, pool, org, originalID)
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}), "dispatch the still-pending requests after the original controller drains")
+	next, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the replacement session")
+	require.NotEqual(t, originalID, next.SessionID, "new requests receive a distinct session on the same commit")
+	require.Equal(t, original.HeadSHA, next.HeadSHA, "new and old sessions cover the same commit")
+	require.Equal(t, revised.EffectivePolicyID, &next.PolicyID, "the new session pins the current repository policy")
+	completeSchedulingTeamReview(t, pool, org, next.SessionID)
+	replay, err := service.RequestScheduledReview(ctx, earlier)
+	require.NoError(t, err, "replay the earlier request after both reviews complete")
+	require.Equal(t, &originalID, replay.SessionID, "old completion retains the original request identity")
+	require.Equal(t, models.CodeReviewRequestReused, replay.Disposition, "the earlier joined request is satisfied by its original review")
+	replay, err = service.RequestScheduledReview(ctx, later)
+	require.NoError(t, err, "replay the later dashboard request after completion")
+	require.Equal(t, &next.SessionID, replay.SessionID, "the dashboard request resolves to the new session")
+	require.Equal(t, models.CodeReviewRequestReused, replay.Disposition, "current-policy review satisfies the later request")
+	intake, err = service.HandleReviewRequested(ctx, delivery)
+	require.NoError(t, err, "redeliver the same reviewer-picker request after completion")
+	require.Equal(t, ReviewRequestedResult{Processed: true, Reused: true, SessionID: next.SessionID}, intake, "the GitHub delivery retains its completed new-policy session")
 }
 
 type assessmentAdmissionNoCapture struct{}

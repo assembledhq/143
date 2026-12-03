@@ -134,6 +134,7 @@ func TestCodeReviewStore_SavePolicyVersionsInsertOnly(t *testing.T) {
 	defer mock.Close()
 
 	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
@@ -1452,6 +1453,7 @@ func TestCodeReviewStore_SavePolicyExpectingVersionConflict(t *testing.T) {
 	defer mock.Close()
 
 	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
@@ -1482,6 +1484,7 @@ func TestCodeReviewStore_SavePolicyExpectingVersionIncrementsFromCurrent(t *test
 	defer mock.Close()
 
 	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))

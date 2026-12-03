@@ -511,11 +511,11 @@
       ]
     },
     {
-      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.SetLegacyCodeReviewPublicationNoWriteProof:sql:1",
-      "source_sha256": "3a540c13c6c88e161af8fa6ea4b76ff028ab3a13c76e9f34c17b2261d1c9a903",
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.SetLegacyCodeReviewPublicationSendProof:sql:1",
+      "source_sha256": "bc0f2ea647c989bcb6847946e4715ef7b58788e7359ca1c24d13a374342bc570",
       "classification": "lease-owned",
       "action_0a": "Retain the exact active controller, live lease, tenant, session and output-key guards. Clear the proof before authorizing another provider attempt.",
-      "reason": "Only the owner of the staged send can record affirmative evidence that no provider mutation was attempted.",
+      "reason": "Only the owner of the staged send can record affirmative evidence that no provider mutation or no formal approval POST was attempted.",
       "evidence": [
         "internal/db/code_review_legacy_publication.go:43",
         "status = 'running'"

@@ -45,6 +45,10 @@ func pauseExpiredCodeReviewPublication(ctx context.Context, stores *Stores, asse
 	if time.Since(assessment.CreatedAt) < db.CodeReviewPublicationReconciliationWindow {
 		return false, nil
 	}
+	if stringPtrValue(assessment.FailureDetail) == db.CodeReviewPublicationFormalApprovalNotAttempted {
+		claimed, err := stores.CodeReviewAssessments.ClaimFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+		return !claimed, err
+	}
 	return stores.CodeReviewAssessments.PauseExpiredPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
 }
 
@@ -133,20 +137,19 @@ func confirmedFullAssessmentReceiptMatches(a models.CodeReviewAssessment, metada
 		(metadata.GitHubReviewID == nil || *metadata.GitHubReviewID == *a.GitHubReviewID)
 }
 
-// Called while holding the publication lock and job lease. Persist the known
-// rejection outside the lock transaction, which rolls back when we return the
-// original error. Terminal reconciliation can then retire this failed review.
+// Called while holding the publication lock and job lease. The lock transaction
+// rolls back on error, so persist an unsent outcome independently.
 func reconcileRejectedCodeReviewPublication(ctx context.Context, stores *Stores, assessment models.CodeReviewAssessment, attemptStartedReserved bool, submitErr error) error {
-	if !attemptStartedReserved || !errors.Is(submitErr, codereviewsvc.ErrReviewPublicationRejected) {
+	unsent := errors.Is(submitErr, codereviewsvc.ErrReviewPublicationRejected) || errors.Is(submitErr, codereviewsvc.ErrReviewPublicationNotAttempted)
+	if !attemptStartedReserved || !unsent {
 		return submitErr
 	}
-	// Once GitHub has rejected the send, preserve that fact even if shutdown or
-	// the publication deadline cancels the caller. Keep the independent write
-	// bounded while the publication callback still owns its lock and job lease.
+	// Preserve the result even if shutdown or the publication deadline cancels
+	// the caller. Bound the write while the callback still owns the lease.
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := stores.CodeReviewAssessments.RestoreRejectedPublication(recoveryCtx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest, submitErr.Error()); err != nil {
-		return errors.Join(submitErr, fmt.Errorf("record rejected review publication: %w", err))
+		return errors.Join(submitErr, fmt.Errorf("record unsent review publication: %w", err))
 	}
 	return submitErr
 }

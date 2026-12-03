@@ -100,6 +100,7 @@ type SubmitReviewRequest struct {
 	PreviousDecision          SubmitReviewDecision
 	PreviousDecidedAt         time.Time
 	PreviousBody              string
+	PreviousPublishedBody     string `json:"-"` // Previous visible summary, including provider-rendered history, for rollback.
 	Body                      string
 	Comments                  []SubmitReviewComment
 }
@@ -335,9 +336,8 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("get installation token: %w", err))
 	}
-	visibleReviewBody := strings.TrimSpace(req.Body)
+	visibleReviewBody := req.VisibleBody()
 	if req.ExistingReviewID > 0 {
-		visibleReviewBody = withCodeReviewHistory(visibleReviewBody, req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
 		reviewBody := withCodeReviewOutputMarker(visibleReviewBody, req.OutputKey)
 		result, err := s.updateExistingReview(ctx, token, owner, repo, req, reviewBody)
 		result.Body = visibleReviewBody
@@ -522,7 +522,13 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 
 	result, err := s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, reviewBody)
 	if err != nil {
-		return SubmitReviewResult{}, reviewPublicationRejection(err)
+		err = reviewPublicationRejection(err)
+		if req.Decision == SubmitReviewDecisionApproved {
+			// An ambiguous summary PUT may have landed, but it cannot have
+			// triggered the separate formal approval in this attempt.
+			err = fmt.Errorf("%w: %w", ErrReviewFormalApprovalNotAttempted, err)
+		}
+		return SubmitReviewResult{}, err
 	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		approval, approvalErr := s.ensureFormalApprovalReceipt(ctx, token, owner, repo, req)
@@ -551,7 +557,7 @@ func (s *GitHubSubmitter) ensureFormalApprovalReceipt(ctx context.Context, token
 	if strings.TrimSpace(req.OutputKey) != "" {
 		existing, found, err := s.findExistingReview(ctx, token, owner, repo, req, approvalOutputKey, 0)
 		if err != nil {
-			return SubmitReviewResult{}, err
+			return SubmitReviewResult{}, fmt.Errorf("%w: %w", ErrReviewFormalApprovalNotAttempted, err)
 		}
 		if found {
 			if !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || !strings.EqualFold(existing.ReviewState, "APPROVED") {
@@ -566,12 +572,12 @@ func (s *GitHubSubmitter) ensureFormalApprovalReceipt(ctx context.Context, token
 		"event":     githubReviewEvent(SubmitReviewDecisionApproved),
 	})
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("marshal formal approval payload: %w", err)
+		return SubmitReviewResult{}, fmt.Errorf("%w: marshal formal approval payload: %w", ErrReviewFormalApprovalNotAttempted, err)
 	}
 	reviewURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", s.baseURL, url.PathEscape(owner), url.PathEscape(repo), req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(githubtelemetry.WithJSONResponseObservation(ctx), http.MethodPost, reviewURL, bytes.NewReader(payload))
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("create formal approval request: %w", err)
+		return SubmitReviewResult{}, fmt.Errorf("%w: create formal approval request: %w", ErrReviewFormalApprovalNotAttempted, err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Accept", "application/vnd.github+json")

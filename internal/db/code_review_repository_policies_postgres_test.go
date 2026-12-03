@@ -13,6 +13,7 @@ import (
 	"github.com/assembledhq/143/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -419,6 +420,73 @@ func TestCodeReviewPublicationPolicyFencePostgres(t *testing.T) {
 			current, err := store.ResolveRepositoryReviewPolicy(ctx, orgID, repoA)
 			require.NoError(t, err, "load the changed policy after the send")
 			require.Equal(t, models.CodeReviewApprovalModeCommentOnly, current.Config.ApprovalMode, "later publishers must observe the committed approval restriction")
+		})
+	}
+}
+
+func TestCodeReviewPolicyPostgresWriterLockWaitIsBounded(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name             string
+		repositoryWrite  bool
+		publicationFence bool
+	}{
+		{name: "organization write blocked by publication", publicationFence: true},
+		{name: "repository write blocked by publication", repositoryWrite: true, publicationFence: true},
+		{name: "repository write blocked by organization serialization", repositoryWrite: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pool, ctx := newRepositoryPolicyPostgres(t)
+			_, err := pool.Exec(ctx, repositoryPolicyMigration(t, "up"))
+			require.NoError(t, err, "apply repository settings schema")
+			orgID, repoID := uuid.New(), uuid.New()
+			_, err = pool.Exec(ctx, `INSERT INTO organizations VALUES ($1)`, orgID)
+			require.NoError(t, err, "create tenant fixture")
+			_, err = pool.Exec(ctx, `INSERT INTO repositories VALUES ($1,$2)`, repoID, orgID)
+			require.NoError(t, err, "create repository fixture")
+			store := NewCodeReviewStore(pool)
+			original, err := store.EnsureRepositoryReviewPolicy(ctx, orgID, repoID)
+			require.NoError(t, err, "persist the original organization policy")
+			hold, err := pool.Begin(ctx)
+			require.NoError(t, err, "open competing lock transaction")
+			defer func() { _ = hold.Rollback(ctx) }()
+			if tt.publicationFence {
+				require.NoError(t, lockCodeReviewPolicyPublication(ctx, hold, orgID, nil, true), "hold the shared organization publication fence")
+				require.NoError(t, lockCodeReviewPolicyPublication(ctx, hold, orgID, &repoID, true), "hold the shared repository publication fence")
+			} else {
+				require.NoError(t, lockCodeReviewPolicy(ctx, hold, orgID), "hold the organization writer lock")
+			}
+			write := func(ctx context.Context) error {
+				if tt.repositoryWrite {
+					_, err := store.EditRepositoryReviewPolicy(ctx, orgID, repoID, models.CodeReviewRepositoryPolicyEdit{
+						ExpectedRevision: models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: original.Policy.Version},
+						Set:              map[string]json.RawMessage{"enabled": json.RawMessage("false")},
+					}, nil, nil)
+					return err
+				}
+				config := original.Config
+				config.Enabled = false
+				_, err := store.SavePolicyExpectingVersion(ctx, orgID, config, original.Policy.Version, nil)
+				return err
+			}
+			deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err = write(deadline)
+			cancel()
+			require.ErrorIs(t, err, ErrCodeReviewPolicyWriteBusy, "the database must stop a waiting writer before the surrounding request deadline")
+			var postgres *pgconn.PgError
+			require.ErrorAs(t, err, &postgres, "contention should originate from PostgreSQL")
+			require.Equal(t, "55P03", postgres.Code, "PostgreSQL lock_timeout should cancel the wait")
+			unchanged, err := store.GetRepositoryReviewPolicy(ctx, orgID, repoID)
+			require.NoError(t, err, "read policy after writer timeout while the competing lock is still held")
+			require.Equal(t, models.CodeReviewRepositoryPolicyRevision{OrganizationVersion: original.Policy.Version}, unchanged.Revision, "a timed-out write must leave both edit tokens unchanged")
+			require.Equal(t, &original.Policy.ID, unchanged.EffectivePolicyID, "a timed-out write must not replace the execution snapshot")
+			require.NoError(t, hold.Rollback(ctx), "release competing lock")
+			require.NoError(t, write(ctx), "the same draft should save with the original edit token after contention passes")
+			saved, err := store.GetRepositoryReviewPolicy(ctx, orgID, repoID)
+			require.NoError(t, err, "read retried write")
+			require.False(t, saved.Config.Enabled, "the expected change should take effect only after retry")
 		})
 	}
 }

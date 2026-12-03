@@ -18,6 +18,14 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 // approval was only written into its body. Call with the PR publication lock
 // held after permission to publish the staged decision has been revoked.
 func (s *GitHubSubmitter) ReconcileLegacyPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
+	return s.RepairIncompleteApprovalPublication(ctx, req)
+}
+
+// RepairIncompleteApprovalPublication verifies the original receipt and,
+// when it can establish and own the partial rolling update, restores the exact
+// previous body. The caller owns the PR publication lock and must establish
+// that this repair is authorized. This path never sends an approval.
+func (s *GitHubSubmitter) RepairIncompleteApprovalPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
 	return s.reconcilePublication(ctx, req, true)
 }
 
@@ -47,8 +55,9 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 	}
 	if !found {
 		if restoreSummary && req.ExistingReviewID != 0 && req.Decision == SubmitReviewDecisionApproved && req.PreviousOutputKey != "" {
-			// A completed corrective PUT can lose its response. Confirm the
-			// exact previous body and ensure the approval marker is absent.
+			// The original or corrective PUT may have lost its response. The
+			// previous terminal marker on the recorded App-owned review proves
+			// that the superseded assessment is no longer visible.
 			approval, approvalFound, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
 			if err != nil || approvalFound && approval.SubmittedCommitSHA == req.HeadSHA && approval.ReviewState == "APPROVED" {
 				return result, false, err
@@ -57,7 +66,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			if err != nil {
 				return result, false, err
 			}
-			result.SummaryRestored = strings.TrimSpace(current.Body) == legacyPublicationSummaryRestoreBody(req)
+			result.SummaryRestored = hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.PreviousOutputKey))
 		}
 		return result, false, nil
 	}
@@ -86,10 +95,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			result.FormalApprovalURL = &approval.URL
 		}
 	}
-	result.Body = req.Body
-	if req.ExistingReviewID != 0 {
-		result.Body = withCodeReviewHistory(strings.TrimSpace(req.Body), req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
-	}
+	result.Body = req.VisibleBody()
 	if len(req.Comments) > 0 {
 		dedupeKeys := make(map[string]string)
 		for _, comment := range req.Comments {
@@ -123,14 +129,17 @@ func (s *GitHubSubmitter) restoreLegacyPublicationSummary(ctx context.Context, t
 		return false, err
 	}
 	if !hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.OutputKey)) {
-		return false, nil
+		return req.PreviousOutputKey != "" && hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.PreviousOutputKey)), nil
 	}
 	_, err = s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, legacyPublicationSummaryRestoreBody(req))
 	return err == nil, err
 }
 
 func legacyPublicationSummaryRestoreBody(req SubmitReviewRequest) string {
-	body := strings.TrimSpace(req.PreviousBody)
+	body := strings.TrimSpace(req.PreviousPublishedBody)
+	if body == "" {
+		body = strings.TrimSpace(req.PreviousBody)
+	}
 	if body == "" {
 		body = "143 Code Reviewer did not publish an approval for this reassessment."
 	}
@@ -138,4 +147,12 @@ func legacyPublicationSummaryRestoreBody(req SubmitReviewRequest) string {
 		body = withCodeReviewOutputMarker(body, req.PreviousOutputKey)
 	}
 	return body
+}
+
+// VisibleBody renders the text saved to GitHub before its terminal receipt marker.
+func (req SubmitReviewRequest) VisibleBody() string {
+	if req.ExistingReviewID > 0 {
+		return withCodeReviewHistory(req.Body, req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
+	}
+	return strings.TrimSpace(req.Body)
 }

@@ -546,8 +546,19 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		}
 		var result codereviewsvc.SubmitReviewResult
 		allowWrite := false
-		inputsChanged := false
-		{
+		var changedErr error
+		finalRepair := stringPtrValue(current.FailureDetail) == db.CodeReviewPublicationFormalApprovalFinalRepair
+		if finalRepair {
+			// Spend the final lookup on the review itself. The current policy
+			// is sufficient to establish whether the summary needs repair.
+			err := db.RunWithCodeReviewPublicationPolicyFence(lockCtx, tx, a.OrgID, a.RepositoryID, func(fence db.DBTX) error {
+				return verifyCodeReviewPublicationPolicy(lockCtx, fence, a.OrgID, a.RepositoryID, current.PolicyID, request.Decision)
+			})
+			if err != nil && !errors.Is(err, errFullAssessmentInputsChanged) {
+				return err
+			}
+			changedErr = codeReviewRecheckPolicyChange(err)
+		} else {
 			var manifest codereviewsvc.ReviewInputManifest
 			if err = json.Unmarshal(current.InputManifest, &manifest); err != nil {
 				return err
@@ -566,12 +577,13 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				return captureErr
 			}
 			allowWrite = captureErr == nil && fresh.Manifest.InputDigest == a.InputDigest
-			inputsChanged = captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable) || errors.Is(captureErr, codereviewsvc.ErrReviewIneligible)
-			if inputsChanged && current.PublicationState == models.CodeReviewPublicationReserved {
-				if errors.Is(captureErr, codereviewsvc.ErrReviewIneligible) {
-					return errCodeReviewUnsentIneligible
-				}
-				return errCodeReviewUnsentInputsChanged
+			if errors.Is(captureErr, codereviewsvc.ErrReviewIneligible) {
+				changedErr = errCodeReviewUnsentIneligible
+			} else if captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable) {
+				changedErr = errCodeReviewUnsentInputsChanged
+			}
+			if changedErr != nil && current.PublicationState == models.CodeReviewPublicationReserved {
+				return changedErr
 			}
 		}
 		if allowWrite {
@@ -589,37 +601,34 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 					}
 				}
 				var submitErr error
-				result, submitErr = services.CodeReviews.SubmitReview(lockCtx, request)
+				result, submitErr = submitAssessmentPublication(lockCtx, stores, services, current, request, current.PublicationState == models.CodeReviewPublicationReserved)
 				return submitErr
 			})
 			if err != nil {
-				return reconcileRejectedCodeReviewPublication(lockCtx, stores, current, current.PublicationState == models.CodeReviewPublicationReserved, err)
+				return err
 			}
 			if policyErr != nil {
 				if !errors.Is(policyErr, errFullAssessmentInputsChanged) {
 					return policyErr
 				}
 				allowWrite = false
-				inputsChanged = true
+				changedErr = codeReviewRecheckPolicyChange(policyErr)
 				if current.PublicationState == models.CodeReviewPublicationReserved {
-					if errors.Is(policyErr, codereviewsvc.ErrReviewIneligible) {
-						return errCodeReviewUnsentIneligible
-					}
-					return errCodeReviewUnsentInputsChanged
+					return changedErr
 				}
 			}
 		}
 		if !allowWrite {
-			reconciler, ok := services.CodeReviews.(interface {
-				ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-			})
-			if !ok {
-				return errors.New("assessment publication reconciliation unavailable")
+			var found, restored bool
+			result, found, restored, err = reconcileAssessmentPublication(lockCtx, stores, services, current, request, changedErr != nil)
+			if err == nil && restored {
+				return changedErr
 			}
-			var found bool
-			result, found, err = reconciler.ReconcileAssessmentPublication(lockCtx, request)
 			if err == nil && !found {
-				if inputsChanged && current.PublicationState == models.CodeReviewPublicationUncertain {
+				if finalRepair {
+					return errCodeReviewPublicationPaused
+				}
+				if changedErr != nil && current.PublicationState == models.CodeReviewPublicationUncertain && !hasAssessmentFormalApprovalNotAttempted(current) {
 					if noteErr := stores.CodeReviewAssessments.NoteUncertainPublication(lockCtx, current.OrgID, current.ID, current.Generation, current.InputDigest, "review marker not found after input change; pending reconciliation"); noteErr != nil {
 						return noteErr
 					}
@@ -668,6 +677,16 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 	return classifyGitHubJobError(err, a.SessionID.String())
 }
 
+func codeReviewRecheckPolicyChange(err error) error {
+	if errors.Is(err, codereviewsvc.ErrReviewIneligible) {
+		return errCodeReviewUnsentIneligible
+	}
+	if errors.Is(err, errFullAssessmentInputsChanged) {
+		return errCodeReviewUnsentInputsChanged
+	}
+	return nil
+}
+
 // A reserved publication always consumes its staged result. Mutable evidence
 // can revoke permission to retry a write, but cannot rewrite that result.
 func resumeCodeReviewRecheckPublication(ctx context.Context, stores *Stores, services *Services, a models.CodeReviewAssessment) error {
@@ -680,7 +699,7 @@ func resumeCodeReviewRecheckPublication(ctx context.Context, stores *Stores, ser
 		return err
 	}
 	if err := publishCodeReviewRecheck(ctx, stores, services, a, pr, *a.Decision, *a.RenderedBody, completion); err != nil {
-		if errors.Is(err, errCodeReviewPublicationSuperseded) {
+		if errors.Is(err, errCodeReviewPublicationSuperseded) || errors.Is(err, errCodeReviewPublicationPaused) {
 			return nil
 		}
 		return err

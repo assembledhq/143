@@ -20,9 +20,10 @@ var errLegacyPublicationRestored = errors.New("unconfirmed legacy approval summa
 var errLegacyHistoricalPublicationRecorded = errors.New("historical legacy review receipt recorded")
 
 type legacyCodeReviewPublication struct {
-	Request          codereviewsvc.SubmitReviewRequest
-	Completion       db.CompleteCodeReviewParams
-	NoWriteAttempted bool `json:"no_write_attempted,omitempty"`
+	Request                    codereviewsvc.SubmitReviewRequest
+	Completion                 db.CompleteCodeReviewParams
+	NoWriteAttempted           bool `json:"no_write_attempted,omitempty"`
+	FormalApprovalNotAttempted bool `json:"formal_approval_not_attempted,omitempty"`
 }
 
 type legacyCodeReviewReceiptReader interface {
@@ -49,17 +50,26 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 	}
 	if staged := job.LegacyPublication; staged != nil {
 		if !staged.NoWriteAttempted {
-			if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+			result, found, err := reader.ReconcileAssessmentPublication(ctx, staged.Request)
+			if err != nil {
 				return result, false, err
 			}
-			result, found, err := reader.ReconcileAssessmentPublication(ctx, staged.Request)
-			if err != nil || found {
-				return result, found, err
+			if found {
+				if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+					return codereviewsvc.SubmitReviewResult{}, false, err
+				}
+				return result, true, nil
 			}
 		}
 		if staged.Request.Decision == codereviewsvc.SubmitReviewDecisionApproved && request.Decision != staged.Request.Decision {
 			if staged.NoWriteAttempted {
 				return result, false, fmt.Errorf("%w: %w", errLegacyPublicationRestored, codereviewsvc.ErrReviewIneligible)
+			}
+			if !staged.FormalApprovalNotAttempted {
+				return result, false, pendingLegacyCodeReviewReceipt("live review no longer authorizes the staged approval")
+			}
+			if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+				return result, false, err
 			}
 			repaired, found, err := repairLegacyApprovalSummary(ctx, services, staged.Request)
 			if err != nil || found {
@@ -75,20 +85,20 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 			if err := verifyCodeReviewPublicationPolicy(ctx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision); err != nil {
 				return err
 			}
-			if staged.NoWriteAttempted {
-				if err := stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, false); err != nil {
+			if staged.NoWriteAttempted || staged.FormalApprovalNotAttempted {
+				if err := stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, false, false); err != nil {
 					return err
 				}
-				if err := db.NewCodeReviewStore(fence).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
-					return err
-				}
+			}
+			if err := db.NewCodeReviewStore(fence).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+				return err
 			}
 			var submitErr error
 			result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
 			return submitErr
 		})
-		if staged.NoWriteAttempted && errors.Is(err, codereviewsvc.ErrReviewPublicationNotAttempted) {
-			err = errors.Join(err, stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, true))
+		if staged.NoWriteAttempted || staged.FormalApprovalNotAttempted {
+			err = recordLegacySendProof(ctx, stores, job, staged.NoWriteAttempted, err)
 		}
 		return result, false, err
 	}
@@ -130,10 +140,21 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
 		return submitErr
 	})
-	if errors.Is(err, codereviewsvc.ErrReviewPublicationNotAttempted) {
-		err = errors.Join(err, stores.CodeReviews.SetLegacyCodeReviewPublicationNoWriteProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, true))
+	return result, false, recordLegacySendProof(ctx, stores, job, true, err)
+}
+
+func recordLegacySendProof(ctx context.Context, stores *Stores, job runCodeReviewPayload, canProveNoWrite bool, submitErr error) error {
+	preWrite := errors.Is(submitErr, codereviewsvc.ErrReviewPublicationNotAttempted)
+	preFormal := errors.Is(submitErr, codereviewsvc.ErrReviewFormalApprovalNotAttempted)
+	if !preWrite && !preFormal {
+		return submitErr
 	}
-	return result, false, err
+	jobID, _ := jobctx.JobIDFromContext(ctx)
+	token, _ := jobctx.LockTokenFromContext(ctx)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(submitErr, stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(saveCtx, job.OrgID, jobID, token,
+		job.SessionID, job.OutputKey, preWrite && canProveNoWrite, preFormal || preWrite && !canProveNoWrite))
 }
 
 func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) error {
@@ -200,7 +221,7 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 			if err == nil {
 				return errLegacyPublicationRevalidate
 			}
-			if !staged.NoWriteAttempted && errors.Is(err, errFullAssessmentInputsChanged) && request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
+			if staged.FormalApprovalNotAttempted && errors.Is(err, errFullAssessmentInputsChanged) && request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
 				var repairErr error
 				result, found, repairErr = repairLegacyApprovalSummary(lockCtx, services, request)
 				if repairErr != nil {

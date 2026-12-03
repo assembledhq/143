@@ -8334,12 +8334,12 @@
     },
     {
       "id": "internal/services/codereview/scheduling.go:Service.refreshSchedule",
-      "source_sha256": "d41a6cb1c4c40b6545ae73bbe5ac3ec37c1efa29b33591605f8513b05dbf502f",
+      "source_sha256": "5d4e0c8c8fdbaec196d4300d7c35e9b8c10520c3474b077c89a79d02ec5b6c3a",
       "operation": "Service.refreshSchedule: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed SQL predicates: WHERE org_id=$1 AND id=$2 | WHERE org_id=$1 AND id=$2 AND status='pending' | WHERE org_id=$1 AND id=$2 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND session_id=$3 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND status='pending' | WHERE org_id=$1 AND session_id=$2)",
       "lock": "Observed transaction/lock syntax: FOR UPDATE; s.scheduling.store.WithLockedPR. This does not establish caller ownership or lock order.",
-      "stale_result": "An idempotent replay retains its recorded disposition. Under the PR scheduler lock, a new dashboard request returns ErrReviewIneligible when effective repository policy disables reviews, and no new request joins an active session while disabled. Joining also requires an open PR, matching active session and revision, and no forced restart. Automatic inputs retain their policy wait and superseded-generation handling.",
+      "stale_result": "An idempotent replay retains its recorded disposition. Under the PR scheduler lock, a new dashboard request returns ErrReviewIneligible when effective repository policy disables reviews, and no new request joins an active session while disabled. Joining requires an open PR, matching active session, revision and effective policy ID, and no forced restart. Requests made after a policy change remain pending for dispatch under the current policy. Automatic inputs retain their policy wait and superseded-generation handling.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -11021,7 +11021,7 @@
       "owner": "Code review publication worker",
       "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",
       "lock": "RunWithGitHubPublicationLock serializes publication for the pull request. The savepoint-scoped shared policy fences order the final policy read and GitHub send against the committed policy writer, without holding the fences during evidence capture, reconciliation, or settlement. Assessment reservation and uncertainty are durable before an external send.",
-      "stale_result": "Recover an existing receipt using the immutable legacy job payload or the full assessment outcome. Restore the prior summary and marker for a verified partial legacy approval that has lost eligibility. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
+      "stale_result": "Recover an existing receipt using the immutable legacy job payload or the full assessment outcome. Restore an exact owned rolling summary only after eligibility is revoked and durable evidence proves the formal approval POST was never attempted, then retire or replace the attempt. Retire disabled unsent work. If an enabled policy changed, durably admit the replacement before retiring the original session.",
       "classification": "unfenced-needs-conversion",
       "migration": "Preserve the existing publication, lease and receipt boundaries when converting parent session lifecycle reconciliation.",
       "evidence": [
@@ -11521,7 +11521,7 @@
       "owner": "Leased run_code_review controller",
       "predicate": "Require the original staged output key, head, session, captured policy and matching current metadata. Use the saved provider request and completion evidence. A missing receipt goes through current eligibility before any new send.",
       "lock": "Existing PR publication transaction and exact active job row lease. Effective policy fences order a possible new send against policy writers. Verified completion and inline finding receipt updates use the publication transaction.",
-      "stale_result": "Confirm the original receipt independent of current policy. Restore only a verified partial rolling approval whose original approval no longer qualifies. Preserve uncertainty when the outcome cannot be confirmed.",
+      "stale_result": "Confirm the original receipt independent of current policy. Restore only an exact owned rolling summary whose approval no longer qualifies and for which durable proof excludes a formal approval POST. Preserve uncertainty when the outcome cannot be confirmed.",
       "classification": "unfenced-needs-conversion",
       "migration": "Retain immutable legacy job payload, provider receipt recovery and the live lease when converting parent lifecycle projection.",
       "evidence": [

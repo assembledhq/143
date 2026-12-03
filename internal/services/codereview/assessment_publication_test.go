@@ -3,6 +3,7 @@ package codereview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -131,6 +132,8 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 		approval     bool
 		providerWait bool
 		oldSummary   bool
+		thirdReview  bool
+		unchanged    bool
 		putStatus    int
 		wantPuts     int
 	}{
@@ -139,6 +142,8 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 		{name: "failed approval lookup never corrects the body", providerWait: true},
 		{name: "advanced summary is left alone", oldSummary: true},
 		{name: "ambiguous restore success is not repeated", putStatus: 503, wantPuts: 1},
+		{name: "third review restores the second review with its first decision in history", thirdReview: true, wantPuts: 1},
+		{name: "unchanged second review settles with its prior marker and history intact", thirdReview: true, unchanged: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -146,7 +151,14 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 			const outputKey = "staged-approval"
 			const previousKey = "prior-review"
 			const previousBody = "This review needs human input."
+			previousVisibleBody := previousBody
+			if tt.thirdReview {
+				previousVisibleBody = withCodeReviewHistoryEntries(previousBody, []string{"- Earlier review — **Blocked**"})
+			}
 			visible := withCodeReviewOutputMarker("Approved in appearance only.", outputKey)
+			if tt.unchanged {
+				visible = withCodeReviewOutputMarker(previousVisibleBody, previousKey)
+			}
 			var puts, lists int
 			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
 				status := http.StatusOK
@@ -176,8 +188,8 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 					puts++
 					var update map[string]string
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&update), "decode the summary correction")
-					require.Equal(t, map[string]string{"body": withCodeReviewOutputMarker(previousBody, previousKey)}, update,
-						"restore only the previous body and output marker")
+					require.Equal(t, map[string]string{"body": withCodeReviewOutputMarker(previousVisibleBody, previousKey)}, update,
+						"restore the previous published body, including its decision history and receipt marker")
 					visible = update["body"]
 					body = `{"id":10}`
 					if tt.putStatus != 0 {
@@ -194,6 +206,9 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				OutputKey: outputKey, ExistingReviewID: 10, Decision: SubmitReviewDecisionApproved,
 				PreviousOutputKey: previousKey, PreviousBody: previousBody,
 			}
+			if tt.thirdReview && !tt.unchanged {
+				request.PreviousPublishedBody = previousVisibleBody
+			}
 			result, found, err := submitter.ReconcileLegacyPublication(t.Context(), request)
 			if tt.providerWait || tt.putStatus != 0 {
 				require.Error(t, err, "surface provider failure for worker retry before retiring the review")
@@ -201,6 +216,10 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				require.NoError(t, err, "reconcile persisted GitHub state")
 			}
 			require.Equal(t, tt.approval, found, "only a valid formal receipt confirms approval")
+			if tt.thirdReview {
+				require.True(t, result.SummaryRestored, "the third assessment can settle after verifying the previous review")
+				require.Equal(t, withCodeReviewOutputMarker(previousVisibleBody, previousKey), visible, "preserve the second review and its original decision history")
+			}
 			if tt.approval {
 				require.Equal(t, int64(11), *result.FormalApprovalID, "retain the valid approval receipt")
 			}
@@ -211,6 +230,41 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				require.True(t, result.SummaryRestored, "the exact restored body and absence of a formal approval should settle recovery")
 			}
 			require.Equal(t, tt.wantPuts, puts, "only the original partial approval may trigger a body correction")
+		})
+	}
+}
+
+func TestFormalApprovalSendBoundary(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		failLookup bool
+		wantPosts  int
+	}{
+		{name: "lookup failure proves no approval POST", failLookup: true},
+		{name: "approval POST transport failure remains ambiguous", wantPosts: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			posts := 0
+			cause := errors.New("synthetic transport failure")
+			s := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(&http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					posts++
+					return nil, cause
+				}
+				require.Equal(t, http.MethodGet, r.Method, "only approval receipt lookup may occur before the send")
+				if tt.failLookup {
+					return nil, cause
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
+			})}))
+			_, err := s.ensureFormalApprovalReceipt(t.Context(), "token", "test", "repo", SubmitReviewRequest{
+				OutputKey: "staged-output", HeadSHA: "head", PullNumber: 2, RequirePublicationReceipt: true,
+			})
+			require.ErrorIs(t, err, cause, "preserve provider retry classification")
+			require.Equal(t, tt.failLookup, errors.Is(err, ErrReviewFormalApprovalNotAttempted), "proof must distinguish lookup failure from ambiguous mutation")
+			require.Equal(t, tt.wantPosts, posts, "a failed lookup can never authorize a formal approval send")
 		})
 	}
 }

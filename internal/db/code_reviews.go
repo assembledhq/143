@@ -454,19 +454,16 @@ func (s *CodeReviewStore) SavePolicyPreservingPromptFields(ctx context.Context, 
 	return s.savePolicy(ctx, orgID, config, userID, nil, nil, !reviewInstructionsSupplied, !approvalGuidanceSupplied)
 }
 
-func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID, expectedVersion *int, patch json.RawMessage, preserveReviewInstructions, preserveApprovalGuidance bool) (models.CodeReviewPolicyRecord, error) {
+func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID, expectedVersion *int, patch json.RawMessage, preserveReviewInstructions, preserveApprovalGuidance bool) (_ models.CodeReviewPolicyRecord, returnedErr error) {
+	defer func() { returnedErr = classifyCodeReviewPolicyWriteError(returnedErr) }()
 	if patch == nil && !preserveReviewInstructions && !preserveApprovalGuidance {
 		if err := config.ValidatePromptFields(); err != nil {
 			return models.CodeReviewPolicyRecord{}, err
 		}
 	}
-	txStarter, ok := s.db.(TxStarter)
-	if !ok {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("save code review policy requires transaction support")
-	}
-	tx, err := txStarter.Begin(ctx)
+	tx, err := beginCodeReviewPolicyWriter(ctx, s.db)
 	if err != nil {
-		return models.CodeReviewPolicyRecord{}, fmt.Errorf("begin code review policy tx: %w", err)
+		return models.CodeReviewPolicyRecord{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 

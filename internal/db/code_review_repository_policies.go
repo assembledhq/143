@@ -12,9 +12,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/assembledhq/143/internal/models"
 )
+
+var ErrCodeReviewPolicyWriteBusy = errors.New("code review policy write is temporarily busy")
 
 type CodeReviewRepositoryPolicyConflict struct {
 	Revision models.CodeReviewRepositoryPolicyRevision
@@ -205,6 +208,30 @@ func beginPolicyTransaction(ctx context.Context, conn DBTX) (pgx.Tx, error) {
 	return tx, nil
 }
 
+func beginCodeReviewPolicyWriter(ctx context.Context, conn DBTX) (pgx.Tx, error) {
+	tx, err := beginPolicyTransaction(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	// A writer can encounter both the organization lock and a publication
+	// fence. Give each PostgreSQL lock a short budget within the HTTP write
+	// timeout. The setting ends with this transaction and is never used by
+	// review admission or the shared publication fence.
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+		defer func() { _ = tx.Rollback(ctx) }()
+		return nil, fmt.Errorf("bound code review policy writer lock wait: %w", err)
+	}
+	return tx, nil
+}
+
+func classifyCodeReviewPolicyWriteError(err error) error {
+	var postgres *pgconn.PgError
+	if errors.As(err, &postgres) && postgres.Code == "55P03" {
+		return fmt.Errorf("%w: %w", ErrCodeReviewPolicyWriteBusy, err)
+	}
+	return err
+}
+
 func lockCodeReviewPolicy(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "code_review_policy:"+orgID.String()); err != nil {
 		return fmt.Errorf("acquire code review policy lock: %w", err)
@@ -357,8 +384,9 @@ func (s *CodeReviewStore) enqueuePolicyRankRefresh(ctx context.Context, tx pgx.T
 func (s *CodeReviewStore) EditRepositoryReviewPolicy(
 	ctx context.Context, orgID, repoID uuid.UUID, edit models.CodeReviewRepositoryPolicyEdit, userID *uuid.UUID,
 	validate func(current, next models.CodeReviewPolicyConfig, newlyPinned []string) error,
-) (models.CodeReviewRepositoryPolicy, error) {
-	tx, err := beginPolicyTransaction(ctx, s.db)
+) (_ models.CodeReviewRepositoryPolicy, returnedErr error) {
+	defer func() { returnedErr = classifyCodeReviewPolicyWriteError(returnedErr) }()
+	tx, err := beginCodeReviewPolicyWriter(ctx, s.db)
 	if err != nil {
 		return models.CodeReviewRepositoryPolicy{}, err
 	}

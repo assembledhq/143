@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -217,27 +218,48 @@ func TestIneligibleRecheckPublicationPostgres(t *testing.T) {
 	}
 }
 
+type recheckApprovalRepairPublisher struct {
+	fakeRecheckPublisher
+	repairs   []codereviewsvc.SubmitReviewRequest
+	repairErr error
+}
+
+func (p *recheckApprovalRepairPublisher) RepairIncompleteApprovalPublication(_ context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	p.repairs = append(p.repairs, req)
+	return codereviewsvc.SubmitReviewResult{SummaryRestored: p.repairErr == nil}, false, p.repairErr
+}
+
 func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name      string
 		uncertain bool
+		partial   bool
+		expired   bool
+		outage    bool
+		eligible  bool
 	}{
 		{name: "unsent approval gets superseded"},
 		{name: "uncertain approval only reconciles its receipt", uncertain: true},
+		{name: "repair a published summary when its formal approval was never attempted", partial: true},
+		{name: "an expired known partial gets one repair", partial: true, expired: true},
+		{name: "expiry stops repeating an unavailable repair", partial: true, expired: true, outage: true},
+		{name: "expired eligible approval only looks for its existing receipt", partial: true, expired: true, eligible: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
-			f, _ := seedDeadLetterRecheck(t, pool)
+			f, baseline := seedDeadLetterRecheck(t, pool)
 			f.stores.CodeReviewRechecks = db.NewCodeReviewRecheckStore(pool)
 			manifest := f.manifest
 			manifest.InputDigest = "recheck-input"
 			raw, err := json.Marshal(manifest)
 			require.NoError(t, err, "encode staged assessment inputs")
-			_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET input_manifest=$3, decision='approved', acceptable=true WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment, raw)
+			_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET publication_state='confirmed', github_review_id=77, submitted_commit_sha=head_sha, publication_receipt='{}' WHERE org_id=$1 AND id=$2`, f.job.OrgID, baseline.ID)
+			require.NoError(t, err, "set the confirmed original review used as the rolling summary")
+			_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET previous_published_assessment_id=$4, input_manifest=$3, decision='approved', acceptable=true WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment, raw, baseline.ID)
 			require.NoError(t, err, "stage approval from the original approval-enabled policy")
 			require.NoError(t, f.stores.CodeReviewAssessments.ReservePublication(ctx, f.job.OrgID, f.assessment, 2, manifest.InputDigest, f.job.HeadSHA), "reserve the staged approval")
 			if tt.uncertain {
@@ -260,16 +282,62 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 					require.NoError(t, editErr, "commit the approval restriction during capture before returning the old manifest")
 				},
 			}
-			publisher := &fakeRecheckPublisher{}
+			publisher := &recheckApprovalRepairPublisher{}
 			lifecycle := &fakeRecheckLifecycle{assessments: f.stores.CodeReviewAssessments, txStarter: pool}
 			services := &Services{CodeReviewInputCapture: capture, CodeReviews: publisher, CodeReviewLifecycle: lifecycle}
 			job, err := json.Marshal(codeReviewRecheckJob{OrgID: f.job.OrgID, AssessmentID: f.assessment})
 			require.NoError(t, err, "encode the publication supervisor")
 			jobCtx := jobctx.WithLockToken(jobctx.WithJobID(ctx, f.jobID), f.token)
-			err = newRunCodeReviewRecheckHandler(f.stores, services, zerolog.Nop())(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
-			require.Empty(t, publisher.requests, "the obsolete policy must authorize no outbound GitHub send")
+			handle := newRunCodeReviewRecheckHandler(f.stores, services, zerolog.Nop())
+			if tt.partial {
+				editPolicy := capture.onCapture
+				capture.onCapture = nil
+				publisher.submitErr = codereviewsvc.ErrReviewFormalApprovalNotAttempted
+				require.ErrorIs(t, handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job), publisher.submitErr, "persist that the first send changed only the rolling summary")
+				require.Len(t, publisher.requests, 1, "the original policy allows the first send")
+				capture.onCapture = editPolicy
+				publisher.submitErr = nil
+			}
+			if tt.expired {
+				if !tt.eligible {
+					capture.onCapture(ctx)
+				}
+				capture.onCapture = nil
+				_, err := pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "age the assessment past its automatic reconciliation window")
+				require.NoError(t, db.NewCodeReviewScheduleStore(pool).RepairMissingWakes(ctx), "run the scheduler sweep before the final repair")
+			}
+			if tt.outage {
+				publisher.repairErr = errors.New("review lookup unavailable")
+			}
+			sends := len(publisher.requests)
+			err = handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job)
+			require.Len(t, publisher.requests, sends, "the obsolete policy must authorize no further GitHub send")
 			current, loadErr := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 			require.NoError(t, loadErr, "read the durable publication state")
+			if tt.eligible {
+				require.NoError(t, err, "stop after the final lookup for a still-eligible approval")
+				require.Len(t, publisher.reconciliations, 1, "spend the last lookup on the GitHub receipt")
+				require.Empty(t, publisher.repairs, "a still-eligible summary cannot be rolled back as superseded")
+				require.Equal(t, models.CodeReviewPublicationUncertain, current.PublicationState, "preserve the provider outcome for operator verification")
+				return
+			}
+			if tt.partial {
+				require.Len(t, publisher.repairs, 1, "a known partial approval must restore its exact previous summary")
+				require.Equal(t, int64(77), publisher.repairs[0].ExistingReviewID, "only the rolling GitHub review may be repaired")
+				require.Equal(t, stringPtrValue(baseline.RenderedBody), publisher.repairs[0].PreviousBody, "restore the saved previous text")
+			} else {
+				require.Empty(t, publisher.repairs, "a missing receipt alone cannot authorize a summary repair")
+			}
+			if tt.outage {
+				require.ErrorIs(t, err, publisher.repairErr, "preserve the provider failure from the final repair")
+				require.Equal(t, models.CodeReviewPublicationUncertain, current.PublicationState, "keep the pending summary visible for investigation")
+				capture.onCapture = nil
+				require.NoError(t, handle(jobCtx, models.JobTypeRunCodeReviewRecheck, job), "subsequent automatic invocations stop at the reconciliation limit")
+				require.Len(t, publisher.repairs, 1, "a provider outage must not start an unbounded retry loop")
+				require.Len(t, publisher.requests, sends, "an expired partial approval can never send a new approval")
+				return
+			}
 			if tt.uncertain {
 				var retry *RetryableError
 				require.ErrorAs(t, err, &retry, "keep looking up the original uncertain receipt")

@@ -16,17 +16,19 @@ import (
 func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name          string
-		disablePolicy bool
-		observed      bool
-		expired       bool
-		approval      bool
+		name           string
+		disablePolicy  bool
+		observed       bool
+		expired        bool
+		approval       bool
+		expiredReceipt bool
 	}{
 		{name: "confirmed original receipt after policy disables reviews", disablePolicy: true, observed: true},
 		{name: "confirmed original receipt with unchanged policy", observed: true},
 		{name: "missing receipt retries only the frozen non-approval"},
 		{name: "a lost approval requires live approval to retry", approval: true},
 		{name: "an expired controller cannot stage or send", expired: true},
+		{name: "a verified receipt cannot be accepted by an expired controller", observed: true, expiredReceipt: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -87,6 +89,17 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 			provider.inlineRecoveryPublisher.submitErr = nil
 			provider.result = codereviewsvc.SubmitReviewResult{ID: 42, URL: "https://example.invalid/review/42"}
 			provider.found = tt.observed
+			if tt.expiredReceipt {
+				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "expire original authority before accepting confirmed provider receipt")
+				_, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, reloaded, metadata, nil, completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
+				require.Error(t, err, "a successful lookup cannot bypass the live lease")
+				require.False(t, sent, "an expired controller cannot send")
+				after, readErr := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, readErr, "read the still-pending original review")
+				require.Nil(t, after.GitHubReviewID, "an old worker must not bind the receipt")
+				return
+			}
 			if tt.approval {
 				require.ErrorIs(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), reloaded), errLegacyPublicationRevalidate, "receipt lookup alone cannot authorize an approval")
 				live := completion

@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pashagolub/pgxmock/v4"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -94,6 +95,7 @@ func TestRepositoryPolicyPatchReturnsCurrentRevision(t *testing.T) {
 	require.NoError(t, err, "policy request should have a database fixture")
 	t.Cleanup(mock.Close)
 	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy:" + orgID.String()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectQuery("FROM repositories r").WithArgs(orgID, repoID).
 		WillReturnRows(pgxmock.NewRows([]string{"org", "repo", "repo_revision", "max_repo_version", "org_revision"}).
@@ -348,6 +350,7 @@ func TestOrganizationPolicyWritersReportChildConflicts(t *testing.T) {
 				}
 			}
 			fx.mock.ExpectBegin()
+			fx.mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 			fx.mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy:" + fx.orgID.String()).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))
 			fx.mock.ExpectQuery("SELECT COALESCE").WithArgs(pgx.NamedArgs{"org_id": fx.orgID}).
@@ -389,6 +392,7 @@ func TestRepositoryPolicyPatchRejectsNULWithCanonicalField(t *testing.T) {
 	require.NoError(t, err, "initialize an isolated policy store")
 	t.Cleanup(mock.Close)
 	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy:" + orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectQuery("FROM repositories r").WithArgs(orgID, repoID).
@@ -405,4 +409,47 @@ func TestRepositoryPolicyPatchRejectsNULWithCanonicalField(t *testing.T) {
 	require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_INVALID","message":"policy values must not contain NUL characters","details":{"field":"automated_approval_policy"}}}`,
 		out.Body.String(), "the field error should preserve the guidance setting name")
 	require.NoError(t, mock.ExpectationsWereMet(), "invalid text should not materialize an organization default or create a repository version")
+}
+
+func TestCodeReviewPolicyWritesReturnRetryableContention(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		repository bool
+	}{
+		{name: "organization patch"},
+		{name: "repository patch", repository: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			orgID, repoID := uuid.New(), uuid.New()
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "initialize isolated policy writer")
+			t.Cleanup(mock.Close)
+			mock.ExpectBegin()
+			mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
+			mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy:" + orgID.String()).
+				WillReturnError(&pgconn.PgError{Code: "55P03"})
+			mock.ExpectRollback()
+
+			h := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
+			h.SetRepositoryPolicyWritesCapability(true)
+			out := httptest.NewRecorder()
+			if tt.repository {
+				h.PatchRepositoryPolicy(out, repositoryPolicyRequest(http.MethodPatch, orgID, repoID,
+					`{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":false}}`))
+			} else {
+				req := httptest.NewRequest(http.MethodPatch, "/api/v1/code-review-policies", strings.NewReader(`{"config":{"enabled":false},"expected_version":0}`))
+				ctx := middleware.WithOrgID(req.Context(), orgID)
+				req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: orgID, Role: models.RoleAdmin}))
+				h.PatchPolicy(out, req)
+			}
+			require.Equal(t, http.StatusServiceUnavailable, out.Code, "a busy policy write should be explicitly retryable")
+			require.Equal(t, "2", out.Header().Get("Retry-After"), "the editor should receive a retry hint")
+			require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_WRITE_UNAVAILABLE","message":"A review publication or another policy change is using these settings. Retry your draft in a moment."}}`,
+				out.Body.String(), "the frontend draft recovery code should be reusable on both scopes")
+			require.NoError(t, mock.ExpectationsWereMet(), "the timed-out transaction must roll back before a retry")
+		})
+	}
 }

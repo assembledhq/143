@@ -219,7 +219,7 @@ func (s *Service) RequestScheduledReview(ctx context.Context, req ScheduleReques
 	}
 	state, err = s.GetSchedule(ctx, req.OrgID, req.PullRequestID)
 	disposition := models.CodeReviewRequestQueued
-	if result.Reused {
+	if result.Reused && result.SessionID != uuid.Nil {
 		disposition = models.CodeReviewRequestJoined
 	}
 	if result.Reused && !result.Deferred {
@@ -594,8 +594,8 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)
 		if policy.Config.Enabled && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
-			latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
-			(latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) &&
+			activeFull && policy.Policy != nil && latest.PolicyID == policy.Policy.ID &&
+			(state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
 			latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged {
 			active, err := db.HasActiveCodeReviewSession(ctx, tx, input.OrgID, input.PullRequestID, latest.SessionID, codeReviewJobEnqueueGracePeriod)
 			if err != nil {

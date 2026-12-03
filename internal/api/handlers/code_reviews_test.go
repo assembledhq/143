@@ -368,6 +368,7 @@ func TestCodeReviewHandler_PutPolicyRetainsEachOmittedPromptIndependently(t *tes
 			defer mock.Close()
 			description, risk, roster := marshalCodeReviewPolicyPartsForHandlerTest(t, requested)
 			mock.ExpectBegin()
+			mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 			mock.ExpectExec("pg_advisory_xact_lock").
 				WithArgs("code_review_policy:" + orgID.String()).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))

@@ -309,6 +309,9 @@ func parsePolicyComparison(w http.ResponseWriter, r *http.Request) (uuid.UUID, u
 }
 
 func writeRepositoryPolicyError(w http.ResponseWriter, r *http.Request, err error) {
+	if writePolicyWriteBusy(w, r, err) {
+		return
+	}
 	var revision *db.CodeReviewRepositoryPolicyConflict
 	var capability *codereviewsvc.RepositoryPolicyCapabilityError
 	var validation *models.CodeReviewPolicyValidationError
@@ -326,6 +329,16 @@ func writeRepositoryPolicyError(w http.ResponseWriter, r *http.Request, err erro
 	default:
 		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_FAILED", "failed to process repository review policy", err)
 	}
+}
+
+func writePolicyWriteBusy(w http.ResponseWriter, r *http.Request, err error) bool {
+	if !errors.Is(err, db.ErrCodeReviewPolicyWriteBusy) {
+		return false
+	}
+	w.Header().Set("Retry-After", "2")
+	writeError(w, r, http.StatusServiceUnavailable, "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE",
+		"A review publication or another policy change is using these settings. Retry your draft in a moment.", err)
+	return true
 }
 
 func writePolicyInheritanceConflict(w http.ResponseWriter, r *http.Request, err error) bool {

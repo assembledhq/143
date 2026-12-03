@@ -21,6 +21,7 @@ func TestSubmitReviewPublicationRejection(t *testing.T) {
 		status         int
 		transportError bool
 		rejected       bool
+		noFormalPost   bool
 		writes         []string
 	}{
 		{name: "new review rejected", failAt: 1, status: 422, rejected: true, writes: []string{"POST /repos/acme/repo/pulls/2/reviews"}},
@@ -29,7 +30,8 @@ func TestSubmitReviewPublicationRejection(t *testing.T) {
 		{name: "second inline rejected after first posted", existing: true, failAt: 2, status: 422, rejected: true, writes: []string{"POST /repos/acme/repo/pulls/2/comments", "POST /repos/acme/repo/pulls/2/comments"}},
 		{name: "inline response lost", existing: true, failAt: 1, transportError: true, writes: []string{"POST /repos/acme/repo/pulls/2/comments"}},
 		{name: "inline server error", existing: true, failAt: 1, status: 503, writes: []string{"POST /repos/acme/repo/pulls/2/comments"}},
-		{name: "summary rejected", existing: true, failAt: 3, status: 422, rejected: true, writes: []string{"POST /repos/acme/repo/pulls/2/comments", "POST /repos/acme/repo/pulls/2/comments", "PUT /repos/acme/repo/pulls/2/reviews/10"}},
+		{name: "summary rejected", existing: true, failAt: 3, status: 422, rejected: true, noFormalPost: true, writes: []string{"POST /repos/acme/repo/pulls/2/comments", "POST /repos/acme/repo/pulls/2/comments", "PUT /repos/acme/repo/pulls/2/reviews/10"}},
+		{name: "rolling summary response lost before approval", existing: true, failAt: 3, transportError: true, noFormalPost: true, writes: []string{"POST /repos/acme/repo/pulls/2/comments", "POST /repos/acme/repo/pulls/2/comments", "PUT /repos/acme/repo/pulls/2/reviews/10"}},
 		{name: "approval rejected after summary published stays uncertain", existing: true, failAt: 4, status: 422, writes: []string{"POST /repos/acme/repo/pulls/2/comments", "POST /repos/acme/repo/pulls/2/comments", "PUT /repos/acme/repo/pulls/2/reviews/10", "POST /repos/acme/repo/pulls/2/reviews"}},
 	}
 	for _, tt := range tests {
@@ -62,6 +64,7 @@ func TestSubmitReviewPublicationRejection(t *testing.T) {
 			_, err := s.SubmitReview(context.Background(), req)
 			require.Error(t, err, "the simulated publication failure must reach the controller")
 			require.Equal(t, tt.rejected, errors.Is(err, ErrReviewPublicationRejected), "only definitive rejection before summary publication can clear this attempt's uncertainty")
+			require.Equal(t, tt.noFormalPost, errors.Is(err, ErrReviewFormalApprovalNotAttempted), "a summary update failure is insufficient to infer a summary write or a formal approval send")
 			require.Equal(t, tt.writes, writes, "publication must stop at the failed stage")
 			if !tt.transportError {
 				var apiErr *ghservice.GitHubAPIError
