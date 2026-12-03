@@ -331,9 +331,13 @@ fi
 # DOCKER-USER is hooked into FORWARD by Docker when it starts. Create the
 # chain and the hook ourselves too: at boot Docker hasn't started yet, and a
 # chain nothing jumps to would let this script report isolation that no packet
-# ever sees. Docker keeps an existing jump (and moves it to the top).
+# ever sees. If the hook is missing, or anything that can accept traffic sits
+# ahead of it (say a restored snapshot put DOCKER-FORWARD first), move it to
+# the top. Docker keeps an existing jump and also moves it to the top.
 iptables -N DOCKER-USER 2>/dev/null || true
-if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null; then
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
+  || [ -n "$(iptables -S FORWARD | first_permissive_before FORWARD "-j DOCKER-USER")" ]; then
+  while iptables -D FORWARD -j DOCKER-USER 2>/dev/null; do :; done
   iptables -I FORWARD 1 -j DOCKER-USER
 fi
 

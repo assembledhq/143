@@ -14,15 +14,17 @@
 #     network's current bridge;
 #   - every bridge has had a verified sandbox-firewall.sh run, so boot mode
 #     can rebuild it.
-# Reading iptables needs root, so the live rule check itself is the watcher's
-# (root) `--verify`; this script checks that it passed recently for the
-# bridges Docker is using now.
+#   - right now, the root-owned `sandbox-firewall.sh --verify` passes for
+#     every bridge. Reading iptables needs root, so this step runs through
+#     sudo unless the script already runs as root (it may prompt).
 #
 # `make single-node-up` runs this before starting the stack, so an upgraded
 # MODE=all process can't consume jobs on a host whose bridges still have the
 # old open policy. Fix failures by running `make single-node-prepare`.
 #
 # Usage: deploy/scripts/check-sandbox-isolation.sh [network...]
+#        SANDBOX_FIREWALL overrides the verifier (default: the root-owned copy
+#        reconcile-worker-host.sh installs under /usr/local/libexec/143).
 #        Default networks: 143-sandbox 143-sandbox-static-egress.
 
 set -euo pipefail
@@ -30,6 +32,7 @@ set -euo pipefail
 FIREWALL_STATE_DIR="${FIREWALL_STATE_DIR:-/etc/143/sandbox-firewall}"
 LAST_SYNC_FILE="${NETPOLICY_STATE_DIR:-/run/143}/sandbox-netpolicy.last-sync"
 BR_NETFILTER_SYSCTL_DIR="${BR_NETFILTER_SYSCTL_DIR:-/proc/sys/net/bridge}"
+SANDBOX_FIREWALL="${SANDBOX_FIREWALL:-/usr/local/libexec/143/sandbox-firewall.sh}"
 MAX_SYNC_AGE_MINUTES="${NETPOLICY_MAX_SYNC_AGE_MINUTES:-2}"
 
 networks=("$@")
@@ -79,6 +82,18 @@ else
     fi
   done
 fi
+
+# A current, privileged check of the live rules: the heartbeat above can be up
+# to MAX_SYNC_AGE_MINUTES old.
+privileged=()
+if [ "$(id -u)" -ne 0 ]; then
+  privileged=(sudo)
+fi
+for network in "${networks[@]}"; do
+  if ! "${privileged[@]}" "$SANDBOX_FIREWALL" --verify "$network" >/dev/null; then
+    fail "live isolation rules for $network did not verify ($SANDBOX_FIREWALL --verify)"
+  fi
+done
 
 if [ "$failed" -ne 0 ]; then
   echo "Sandbox bridge isolation is not active. Run: make single-node-prepare" >&2

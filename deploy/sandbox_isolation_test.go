@@ -98,6 +98,11 @@ case "$1" in
     if [ "$chain" = FORWARD ] && [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then exit 1; fi
     grep -Fxq -- "$*" "$chains/$chain"
     ;;
+  -D)
+    chain="$2"; shift 2
+    if [ "$chain" = FORWARD ] && [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then exit 1; fi
+    nf_delete "$chains/$chain" "$*"
+    ;;
   -I)
     chain="$2"; pos="$3"; shift 3
     if [ "$chain" = FORWARD ] && [ "${FAKE_FORWARD_BROKEN:-}" = 1 ]; then exit 0; fi
@@ -729,16 +734,20 @@ case "$1 $3" in
   *) exit 3 ;;
 esac
 `
+	firewall, err := filepath.Abs("scripts/sandbox-firewall.sh")
+	require.NoError(t, err, "test should resolve the firewall script")
 	setup := func(t *testing.T) *sandboxNetFixture {
 		f := newSandboxNetFixture(t)
 		require.NoError(t, os.WriteFile(filepath.Join(f.bin, "systemctl"), []byte(fakeSystemctl), 0o755), "fixture should write fake systemctl")
-		for _, network := range []string{sandboxNet, staticEgressNet} {
-			f.write(filepath.Join("etc", "143", "sandbox-firewall", network+".env"), "SUBNET=x\n")
-		}
+		// The gate runs the verifier through sudo; never reach the real one.
+		require.NoError(t, os.WriteFile(filepath.Join(f.bin, "sudo"), []byte("#!/usr/bin/env bash\necho \"sudo $*\" >> \"$FAKE_LOG\"\nexec \"$@\"\n"), 0o755), "fixture should write fake sudo")
+		f.env = append(f.env, "SANDBOX_FIREWALL="+firewall)
 		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
 		f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, nil)
-		f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "1\n")
-		f.write(filepath.Join("proc-bridge", "bridge-nf-call-ip6tables"), "1\n")
+		for _, network := range []string{sandboxNet, staticEgressNet} {
+			out, err := f.run("sandbox-firewall.sh", nil, network)
+			require.NoError(t, err, "apply should succeed for %s: %s", network, out)
+		}
 		f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), sandboxNet+" br-aaaaaaaaaaaa\n"+staticEgressNet+" br-bbbbbbbbbbbb\n")
 		return f
 	}
@@ -748,6 +757,7 @@ esac
 		f := setup(t)
 		out, err := f.run("check-sandbox-isolation.sh", nil)
 		require.NoError(t, err, "check should pass when both bridges were verified and the watcher is live: %s", out)
+		require.NotEqual(t, -1, indexOfCall(f.calls(), "sudo "+firewall+" --verify "+sandboxNet), "the gate should run a current privileged check of the live rules")
 	})
 	for name, tc := range map[string]struct {
 		env    []string
@@ -757,6 +767,9 @@ esac
 		"bridge never isolated": {mutate: func(t *testing.T, f *sandboxNetFixture) {
 			require.NoError(t, os.Remove(filepath.Join(f.root, "etc", "143", "sandbox-firewall", staticEgressNet+".env")), "test should drop one bridge's state")
 		}, want: "no verified sandbox-firewall.sh run for " + staticEgressNet},
+		"live rules changed since the last heartbeat": {mutate: func(t *testing.T, f *sandboxNetFixture) {
+			f.setChain("v4", "FORWARD", "-j DOCKER-FORWARD", "-j DOCKER-USER")
+		}, want: "live isolation rules for 143-sandbox did not verify"},
 		"bridged traffic bypasses iptables": {mutate: func(t *testing.T, f *sandboxNetFixture) {
 			f.write(filepath.Join("proc-bridge", "bridge-nf-call-iptables"), "0\n")
 		}, want: "net.bridge.bridge-nf-call-iptables is not 1"},
@@ -926,14 +939,24 @@ func TestSandboxNetpolicyCheckRepairsAndRecordsVerifiedBridges(t *testing.T) {
 		require.NoError(t, err, "repaired rules should verify: %s", out)
 	})
 
+	t.Run("moves the forwarding hook ahead of Docker's chains", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		f.setChain("v4", "FORWARD", "-j DOCKER-FORWARD", "-j DOCKER-USER")
+		out, err := f.run("sandbox-netpolicy.sh", nil, "check", sandboxNet, staticEgressNet)
+		require.NoError(t, err, "check should repair a hook that Docker's chains bypass: %s", out)
+		require.Equal(t, []string{"-j DOCKER-USER", "-j DOCKER-FORWARD"}, f.chain("v4", "FORWARD"), "DOCKER-USER should be first, exactly once")
+	})
+
 	t.Run("unrepairable", func(t *testing.T) {
 		t.Parallel()
 		f := setup(t)
+		f.write(filepath.Join("run", "sandbox-netpolicy.last-sync"), sandboxNet+" br-aaaaaaaaaaaa\n"+staticEgressNet+" br-bbbbbbbbbbbb\n")
 		f.setChain("v4", "FORWARD")
 		out, err := f.run("sandbox-netpolicy.sh", []string{"FAKE_FORWARD_BROKEN=1"}, "check", sandboxNet, staticEgressNet)
 		require.Error(t, err, "check must fail when isolation can't be enforced: %s", out)
 		require.Contains(t, out, "could not be repaired", "check should say isolation is not enforced")
-		require.Empty(t, heartbeat(f), "no heartbeat when a bridge can't be verified")
+		require.Empty(t, heartbeat(f), "a failed check must remove the earlier heartbeat, not leave it standing")
 	})
 }
 

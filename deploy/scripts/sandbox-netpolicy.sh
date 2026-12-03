@@ -289,6 +289,9 @@ check_all() {
     mkdir -p "$STATE_DIR"
     printf '%s' "$heartbeat" > "$STATE_DIR/sandbox-netpolicy.last-sync.tmp"
     mv -f "$STATE_DIR/sandbox-netpolicy.last-sync.tmp" "$STATE_DIR/sandbox-netpolicy.last-sync"
+  else
+    # Never leave an earlier success standing once isolation fails to verify.
+    rm -f "$STATE_DIR/sandbox-netpolicy.last-sync"
   fi
   return "$failed"
 }
