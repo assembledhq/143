@@ -144,7 +144,23 @@ func rejectRepositoryPolicyScope(w http.ResponseWriter, r *http.Request, hints o
 }
 
 func rejectRepositoryPolicyConfigScope(w http.ResponseWriter, r *http.Request, supplied map[string]json.RawMessage) bool {
-	return rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{
-		RepositoryID: supplied["repository_id"], PolicyRepositoryID: supplied["policy_repository_id"], Scope: supplied["scope"],
-	})
+	// Inspect every alias so a compatible value under one spelling cannot
+	// hide a repository hint under another spelling.
+	for key, value := range supplied {
+		var hints organizationPolicyScopeHints
+		switch {
+		case strings.EqualFold(key, "repository_id"):
+			hints.RepositoryID = value
+		case strings.EqualFold(key, "policy_repository_id"):
+			hints.PolicyRepositoryID = value
+		case strings.EqualFold(key, "scope"):
+			hints.Scope = value
+		default:
+			continue
+		}
+		if rejectRepositoryPolicyScope(w, r, hints) {
+			return true
+		}
+	}
+	return false
 }

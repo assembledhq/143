@@ -285,15 +285,39 @@ func TestCodeReviewHandler_PolicyEventValidatesEventName(t *testing.T) {
 
 func TestCodeReviewHandler_PutPolicyRejectsRepositoryScope(t *testing.T) {
 	t.Parallel()
-	repositoryID := uuid.New()
-	body, err := json.Marshal(map[string]any{"repository_id": repositoryID, "config": models.DefaultCodeReviewPolicyConfig()})
-	require.NoError(t, err, "repository-scoped policy request should marshal")
-	handler := NewCodeReviewHandler(nil, nil)
-	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/api/v1/code-review-policies", bytes.NewReader(body))
-	handler.PutPolicy(rr, req)
-	require.Equal(t, http.StatusBadRequest, rr.Code, "repository-scoped policy writes should be rejected")
-	require.Contains(t, rr.Body.String(), "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "repository-scoped writes should explain the organization-wide policy contract")
+	tests := []struct {
+		name, hints string
+		nested      bool
+	}{
+		{name: "top-level repository hint", hints: `"repository_id":"example"`},
+		{name: "nested mixed-case repository hint", hints: `"Repository_ID":"example"`, nested: true},
+		{name: "nested mixed-case alternate hint", hints: `"Policy_Repository_ID":"example"`, nested: true},
+		{name: "nested mixed-case scope with organization alias", hints: `"scope":"organization","Scope":"repository"`, nested: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			settings, err := json.Marshal(models.DefaultCodeReviewPolicyConfig())
+			require.NoError(t, err, "encode an otherwise valid organization configuration")
+			body := fmt.Sprintf(`{%s,"config":%s}`, tt.hints, settings)
+			if tt.nested {
+				body = fmt.Sprintf(`{"config":{%s,%s}}`, tt.hints, settings[1:len(settings)-1])
+			}
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "create a database fixture with no permitted write")
+			t.Cleanup(mock.Close)
+			handler := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
+			orgID := uuid.New()
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/code-review-policies", strings.NewReader(body))
+			ctx := middleware.WithOrgID(req.Context(), orgID)
+			req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: orgID, Role: models.RoleAdmin}))
+			rr := httptest.NewRecorder()
+			handler.PutPolicy(rr, req)
+			require.Equal(t, http.StatusBadRequest, rr.Code, "repository-scoped writes should be rejected")
+			require.Contains(t, rr.Body.String(), "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "the rejection should identify the scope hint")
+			require.NoError(t, mock.ExpectationsWereMet(), "scope mismatch should fail before database access")
+		})
+	}
 }
 
 func TestCodeReviewHandler_PutPolicyRejectsEmptyApprovalPolicyWithFieldDetails(t *testing.T) {

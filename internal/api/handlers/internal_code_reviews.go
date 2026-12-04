@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -367,7 +368,7 @@ func (h *InternalCodeReviewHandler) Policy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if h.policyCapabilities != nil {
-		resolved.Capabilities = h.policyCapabilities()
+		resolved.Capabilities = h.agentPolicyCapabilities()
 	}
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewResolvedPolicy]{Data: resolved})
 }
@@ -386,11 +387,19 @@ func (h *InternalCodeReviewHandler) RepositoryPolicy(w http.ResponseWriter, r *h
 		writeRepositoryPolicyError(w, r, err)
 		return
 	}
-	capabilities := map[string]bool{"repository_policy_writes": false}
+	writeRepositoryPolicy(w, state, h.agentPolicyCapabilities())
+}
+
+func (h *InternalCodeReviewHandler) agentPolicyCapabilities() map[string]bool {
+	var capabilities map[string]bool
 	if h.policyCapabilities != nil {
-		capabilities = h.policyCapabilities()
+		capabilities = maps.Clone(h.policyCapabilities())
 	}
-	writeRepositoryPolicy(w, state, capabilities)
+	if capabilities == nil {
+		capabilities = make(map[string]bool)
+	}
+	capabilities["repository_policy_writes"] = false
+	return capabilities
 }
 
 // UpdatePolicy saves a new version of the org's code review policy on behalf
