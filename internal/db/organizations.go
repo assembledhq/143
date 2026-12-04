@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -94,6 +95,61 @@ func (s *OrganizationStore) ListSandboxEgressAllowedHosts(ctx context.Context) (
 		out[id] = hosts
 	}
 	return out, rows.Err()
+}
+
+// ErrNoOrganizationChange can be returned by an UpdateLocked mutate func to
+// leave the row untouched (the transaction rolls back).
+var ErrNoOrganizationChange = errors.New("no organization change")
+
+// UpdateLocked reads the organization under a row lock, applies mutate and
+// writes its name and settings in the same transaction. Concurrent writers
+// therefore apply their changes to the current document instead of
+// overwriting it with a stale snapshot (which could, for example, restore a
+// sandbox egress host an admin just removed). Returns the row before and
+// after; if mutate returns ErrNoOrganizationChange, after equals before and
+// nothing is written.
+// lint:allow-no-orgid reason="organizations is the root tenant table; id IS the org"
+func (s *OrganizationStore) UpdateLocked(ctx context.Context, id uuid.UUID, mutate func(models.Organization) (models.Organization, error)) (before, after models.Organization, err error) {
+	starter, ok := s.db.(TxStarter)
+	if !ok {
+		return before, after, fmt.Errorf("organization store db does not support transactions")
+	}
+	tx, err := starter.Begin(ctx)
+	if err != nil {
+		return before, after, fmt.Errorf("begin organization update: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, name, settings, created_at, updated_at
+		FROM organizations
+		WHERE id = @id
+		FOR UPDATE`, pgx.NamedArgs{"id": id})
+	if err != nil {
+		return before, after, fmt.Errorf("lock organization: %w", err)
+	}
+	before, err = pgx.CollectOneRow(rows, pgx.RowToStructByName[models.Organization])
+	if err != nil {
+		return before, after, err
+	}
+	after, err = mutate(before)
+	if errors.Is(err, ErrNoOrganizationChange) {
+		return before, before, nil
+	}
+	if err != nil {
+		return before, after, err
+	}
+	if err := tx.QueryRow(ctx, `
+		UPDATE organizations
+		SET name = @name, settings = @settings, updated_at = now()
+		WHERE id = @id
+		RETURNING updated_at`, pgx.NamedArgs{"id": id, "name": after.Name, "settings": after.Settings}).Scan(&after.UpdatedAt); err != nil {
+		return before, after, fmt.Errorf("update organization: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return before, after, fmt.Errorf("commit organization update: %w", err)
+	}
+	return before, after, nil
 }
 
 // Update mutates the organization identified by org.ID.

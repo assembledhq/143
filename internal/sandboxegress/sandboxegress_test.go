@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -543,13 +544,25 @@ func TestServerChecksEveryHTTPRequest(t *testing.T) {
 	assert.Empty(t, out, "h2c upgrades are refused: the proxy couldn't see the multiplexed requests")
 }
 
-func TestForwardHTTPRequestsWebSocketThenRaw(t *testing.T) {
+func TestForwardHTTPRequestsRefusesUpgradesAndHugeHeads(t *testing.T) {
 	t.Parallel()
 	var dst strings.Builder
 	in := "GET /ws HTTP/1.1\r\nHost: a.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x05hello"
 	err := forwardHTTPRequests(&dst, strings.NewReader(in), func(string) string { return "" }, zerolog.Nop())
-	require.NoError(t, err)
-	assert.Equal(t, in, dst.String(), "the upgrade request and the frames after it are forwarded byte for byte")
+	require.ErrorIs(t, err, errRequestDenied, "upgrades end request-level checks, so they are refused")
+	assert.Empty(t, dst.String(), "nothing of the upgrade request is forwarded")
+
+	dst.Reset()
+	huge := "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\nGET / HTTP/1.1\r\nHost: a.example.com\r\nX-Pad: " + strings.Repeat("a", 512<<10) + "\r\n\r\n"
+	err = forwardHTTPRequests(&dst, strings.NewReader(huge), func(string) string { return "" }, zerolog.Nop())
+	require.Error(t, err, "an oversized request head ends the connection")
+	assert.Equal(t, "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n", dst.String(), "only the first, complete request was forwarded")
+
+	dst.Reset()
+	body := strings.Repeat("b", 1<<20)
+	post := "POST /up HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + body
+	require.NoError(t, forwardHTTPRequests(&dst, strings.NewReader(post), func(string) string { return "" }, zerolog.Nop()))
+	assert.Equal(t, post, dst.String(), "large bodies stream through (they aren't held as one block)")
 }
 
 func TestServerOrgGrantsExpireWhenNotRepublished(t *testing.T) {

@@ -6,21 +6,36 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 
 	"github.com/rs/zerolog"
 )
 
-var errRequestDenied = errors.New("request denied by sandbox egress policy")
+var (
+	errRequestDenied   = errors.New("request denied by sandbox egress policy")
+	errRequestHeadSize = errors.New("HTTP request head too large")
+)
 
-// meterReader keeps every byte read so the raw bytes of each request can be
-// forwarded unchanged once the request has been checked.
+// maxUnforwardedBytes bounds what the HTTP forwarder holds that it hasn't
+// sent upstream yet: one request head (64 KiB, the same cap as the initial
+// sniff) plus the read-ahead buffer. Bodies are forwarded as they are read.
+const maxUnforwardedBytes = maxSniffBytes + 32<<10
+
+// meterReader keeps the bytes read but not yet forwarded, so each request's
+// raw bytes can be sent unchanged once it has been checked.
 type meterReader struct {
-	r   io.Reader
-	buf []byte
+	r    io.Reader
+	buf  []byte
+	sent int
 }
 
 func (m *meterReader) Read(p []byte) (int, error) {
+	room := maxUnforwardedBytes - (len(m.buf) - m.sent)
+	if room <= 0 {
+		return 0, errRequestHeadSize
+	}
+	if len(p) > room {
+		p = p[:room]
+	}
 	n, err := m.r.Read(p)
 	m.buf = append(m.buf, p[:n]...)
 	return n, err
@@ -28,24 +43,24 @@ func (m *meterReader) Read(p []byte) (int, error) {
 
 // forwardHTTPRequests reads HTTP/1.x requests from src and forwards each to
 // dst byte for byte, but only after check(host) returns "" for its Host.
-// A denied request, or an upgrade to anything but WebSocket (h2c would
-// multiplex requests the proxy can no longer see), ends the connection.
-// After a WebSocket upgrade the rest of the stream is copied as is.
+// A denied request, an oversized request head, or any protocol upgrade ends
+// the connection: after an upgrade (WebSocket, h2c) the proxy could no
+// longer see which host later traffic is for, and the upstream might even
+// decline it and keep serving HTTP requests the proxy hasn't checked.
 func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) string, ev zerolog.Logger) error {
 	m := &meterReader{r: src}
 	br := bufio.NewReaderSize(m, 32<<10)
-	sent := 0
 	flush := func() error {
 		consumed := len(m.buf) - br.Buffered()
-		if consumed > sent {
-			if _, err := dst.Write(m.buf[sent:consumed]); err != nil {
+		if consumed > m.sent {
+			if _, err := dst.Write(m.buf[m.sent:consumed]); err != nil {
 				return err
 			}
-			sent = consumed
+			m.sent = consumed
 		}
-		if sent >= 64<<10 {
-			m.buf = append(m.buf[:0], m.buf[sent:]...)
-			sent = 0
+		if m.sent >= 64<<10 {
+			m.buf = append(m.buf[:0], m.buf[m.sent:]...)
+			m.sent = 0
 		}
 		return nil
 	}
@@ -55,6 +70,9 @@ func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) s
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
+			}
+			if errors.Is(err, errRequestHeadSize) {
+				ev.Warn().Str("decision", "blocked").Str("reason", "request_head_too_large").Msg("sandbox egress HTTP request blocked")
 			}
 			return err
 		}
@@ -66,9 +84,8 @@ func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) s
 			ev.Warn().Str("decision", "blocked").Str("request_host", host).Str("reason", reason).Msg("sandbox egress HTTP request blocked")
 			return errRequestDenied
 		}
-		upgrade := req.Header.Get("Upgrade")
-		if upgrade != "" && !strings.EqualFold(upgrade, "websocket") {
-			ev.Warn().Str("decision", "blocked").Str("upgrade", upgrade).Msg("sandbox egress HTTP upgrade blocked")
+		if upgrade := req.Header.Get("Upgrade"); upgrade != "" {
+			ev.Warn().Str("decision", "blocked").Str("upgrade", upgrade).Str("reason", "http_upgrade").Msg("sandbox egress HTTP upgrade blocked (use TLS)")
 			return errRequestDenied
 		}
 		if err := flush(); err != nil {
@@ -85,19 +102,6 @@ func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) s
 			if rerr != nil {
 				return rerr
 			}
-		}
-		if upgrade != "" {
-			// WebSocket: no more HTTP requests on this connection.
-			if n := br.Buffered(); n > 0 {
-				if _, err := io.CopyN(io.Discard, br, int64(n)); err != nil {
-					return err
-				}
-			}
-			if err := flush(); err != nil {
-				return err
-			}
-			_, err := io.Copy(dst, m.r)
-			return err
 		}
 	}
 }

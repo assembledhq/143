@@ -305,15 +305,20 @@ func (f *fakeOrgStore) GetByID(_ context.Context, _ uuid.UUID) (models.Organizat
 	return f.org, nil
 }
 
-func (f *fakeOrgStore) Update(_ context.Context, org *models.Organization) error {
+func (f *fakeOrgStore) UpdateLocked(_ context.Context, _ uuid.UUID, mutate func(models.Organization) (models.Organization, error)) (models.Organization, models.Organization, error) {
+	before := f.org
 	if f.updateErr != nil {
-		return f.updateErr
+		return before, before, f.updateErr
 	}
-	dup := *org
-	dup.Settings = append(json.RawMessage(nil), org.Settings...)
+	after, err := mutate(before)
+	if err != nil {
+		return before, before, err
+	}
+	dup := after
+	dup.Settings = append(json.RawMessage(nil), after.Settings...)
 	f.lastUpdate = &dup
 	f.org = dup
-	return nil
+	return before, dup, nil
 }
 
 func TestCredentialHandler_Delete_SelfHealsCappedLLMModel(t *testing.T) {
