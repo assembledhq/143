@@ -91,17 +91,23 @@ func NewCodeReviewStore(db DBTX) *CodeReviewStore {
 	return &CodeReviewStore{db: db, logger: zerolog.Nop(), publicationSlot: make(chan struct{}, 1)}
 }
 
-// FirstReviewerThreadStartedAt returns the first durable reviewer claim for
-// completion telemetry. A review with no reviewer execution returns nil.
-func (s *CodeReviewStore) FirstReviewerThreadStartedAt(ctx context.Context, orgID, sessionID uuid.UUID) (*time.Time, error) {
+// FirstSandboxStartedAt returns the first agent sandbox start recorded for a
+// review attempt, at or after since. container_usage_events rows are append
+// only; sessions.started_at and session_threads.started_at are reset on every
+// turn, so they would count a stalled agent turn as queue wait. Bounding by
+// since keeps a reused session's earlier attempts out of the measurement. A
+// review that never started a sandbox returns nil. since is a review's
+// database-stamped created_at, so the event's database-stamped created_at is
+// compared and reported; the worker-stamped started_at can lag it.
+func (s *CodeReviewStore) FirstSandboxStartedAt(ctx context.Context, orgID, sessionID uuid.UUID, since time.Time) (*time.Time, error) {
 	var startedAt *time.Time
 	err := s.db.QueryRow(ctx, `
-		SELECT MIN(started_at)
-		FROM session_threads
+		SELECT MIN(created_at)
+		FROM container_usage_events
 		WHERE org_id = $1 AND session_id = $2
-		  AND execution_mode = 'review'`, orgID, sessionID).Scan(&startedAt)
+		  AND created_at >= $3`, orgID, sessionID, since).Scan(&startedAt)
 	if err != nil {
-		return nil, fmt.Errorf("first reviewer thread start: %w", err)
+		return nil, fmt.Errorf("first review sandbox start: %w", err)
 	}
 	return startedAt, nil
 }

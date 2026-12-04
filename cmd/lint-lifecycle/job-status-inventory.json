@@ -331,6 +331,30 @@
       ]
     },
     {
+      "id": "internal/db/code_review_capacity.go:CodeReviewCodexCredentialBudget:sql:1",
+      "source_sha256": "728188dc84865803a0f4665dd9662802e2a94aa0764d8f4b75e3c4a493be60c9",
+      "classification": "runnable",
+      "action_0a": "Retain the same runnable/running commitments as fleet sandbox admission, scoped to one org: pending with finite run_at, or running. awaiting_start_control owns logical input but is not in-flight Codex demand. Keep this commitment definition shared with CodeReviewSandboxAvailable; do not make a parked retry executable without rechecking canonical admission authority.",
+      "reason": "The runnable CTE counts an org's in-flight reviews against its Codex credential budget, not durable input/dedupe ownership.",
+      "evidence": [
+        "internal/db/code_review_capacity.go:186",
+        "status = 'pending'",
+        "status = 'running'"
+      ],
+      "predicate_policies": [
+        {
+          "fact": "status = 'pending'",
+          "classification": "runnable",
+          "action_0a": "Pending finite-run_at demand remains runnable-only; parked wait is excluded."
+        },
+        {
+          "fact": "status = 'running'",
+          "classification": "lease-owned",
+          "action_0a": "Running execution remains in-flight credential demand."
+        }
+      ]
+    },
+    {
       "id": "internal/db/code_review_capacity.go:CodeReviewSandboxAvailable:sql:1",
       "source_sha256": "76d88da7daf155708be290dd7e1d40f71926bdae28aaeec15476d8d049aae452",
       "classification": "runnable",

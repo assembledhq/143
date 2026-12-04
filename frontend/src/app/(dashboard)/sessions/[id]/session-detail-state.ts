@@ -139,6 +139,38 @@ export function deriveEffectivePRStatus(prStatus?: PullRequestStatus | null, hea
   return prStatus ?? undefined;
 }
 
+/**
+ * started_at is reset on every turn. A code review runs many turns, so its
+ * timing starts at the attempt's first sandbox start; otherwise a stalled agent
+ * turn would read as time spent queued.
+ */
+export function sessionTimingStart(
+  session: Pick<SessionDetail, "origin" | "started_at" | "completed_at" | "first_sandbox_started_at">,
+): string | undefined {
+  const sandboxStart = session.first_sandbox_started_at;
+  if (session.origin !== "code_review" || !sandboxStart) {
+    return session.started_at;
+  }
+  // A recheck can start between the reads behind one detail response, pairing
+  // this attempt's completion with the next attempt's first sandbox start.
+  // started_at comes from the same row as completed_at, so it stays coherent.
+  if (session.completed_at && new Date(sandboxStart).getTime() > new Date(session.completed_at).getTime()) {
+    return session.started_at;
+  }
+  return sandboxStart;
+}
+
+// Live status payloads omit first_sandbox_started_at, so a code review's
+// Overview timing goes stale when a turn starts or settles. Refetch the detail
+// on each status change so it follows the current attempt.
+export function shouldRefreshCodeReviewTiming(
+  existing: Pick<SessionDetail, "origin" | "status"> | undefined,
+  updated: Pick<SessionDetail, "origin" | "status">,
+): boolean {
+  if ((updated.origin ?? existing?.origin) !== "code_review") return false;
+  return existing?.status !== updated.status;
+}
+
 export function hasMeaningfulDuration(startedAt?: string, completedAt?: string): boolean {
   if (!startedAt || !completedAt) return false;
   return new Date(completedAt).getTime() - new Date(startedAt).getTime() >= 1000;

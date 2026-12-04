@@ -651,7 +651,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 			event = event.Int64("github_review_id", *submission.GitHubReviewID)
 		}
 		event.Str("decision", string(decision.Decision)).Msg("completed code review")
-		logCodeReviewFirstReviewerStart(ctx, stores, reviewLog, job, metadata.CreatedAt)
+		logCodeReviewFirstSandboxStart(ctx, stores, reviewLog, job, metadata.CreatedAt)
 		reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
 		enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 		return nil
@@ -672,18 +672,18 @@ func codeReviewStageOutcome(ctx context.Context, err error) string {
 	return "failed"
 }
 
-func logCodeReviewFirstReviewerStart(ctx context.Context, stores *Stores, logger zerolog.Logger, job runCodeReviewPayload, reviewCreatedAt time.Time) {
-	startedAt, err := stores.CodeReviews.FirstReviewerThreadStartedAt(ctx, job.OrgID, job.SessionID)
+func logCodeReviewFirstSandboxStart(ctx context.Context, stores *Stores, logger zerolog.Logger, job runCodeReviewPayload, reviewCreatedAt time.Time) {
+	startedAt, err := stores.CodeReviews.FirstSandboxStartedAt(ctx, job.OrgID, job.SessionID, reviewCreatedAt)
 	if err != nil {
-		logger.Warn().Err(err).Msg("could not measure first reviewer thread start")
+		logger.Warn().Err(err).Msg("could not measure first review sandbox start")
 		return
 	}
-	if startedAt == nil || startedAt.Before(reviewCreatedAt) {
-		logger.Info().Bool("reviewer_thread_started", false).Msg("completed review has no measurable reviewer thread start")
+	if startedAt == nil {
+		logger.Info().Bool("sandbox_started", false).Msg("completed review has no measurable sandbox start")
 		return
 	}
-	logger.Info().Int64("time_to_first_reviewer_thread_start_ms", startedAt.Sub(reviewCreatedAt).Milliseconds()).
-		Msg("completed code review first reviewer thread timing")
+	logger.Info().Int64("time_to_first_sandbox_start_ms", startedAt.Sub(reviewCreatedAt).Milliseconds()).
+		Msg("completed code review first sandbox timing")
 }
 
 func codeReviewTimingLogger(ctx context.Context, logger zerolog.Logger, job runCodeReviewPayload) zerolog.Logger {

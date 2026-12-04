@@ -245,21 +245,24 @@ func TestSessionDetail_MarshalJSON(t *testing.T) {
 					Source:      SessionPublicationSourceUser,
 				}}
 				policy := &SessionPublicationPolicy{CreatePRWhenAgentReady: true, ReviewMaxPasses: 2}
+				firstSandboxStartedAt := time.Date(2026, time.January, 5, 9, 2, 0, 0, time.UTC)
 				return SessionDetail{
-						Session:             newSessionJSONFixture(),
-						RepositoryFullName:  &repositoryFullName,
-						Threads:             threads,
-						Changesets:          changesets,
-						Publications:        publications,
-						ChangesetStackState: ChangesetStackStateOnePR,
-						PublicationPolicy:   policy,
+						Session:               newSessionJSONFixture(),
+						RepositoryFullName:    &repositoryFullName,
+						Threads:               threads,
+						Changesets:            changesets,
+						Publications:          publications,
+						ChangesetStackState:   ChangesetStackStateOnePR,
+						PublicationPolicy:     policy,
+						FirstSandboxStartedAt: &firstSandboxStartedAt,
 					}, map[string]any{
-						"repository_full_name":  repositoryFullName,
-						"threads":               threads,
-						"changesets":            changesets,
-						"publications":          publications,
-						"changeset_stack_state": ChangesetStackStateOnePR,
-						"publication_policy":    policy,
+						"repository_full_name":     repositoryFullName,
+						"threads":                  threads,
+						"changesets":               changesets,
+						"publications":             publications,
+						"changeset_stack_state":    ChangesetStackStateOnePR,
+						"publication_policy":       policy,
+						"first_sandbox_started_at": firstSandboxStartedAt,
 					}
 			},
 			populatesEveryDetailField: true,

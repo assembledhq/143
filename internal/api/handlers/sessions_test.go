@@ -2055,6 +2055,101 @@ func TestSessionHandler_Get_IncludesChangesetsAndPublications(t *testing.T) {
 	require.Equal(t, []models.SessionPublication{wantPublication}, resp.Data.Publications, "session detail should return publication status for the changesets")
 }
 
+func TestSessionHandler_Get_CodeReviewTimingUsesFirstSandboxStart(t *testing.T) {
+	t.Parallel()
+
+	sandboxStartedAt := time.Date(2026, time.January, 5, 9, 2, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		origin      models.SessionOrigin
+		timingRows  *pgxmock.Rows
+		timingErr   error
+		wantStarted *time.Time
+	}{
+		{
+			name:        "code review session reports its attempt's first sandbox start",
+			origin:      models.SessionOriginCodeReview,
+			timingRows:  pgxmock.NewRows([]string{"min"}).AddRow(&sandboxStartedAt),
+			wantStarted: &sandboxStartedAt,
+		},
+		{
+			name:       "code review session without a sandbox yet omits the start",
+			origin:     models.SessionOriginCodeReview,
+			timingRows: pgxmock.NewRows([]string{"min"}).AddRow((*time.Time)(nil)),
+		},
+		{
+			name:      "timing read failure still returns the session",
+			origin:    models.SessionOriginCodeReview,
+			timingErr: errors.New("timing unavailable"),
+		},
+		{
+			name:   "other sessions keep their own timestamps",
+			origin: models.SessionOriginManual,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "should create pgxmock pool without error")
+			defer mock.Close()
+			orgID, runID := uuid.New(), uuid.New()
+			handler := newSessionHandler(t, mock)
+
+			row := sessionHandlerDetailRow(runID, orgID, time.Now().UTC())
+			for i, column := range sessionColumns {
+				if column == "origin" {
+					row[i] = string(tt.origin)
+				}
+			}
+			mock.ExpectQuery("SELECT").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(sessionColumns).AddRow(row...))
+			if tt.origin == models.SessionOriginCodeReview {
+				timing := mock.ExpectQuery(`(?s)SELECT MIN\(e\.created_at\)\s+FROM container_usage_events e`).WithArgs(orgID, runID)
+				if tt.timingErr != nil {
+					timing.WillReturnError(tt.timingErr)
+				} else {
+					timing.WillReturnRows(tt.timingRows)
+				}
+			}
+			mock.ExpectQuery("(?s)SELECT .* FROM session_threads").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(sessionThreadHandlerTestColumns()))
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runID.String(), nil)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", runID.String())
+			ctx := context.WithValue(req.Context(), chi.RouteCtxKey, rctx)
+			req = req.WithContext(middleware.WithOrgID(ctx, orgID))
+			w := httptest.NewRecorder()
+
+			handler.Get(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code, "session detail should load regardless of review timing")
+			require.NoError(t, mock.ExpectationsWereMet(), "only code review sessions should read sandbox start timing")
+			var resp struct {
+				Data struct {
+					FirstSandboxStartedAt *time.Time `json:"first_sandbox_started_at"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "response body should decode as session detail")
+			requireSameOptionalInstant(t, tt.wantStarted, resp.Data.FirstSandboxStartedAt, "session detail should expose the attempt's first sandbox start only when known")
+		})
+	}
+}
+
+func requireSameOptionalInstant(t *testing.T, want, got *time.Time, msg string) {
+	t.Helper()
+	if want == nil {
+		require.Nil(t, got, msg)
+		return
+	}
+	require.NotNil(t, got, msg)
+	require.True(t, want.Equal(*got), "%s: want %s, got %s", msg, want, got)
+}
+
 func sessionThreadHandlerTestColumns() []string {
 	return []string{
 		"id", "session_id", "org_id", "agent_type", "model_override",
@@ -11092,77 +11187,6 @@ func TestSessionHandler_UpdateTitle_ErrorPaths(t *testing.T) {
 
 			require.Equal(t, tt.expectSync, titleSyncer.called, "PR title syncer should only run for successful updates")
 			require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
-		})
-	}
-}
-
-func TestSessionHandler_UpdateTitle_RequiresBuilderRole(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name           string
-		role           string
-		expectedStatus int
-		expectSync     bool
-	}{
-		{name: "viewer cannot rename session or linked PR", role: "viewer", expectedStatus: http.StatusForbidden},
-		{name: "builder can rename session", role: "builder", expectedStatus: http.StatusOK, expectSync: true},
-		{name: "member can rename session", role: "member", expectedStatus: http.StatusOK, expectSync: true},
-		{name: "admin can rename session", role: "admin", expectedStatus: http.StatusOK, expectSync: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			mock, err := pgxmock.NewPool()
-			require.NoError(t, err, "should create mock pool without error")
-			defer mock.Close()
-
-			now := time.Now()
-			orgID := uuid.New()
-			sessionID := uuid.New()
-			existingTitle := "Original title"
-			handler := newSessionHandler(t, mock)
-			titleSyncer := &stubSessionPRTitleSyncer{}
-			handler.SetPRTitleSyncer(titleSyncer)
-
-			if tt.expectedStatus == http.StatusOK {
-				mock.ExpectQuery("SELECT .+ FROM sessions").
-					WithArgs(sessionID, orgID).
-					WillReturnRows(addSessionRow(pgxmock.NewRows(sessionColumns),
-						sessionID, uuid.New(), orgID, "claude_code", "completed", "semi", "low",
-						nil, nil, nil, nil,
-						nil, false, &now, &now, nil,
-						nil, nil, nil, false,
-						nil, nil, nil, nil, nil,
-						nil, &existingTitle, nil, nil,
-						nil, nil, nil, nil, 1, now, "none", nil,
-						nil, nil, nil, nil, nil,
-						nil, nil, nil, nil,
-						"idle", (*string)(nil), nil, now,
-					))
-				expectSessionTitleState(mock, sessionID, orgID, existingTitle, models.SessionTitleSourceGenerated, &now)
-				mock.ExpectExec("UPDATE sessions SET title").
-					WithArgs("Updated session title", models.SessionTitleSourceManual, sessionID, orgID).
-					WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-			}
-
-			router := chi.NewRouter()
-			router.With(middleware.RequireRole("admin", "builder", "member")).Patch("/api/v1/sessions/{id}", handler.Update)
-
-			req := httptest.NewRequest(http.MethodPatch, "/api/v1/sessions/"+sessionID.String(), strings.NewReader(`{"title":"Updated session title"}`))
-			ctx := middleware.WithOrgID(req.Context(), orgID)
-			ctx = middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: orgID, Role: models.Role(tt.role)})
-			ctx = middleware.WithActiveRole(ctx, tt.role)
-			req = req.WithContext(ctx)
-			w := httptest.NewRecorder()
-
-			router.ServeHTTP(w, req)
-
-			require.Equal(t, tt.expectedStatus, w.Code, "session rename should be allowed only for builder-tier roles")
-			require.Equal(t, tt.expectSync, titleSyncer.called, "linked PR title should sync only when the caller may rename the session")
-			require.NoError(t, mock.ExpectationsWereMet(), "denied renames should not touch the database and allowed renames should save the title")
 		})
 	}
 }

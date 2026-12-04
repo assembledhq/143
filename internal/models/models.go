@@ -473,6 +473,10 @@ type SessionDetail struct {
 	Publications        []SessionPublication      `json:"publications,omitempty"`
 	ChangesetStackState ChangesetStackState       `json:"changeset_stack_state"`
 	PublicationPolicy   *SessionPublicationPolicy `json:"publication_policy,omitempty"`
+	// FirstSandboxStartedAt is the first agent sandbox start of a code review
+	// session's current attempt. Started_at is reset on every turn, so review
+	// timing is shown from this value instead.
+	FirstSandboxStartedAt *time.Time `json:"first_sandbox_started_at,omitempty"`
 }
 
 type SessionPublicationPolicy struct {

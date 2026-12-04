@@ -105,7 +105,7 @@ Do not claim that an in-process reservation coordinates separate executor proces
 
 Acceptance: two simultaneous reviewer lanes create one sandbox and one checkout on the healthy path. Known wrong-node/full-node placement is redirected before executor launch. Real PostgreSQL concurrency tests prove dedupe, lease-loss fencing, crash recovery, and cancellation before readiness. Report capacity rejections, sibling races, wrong-node redirects, executor launches, and time to first reviewer execution per completed review.
 
-The current completion log reports time to first reviewer **thread start**, a proxy for execution start; it does not measure first agent token. Derive production percentiles from review/session-scoped logs after rollout and compare them with M0 before marking the latency acceptance complete.
+The current completion log reports `time_to_first_sandbox_start_ms`: the first `container_usage_events.created_at` at or after the review's creation, a proxy for execution start; it does not measure first agent token. It uses the database-stamped `created_at` because the review's creation is also stamped by the database, and the worker-stamped `started_at` can lag it. (It replaced a thread-start measure, which per-turn `started_at` resets made unreliable.) Derive production percentiles from review/session-scoped logs after rollout and compare them with M0 before marking the latency acceptance complete.
 
 #### Preparation-completion wake
 

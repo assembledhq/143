@@ -53,6 +53,7 @@ func TestLoad_UsesDefaults(t *testing.T) {
 	t.Setenv("CODE_REVIEW_HISTORY_ENABLED", "")
 	t.Setenv("CODE_REVIEW_DISPUTE_REASSESSMENTS_ENABLED", "")
 	t.Setenv("CODE_REVIEW_DISPUTE_MAX_ACTIVE_REASSESSMENTS", "")
+	t.Setenv("CODE_REVIEW_CODEX_REVIEWS_PER_CREDENTIAL", "")
 
 	cfg := Load()
 
@@ -91,6 +92,7 @@ func TestLoad_UsesDefaults(t *testing.T) {
 	require.True(t, cfg.PagerDutyIntegrationEnabled, "Load should enable PagerDuty integration by default")
 	require.True(t, cfg.CodeReviewDisputeReassessmentsEnabled, "Load should enable guarded dispute reassessments by default")
 	require.Equal(t, 1000, cfg.CodeReviewDisputeMaxActiveReassessments, "Load should retain a positive operator-wide reassessment ceiling by default")
+	require.Equal(t, 9, cfg.CodeReviewCodexReviewsPerCredential, "Load should pace Codex review admission per subscription by default")
 	require.True(t, cfg.AgentPRPublicationEnabled, "Load should enable agent PR publication after staged rollout")
 	require.True(t, cfg.AgentPRPromptEnabled, "Load should enable the agent PR prompt after staged rollout")
 	require.True(t, cfg.PrePRReviewEnabled, "Load should enable pre-PR review after staged rollout")
@@ -177,6 +179,7 @@ func TestLoad_UsesEnvironmentOverrides(t *testing.T) {
 	t.Setenv("CODE_REVIEW_HISTORY_ENABLED", "true")
 	t.Setenv("CODE_REVIEW_DISPUTE_REASSESSMENTS_ENABLED", "false")
 	t.Setenv("CODE_REVIEW_DISPUTE_MAX_ACTIVE_REASSESSMENTS", "25")
+	t.Setenv("CODE_REVIEW_CODEX_REVIEWS_PER_CREDENTIAL", "0")
 	t.Setenv("SANDBOX_HEALTH_CHECK_IMAGE", "registry.example.com/health/busybox:1.36.1")
 	t.Setenv("PAGERDUTY_OAUTH_CLIENT_ID", "pd-client")
 	t.Setenv("PAGERDUTY_OAUTH_CLIENT_SECRET", "pd-secret")
@@ -212,6 +215,7 @@ func TestLoad_UsesEnvironmentOverrides(t *testing.T) {
 	require.True(t, cfg.CodeReviewHistoryEnabled, "Load should read the review history rollout flag")
 	require.False(t, cfg.CodeReviewDisputeReassessmentsEnabled, "Load should parse the dispute reassessment kill switch")
 	require.Equal(t, 25, cfg.CodeReviewDisputeMaxActiveReassessments, "Load should parse the operator-wide active reassessment ceiling")
+	require.Equal(t, 0, cfg.CodeReviewCodexReviewsPerCredential, "Load should let operators disable Codex review pacing")
 	require.Equal(t, "registry.example.com/health/busybox:1.36.1", cfg.SandboxHealthCheckImage, "Load should read SANDBOX_HEALTH_CHECK_IMAGE from the environment")
 	require.Equal(t, "pd-client", cfg.PagerDutyOAuthClientID, "Load should read PAGERDUTY_OAUTH_CLIENT_ID from the environment")
 	require.Equal(t, "pd-secret", cfg.PagerDutyOAuthClientSecret, "Load should read PAGERDUTY_OAUTH_CLIENT_SECRET from the environment")
