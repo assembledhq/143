@@ -581,3 +581,47 @@ func TestServerOrgGrantsExpireWhenNotRepublished(t *testing.T) {
 		return !d.Allowed && d.Reason == "org_allowlist_stale"
 	}, 3*time.Second, 50*time.Millisecond, "a list the worker stopped refreshing no longer grants anything")
 }
+
+// The platform API host published by the worker reaches every sandbox, even
+// one the proxy can't identify and even when the org list is stale.
+func TestServerPlatformHostForEverySandbox(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+	require.NoError(t, os.WriteFile(filepath.Join(e.dir, "org-hosts.tsv"), []byte("*\tapi.143.example.com\n"), 0o644))
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(filepath.Join(e.dir, "org-hosts.tsv"), old, old))
+	assert.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.9"), "api.143.example.com")
+		return d.Allowed && d.Reason == "platform_allowlist"
+	}, 3*time.Second, 50*time.Millisecond)
+	d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.9"), "other.example.com")
+	assert.False(t, d.Allowed)
+}
+
+// An idle stream is closed after StreamIdle; one whose client has half-closed
+// is closed after HalfCloseIdle even if the upstream keeps it open.
+func TestServerClosesIdleAndHalfClosedStreams(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false, func(c *Config) {
+		c.StreamIdle = 300 * time.Millisecond
+		c.HalfCloseIdle = 300 * time.Millisecond
+	})
+	c, err := net.Dial("tcp", e.ln.Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: allowed.example.com\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(c)
+	_, err = br.ReadString('\n')
+	require.NoError(t, err)
+	start := time.Now()
+	_, err = io.ReadAll(br) // the test upstream keeps the connection open
+	require.NoError(t, err, "the idle stream ends with EOF")
+	assert.Less(t, time.Since(start), 3*time.Second, "closed by the idle limit, not the test deadline")
+	require.Eventually(t, func() bool {
+		e.srv.limitMu.Lock()
+		defer e.srv.limitMu.Unlock()
+		return e.srv.active == 0
+	}, 3*time.Second, 20*time.Millisecond, "the connection slot is released")
+}

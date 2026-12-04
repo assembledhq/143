@@ -1673,9 +1673,15 @@ func buildServices(
 					if err != nil {
 						return nil, err
 					}
-					out := make(map[string][]string, len(byOrg))
+					out := make(map[string][]string, len(byOrg)+1)
 					for id, hosts := range byOrg {
 						out[id.String()] = hosts
+					}
+					// Every sandbox may reach the platform API (143-tools),
+					// including reused containers created without
+					// INTERNAL_API_URL in their environment.
+					if h := sandboxegress.HostFromURL(cfg.BaseURL); h != "" {
+						out[sandboxegress.PlatformHostsKey] = []string{h}
 					}
 					return out, nil
 				}, logger)

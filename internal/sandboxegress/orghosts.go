@@ -21,6 +21,11 @@ import (
 // database, removing a host from an org's settings takes effect for running
 // containers too (labels on a container can't change after it is created).
 
+// PlatformHostsKey is the org-hosts file entry that applies to every
+// sandbox on the host: the 143 API, which every sandbox's 143-tools calls
+// whatever configuration its container was created with.
+const PlatformHostsKey = "*"
+
 // ParseOrgHosts parses the org hosts file. Invalid lines and rules are
 // skipped: an org without a valid entry gets the base allowlist only.
 func ParseOrgHosts(r io.Reader) map[string][]string {

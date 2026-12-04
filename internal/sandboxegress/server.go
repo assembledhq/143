@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -71,6 +72,12 @@ type Config struct {
 	PolicyRecheck time.Duration
 	// ModeReload is how often the mode file may be re-read (default 2s).
 	ModeReload time.Duration
+	// StreamIdle closes a proxied stream after this long with no bytes in
+	// either direction (default 10m); HalfCloseIdle once one side has
+	// finished (default 60s). Together with the connection limits they keep
+	// idle or abandoned streams from holding slots other sandboxes need.
+	StreamIdle    time.Duration
+	HalfCloseIdle time.Duration
 	// MaxOrgHostsAge: org grants count only while the worker has
 	// re-published the org hosts file within this long (default 3m; it
 	// publishes every 30s). If the worker can't read the settings, a removed
@@ -79,8 +86,11 @@ type Config struct {
 }
 
 const (
-	defaultMaxConns          = 1024
-	defaultMaxConnsPerClient = 128
+	// 4096 streams at ~48 KiB each (buffers and goroutines) fit the proxy's
+	// 512 MiB limit; 64 per sandbox lets 64 sandboxes saturate their share
+	// before any is refused, well above a worker's sandbox capacity.
+	defaultMaxConns          = 4096
+	defaultMaxConnsPerClient = 64
 	defaultPolicyRecheck     = 2 * time.Second
 )
 
@@ -120,6 +130,12 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.ModeReload <= 0 {
 		cfg.ModeReload = 2 * time.Second
+	}
+	if cfg.StreamIdle <= 0 {
+		cfg.StreamIdle = 10 * time.Minute
+	}
+	if cfg.HalfCloseIdle <= 0 {
+		cfg.HalfCloseIdle = 60 * time.Second
 	}
 	if cfg.MaxOrgHostsAge <= 0 {
 		cfg.MaxOrgHostsAge = 3 * time.Minute
@@ -235,6 +251,13 @@ func (s *Server) Decide(clientIP netip.Addr, host string) (Decision, Client) {
 	}
 	if s.cfg.Base.Allows(host) {
 		return Decision{Allowed: true, Reason: "base_allowlist"}, client
+	}
+	// The platform API host published by the worker applies to every
+	// sandbox. It isn't revocable, so it doesn't expire with the org list.
+	if platform := s.orgs.get(s.cfg.Now())[PlatformHostsKey]; len(platform) > 0 {
+		if pl, err := NewAllowlist(platform); err == nil && pl.Allows(host) {
+			return Decision{Allowed: true, Reason: "platform_allowlist"}, client
+		}
 	}
 	if known && client.OrgID != "" {
 		// The org's current list, re-published by the worker, so a host
@@ -371,8 +394,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 			defer close(stop)
 			go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
 		}
-		spliceWith(conn, upstream, func() error {
-			return forwardHTTPRequests(upstream, io.MultiReader(bytes.NewReader(prefix), conn), func(reqHost string) string {
+		s.spliceWith(conn, upstream, func(clientReader io.Reader) error {
+			return forwardHTTPRequests(upstream, io.MultiReader(bytes.NewReader(prefix), clientReader), func(reqHost string) string {
 				if h, err := NormalizeHostname(reqHost); err != nil || h != strings.ToLower(strings.TrimSuffix(host, ".")) {
 					return "host_changed"
 				}
@@ -396,7 +419,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		defer close(stop)
 		go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
 	}
-	splice(conn, upstream)
+	s.splice(conn, upstream)
 }
 
 func (s *Server) recheck(stop <-chan struct{}, ev zerolog.Logger, clientIP netip.Addr, host string, passthrough bool, conns ...net.Conn) {
@@ -448,21 +471,24 @@ func (s *Server) resolvePublic(ctx context.Context, host string) (netip.Addr, er
 
 // spliceWith copies upstream to client raw and runs c2u for the client to
 // upstream direction.
-func spliceWith(client, upstream net.Conn, c2u func() error) {
+func (s *Server) spliceWith(client, upstream net.Conn, c2u func(clientReader io.Reader) error) {
+	st := newStreamState(s.cfg.StreamIdle, s.cfg.HalfCloseIdle)
 	done := make(chan struct{}, 2)
 	go func() {
 		buf := copyBuffers.Get().(*[]byte)
-		_, _ = io.CopyBuffer(client, upstream, *buf)
+		_, _ = io.CopyBuffer(client, idleReader{conn: upstream, st: st}, *buf)
 		copyBuffers.Put(buf)
 		closeWrite(client)
+		st.halfClose(client, upstream)
 		done <- struct{}{}
 	}()
 	go func() {
 		// On a refused request nothing more is forwarded: half-close the
 		// upstream so responses to requests already sent still reach the
 		// client, then the connection ends.
-		_ = c2u()
+		_ = c2u(idleReader{conn: client, st: st})
 		closeWrite(upstream)
+		st.halfClose(client, upstream)
 		done <- struct{}{}
 	}()
 	<-done
@@ -480,23 +506,81 @@ func closeWrite(c net.Conn) {
 // copyBuffers bounds per-connection memory: two 16 KiB buffers per stream.
 var copyBuffers = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
 
-func splice(a, b net.Conn) {
+func (s *Server) splice(a, b net.Conn) {
+	st := newStreamState(s.cfg.StreamIdle, s.cfg.HalfCloseIdle)
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
 		buf := copyBuffers.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, src, *buf)
+		_, _ = io.CopyBuffer(dst, idleReader{conn: src, st: st}, *buf)
 		copyBuffers.Put(buf)
-		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
+		closeWrite(dst)
+		st.halfClose(a, b)
 		done <- struct{}{}
 	}
 	go cp(a, b)
 	go cp(b, a)
 	<-done
 	<-done
+}
+
+// streamState bounds how long a proxied stream may sit idle: StreamIdle with
+// no bytes in either direction, or HalfCloseIdle once one side has finished
+// (a client that half-closes and then never reads would otherwise hold its
+// connection slot indefinitely).
+type streamState struct {
+	idleFor, halfIdleFor time.Duration
+	last                 atomic.Int64 // unix nanoseconds of the last byte in either direction
+	half                 atomic.Bool
+}
+
+func newStreamState(idle, halfIdle time.Duration) *streamState {
+	st := &streamState{idleFor: idle, halfIdleFor: halfIdle}
+	st.touch()
+	return st
+}
+
+func (st *streamState) touch() { st.last.Store(time.Now().UnixNano()) }
+
+func (st *streamState) idle() time.Duration {
+	if st.half.Load() {
+		return st.halfIdleFor
+	}
+	return st.idleFor
+}
+
+// halfClose records that one direction finished and pulls the other
+// direction's read deadline in to the half-close limit.
+func (st *streamState) halfClose(conns ...net.Conn) {
+	if st.half.Swap(true) {
+		return
+	}
+	for _, c := range conns {
+		_ = c.SetReadDeadline(time.Now().Add(st.halfIdleFor))
+	}
+}
+
+// idleReader reads from conn with a deadline that moves with activity in
+// either direction of the stream.
+type idleReader struct {
+	conn net.Conn
+	st   *streamState
+}
+
+func (r idleReader) Read(p []byte) (int, error) {
+	for {
+		_ = r.conn.SetReadDeadline(time.Now().Add(r.st.idle()))
+		n, err := r.conn.Read(p)
+		if n > 0 {
+			r.st.touch()
+			return n, err
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() &&
+			time.Since(time.Unix(0, r.st.last.Load())) < r.st.idle() {
+			continue // the other direction is still active
+		}
+		return n, err
+	}
 }
 
 // ListenerAddrString is a helper for logs.
