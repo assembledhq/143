@@ -895,6 +895,53 @@ describe('SessionDetailPage PR creation', () => {
     expect(screen.queryByRole('button', { name: 'Push changes' })).not.toBeInTheDocument();
   });
 
+  it('does not offer the primary branch recovery on a selected split pull request', async () => {
+    const now = '2026-07-15T12:00:00Z';
+    const primaryID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const splitID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const detail: SessionDetail = {
+      ...mockSessions[0],
+      status: 'completed',
+      snapshot_key: 'snap-abc',
+      pr_creation_state: 'succeeded',
+      has_unpushed_changes: true,
+      pr_push_state: 'failed',
+      pr_push_error: 'The PR branch changed since this session checkpoint.',
+      pr_push_error_code: 'branch_diverged',
+      threads: [],
+      changesets: [
+        {
+          id: primaryID, is_primary: true, order_index: 0,
+          title: 'Foundation', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/foundation',
+          created_at: now, updated_at: now,
+        },
+        {
+          id: splitID, is_primary: false, order_index: 1,
+          title: 'API integration', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: '143/foundation', working_branch: '143/api',
+          stacked_on_changeset_id: primaryID, worktree_path: '/workspace/api',
+          has_unpushed_changes: true, created_at: now, updated_at: now,
+        },
+      ],
+    };
+
+    server.use(
+      http.get('/api/v1/sessions/:id', () => HttpResponse.json({ data: detail } satisfies SingleResponse<SessionDetail>)),
+      http.get('/api/v1/sessions/:id/pr', ({ request }) => {
+        const changesetID = new URL(request.url).searchParams.get('changeset_id') ?? primaryID;
+        return HttpResponse.json({ data: { ...mockPR, id: `pr-${changesetID}`, changeset_id: changesetID, status: 'open' } });
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id={detail.id} />, { searchParams: { changeset: splitID } });
+
+    // The split's own unpushed changes keep a plain push available; the
+    // primary's diverged push must not turn it into a branch recovery.
+    expect(await screen.findByRole('button', { name: 'Push changes' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Continue from PR branch' })).not.toBeInTheDocument();
+  });
+
   it('hides Push changes when the PR already matches the latest session head', async () => {
     const sessionWithoutUnpushedChanges: Session = {
       ...mockSessions[0],

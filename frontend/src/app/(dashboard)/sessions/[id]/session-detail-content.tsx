@@ -5312,6 +5312,7 @@ export function SessionDetailContent({ id }: { id: string }) {
       setLocalPushActionError({
         code: err instanceof ApiError ? err.code : undefined,
         message: msg,
+        changesetID: context?.target.changesetID,
       });
       if (options?.resumeToken) {
         clearPRResumeParams();
@@ -6336,9 +6337,20 @@ export function SessionDetailContent({ id }: { id: string }) {
   }, []);
 
   const ghBlocked = ghStatus?.pr_authorship_mode === "user_required" && !ghStatus?.connected;
+  // The session's push state and error describe the primary's pull request;
+  // split pushes never write them. A split's action bar must not show the
+  // primary's push progress or offer its branch recovery, which would run in
+  // the primary workspace.
+  const selectedPushState = selectedIsPrimary ? session?.pr_push_state : undefined;
+  const selectedPushError = selectedIsPrimary ? session?.pr_push_error : undefined;
+  const selectedPushErrorCode = selectedIsPrimary ? session?.pr_push_error_code : undefined;
+  const selectedLocalPushActionError = localPushActionError &&
+    (!localPushActionError.changesetID || localPushActionError.changesetID === selectedChangeset?.id)
+    ? localPushActionError
+    : null;
   const pushBranchDiverged =
-    session?.pr_push_error_code === "branch_diverged" ||
-    localPushActionError?.code === "PR_BRANCH_DIVERGED";
+    selectedPushErrorCode === "branch_diverged" ||
+    selectedLocalPushActionError?.code === "PR_BRANCH_DIVERGED";
 
   const createPRFromKeyboard = useCallback(() => {
     if (localPRState !== "idle" || createPRMutation.isPending) {
@@ -6584,7 +6596,7 @@ export function SessionDetailContent({ id }: { id: string }) {
   // alongside Resolve conflicts / Fix tests / Merge so all PR-level
   // actions live in one place, while still hiding Push changes when the
   // latest session head already matches the remote PR branch.
-  const pushState = session.pr_push_state;
+  const pushState = selectedPushState;
   const queueingPush = localPushState === "submitting";
   const pushingChanges =
     (localPushState === "queued" && pushState !== "failed" && pushState !== "succeeded") ||
@@ -6605,10 +6617,10 @@ export function SessionDetailContent({ id }: { id: string }) {
     queueingPush,
     pushingChanges,
     pushState,
-    pushError: session.pr_push_error,
-    pushErrorCode: session.pr_push_error_code,
-    localError: localPushActionError?.message,
-    localErrorCode: localPushActionError?.code,
+    pushError: selectedPushError,
+    pushErrorCode: selectedPushErrorCode,
+    localError: selectedLocalPushActionError?.message,
+    localErrorCode: selectedLocalPushActionError?.code,
   });
   const showPushAction = pushAction.visible;
   const pushActionLabel = pushAction.label;
@@ -6717,7 +6729,7 @@ export function SessionDetailContent({ id }: { id: string }) {
           label: pushActionLabel,
           disabled: pushActionDisabled,
           spinning: pushActionSpinning || (pushActionRequiresBranchSync && continueFromPRBranchMutation.isPending),
-          showError: pushState === "failed" || !!localPushActionError,
+          showError: pushState === "failed" || !!selectedLocalPushActionError,
           title: pushActionTitle,
           onClick: () => {
             if (pushActionRequiresBranchSync) {
