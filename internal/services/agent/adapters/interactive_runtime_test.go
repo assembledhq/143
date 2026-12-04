@@ -327,7 +327,6 @@ type scriptedInteractiveHandle struct {
 	stderrW *io.PipeWriter
 
 	honorInterrupt bool
-	exitAfterWrite *int
 
 	mu         sync.Mutex
 	interrupts int
@@ -346,24 +345,22 @@ func newScriptedInteractiveHandle(stdout, stderr []string, honorInterrupt bool, 
 		stderrR:        stderrR,
 		stderrW:        stderrW,
 		honorInterrupt: honorInterrupt,
-		exitAfterWrite: exitAfterWrite,
 		done:           make(chan struct{}),
 	}
-	var writers sync.WaitGroup
-	writers.Add(2)
-	go writeScriptedLines(&writers, stdoutW, stdout)
-	go writeScriptedLines(&writers, stderrW, stderr)
-	if exitAfterWrite != nil {
-		go func() {
-			writers.Wait()
+	// Stderr is written before stdout so a stdout line that triggers an
+	// abort cannot close the pipes before the stderr script is delivered.
+	// Pipe writes return once the runtime has read them.
+	go func() {
+		writeScriptedLines(stderrW, stderr)
+		writeScriptedLines(stdoutW, stdout)
+		if exitAfterWrite != nil {
 			h.finish(*exitAfterWrite)
-		}()
-	}
+		}
+	}()
 	return h
 }
 
-func writeScriptedLines(wg *sync.WaitGroup, w *io.PipeWriter, lines []string) {
-	defer wg.Done()
+func writeScriptedLines(w *io.PipeWriter, lines []string) {
 	for _, line := range lines {
 		if _, err := io.WriteString(w, line+"\n"); err != nil {
 			return
