@@ -449,6 +449,23 @@ describe("useAutosave", () => {
     expect(queryClient.getQueryData(queryKey)).toEqual({ data: { settings: { existing: "value" } } });
   });
 
+  it("keeps an edit matching cached data after the latest settings read failed", async () => {
+    const key = ["settings", "failed-refresh"];
+    const payload = { settings: { max_session_duration_seconds: 3600 } };
+    queryClient.setQueryData(key, { data: payload });
+    await expect(queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => Promise.reject(new Error("Settings read failed")),
+    })).rejects.toThrow("Settings read failed");
+    expect(queryClient.getQueryState(key)).toMatchObject({ status: "error", fetchStatus: "idle", data: { data: payload } });
+    const mutationFn = vi.fn().mockResolvedValue(undefined);
+    const editor = renderHook(() => useAutosave({ queryKey: key, mutationFn, applyOptimistic }), {
+      wrapper: makeWrapper(queryClient),
+    });
+    act(() => editor.result.current.save(payload));
+    await waitFor(() => expect(mutationFn).toHaveBeenCalledExactlyOnceWith(payload));
+  });
+
   it("skips dispatch when the optimistic end state is unchanged", async () => {
     const mutationFn = vi.fn().mockResolvedValue(undefined);
     const queryKey = ["settings", "test-noop"];

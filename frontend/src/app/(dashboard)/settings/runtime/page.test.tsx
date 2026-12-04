@@ -144,7 +144,7 @@ describe("RuntimeSettingsPage", () => {
     act(() => setActiveOrgId(previousOrg));
   });
 
-  it.each(["blur", "debounce", "earlier visit only"])("persists the latest timeout when the workspace returns during a save (%s)", async (commit) => {
+  it.each(["blur", "debounce", "earlier visit only", "return refresh only"])("persists the latest timeout when the workspace returns during a save (%s)", async (commit) => {
     vi.stubGlobal("matchMedia", vi.fn(() => ({
       matches: false, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
     })));
@@ -156,12 +156,20 @@ describe("RuntimeSettingsPage", () => {
     let finishSecond!: () => void;
     const first = new Promise<void>((resolve) => { finishFirst = resolve; });
     const second = new Promise<void>((resolve) => { finishSecond = resolve; });
+    let finishRefresh!: () => void;
+    const refresh = new Promise<void>((resolve) => { finishRefresh = resolve; });
+    let refreshStarted = false;
     let seconds = 3600;
     const writes: number[] = [];
     server.use(
-      http.get("/api/v1/settings", ({ request }) => {
+      http.get("/api/v1/settings", async ({ request }) => {
         const id = request.headers.get("X-Active-Org-ID");
-        return HttpResponse.json({ data: { id, settings: { max_session_duration_seconds: id === "org-1" ? seconds : 1800 } } });
+        const readSeconds = id === "org-1" ? seconds : 1800;
+        if (commit === "return refresh only" && id === "org-1" && readSeconds === 7200) {
+          refreshStarted = true;
+          await refresh;
+        }
+        return HttpResponse.json({ data: { id, settings: { max_session_duration_seconds: readSeconds } } });
       }),
       http.patch("/api/v1/settings", async ({ request }) => {
         expect(request.headers.get("X-Active-Org-ID")).toBe("org-1");
@@ -191,7 +199,11 @@ describe("RuntimeSettingsPage", () => {
       view.rerender(page("org-1"));
       await openSessionLifecycleControls();
       await waitFor(() => expect(field()).toHaveValue(60));
-      if (commit === "earlier visit only") {
+      if (commit === "earlier visit only" || commit === "return refresh only") {
+        if (commit === "return refresh only") {
+          finishFirst();
+          await waitFor(() => expect(refreshStarted).toBe(true));
+        }
         edit("6");
         edit("60");
         fireEvent.blur(field());
@@ -215,6 +227,7 @@ describe("RuntimeSettingsPage", () => {
       await waitFor(() => expect(writes).toEqual([7200, 120, 7200]));
       expect(seconds).toBe(7200);
     } finally {
+      finishRefresh();
       finishFirst();
       finishSecond();
     }
