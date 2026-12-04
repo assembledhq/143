@@ -7,9 +7,11 @@ import {
   waitFor,
   within,
 } from "@/test/test-utils";
+import { act } from "@testing-library/react";
 import { server } from "@/test/mocks/server";
 import { http, HttpResponse } from "msw";
 import AutomationDetailPage from "./page";
+import { setActiveOrgId } from "@/lib/active-org";
 import { AUTOMATION_GOAL_MAX_LENGTH } from "@/lib/automation-validation";
 
 const pushMock = vi.fn();
@@ -71,6 +73,7 @@ const selectEmojiOption = async (name: string) => {
 
 describe("AutomationDetailPage", () => {
   beforeEach(() => {
+    setActiveOrgId("org-1");
     currentUserRole.value = "member";
     pushMock.mockReset();
     toast.error.mockReset();
@@ -200,6 +203,38 @@ describe("AutomationDetailPage", () => {
     expect(intervalUnitTrigger).not.toHaveClass("text-base");
     expect(timezoneButton).not.toHaveClass("text-base");
     expect(screen.queryByText(/Run time is in/i)).not.toBeInTheDocument();
+  });
+
+  it("waits for the selected workspace before enabling automation edits", async () => {
+    setActiveOrgId(null);
+    const writes: Array<string | null> = [];
+    const automation = {
+      id: "auto-1", org_id: "org-1", repository_id: "repo-1", name: "Weekly audit",
+      goal: "Check release health", scope: "", enabled: true, timezone: "UTC",
+      base_branch: "main", interval_value: 1, interval_unit: "weeks",
+      created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+    };
+    server.use(
+      http.get("*/api/v1/automations/auto-1", () => HttpResponse.json({ data: automation })),
+      http.get("*/api/v1/automations/auto-1/runs*", () => HttpResponse.json({ data: [], meta: {} })),
+      http.patch("*/api/v1/automations/auto-1", ({ request }) => {
+        writes.push(request.headers.get("X-Active-Org-ID"));
+        return HttpResponse.json({ data: { ...automation, goal: "Check deployment health" } });
+      }),
+    );
+    renderWithProviders(<AutomationDetailPage />);
+    await screen.findByText("Weekly audit");
+    expect(screen.queryByRole("textbox", { name: "Goal" })).not.toBeInTheDocument();
+    expect(writes).toEqual([]);
+
+    act(() => setActiveOrgId("org-2"));
+    expect(screen.queryByRole("textbox", { name: "Goal" })).not.toBeInTheDocument();
+    act(() => setActiveOrgId("org-1"));
+    const goal = await screen.findByRole("textbox", { name: "Goal" });
+    fireEvent.focus(goal);
+    fireEvent.change(goal, { target: { value: "Check deployment health" } });
+    fireEvent.blur(goal);
+    await waitFor(() => expect(writes).toEqual(["org-1"]));
   });
 
   it("keeps everyday properties inline and only rare ones behind Advanced", async () => {

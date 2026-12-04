@@ -1,5 +1,6 @@
-import { getActiveOrgId, ORG_MEMBERSHIP_REVOKED_EVENT } from './active-org';
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, ORG_MEMBERSHIP_REVOKED_EVENT, RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, WORKSPACE_CHANGED_MESSAGE } from './active-org';
 import { normalizeAPIResponse } from './api-normalize';
+import type { Organization, SingleResponse } from './types';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
 
@@ -9,6 +10,7 @@ export class ApiError extends Error {
     message: string,
     public details?: unknown,
     public status?: number,
+    public organizationMembershipRevoked = false,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -48,7 +50,7 @@ function maybeDispatchRevoked(): void {
   window.dispatchEvent(new CustomEvent(ORG_MEMBERSHIP_REVOKED_EVENT));
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+async function request<T>(path: string, options?: RequestInit, { rejectRevokedOrganization = false } = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options?.headers as Record<string, string>),
@@ -83,7 +85,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     headers,
   });
 
-  if (typeof window !== 'undefined' && res.headers.get('X-Org-Membership-Revoked') === '1') {
+  const organizationMembershipRevoked = res.headers.get('X-Org-Membership-Revoked') === '1';
+  if (typeof window !== 'undefined' && organizationMembershipRevoked) {
     maybeDispatchRevoked();
   }
 
@@ -94,10 +97,25 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
       body?.error?.message || res.statusText,
       body?.error?.details,
       res.status,
+      organizationMembershipRevoked,
     );
   }
 
+  if (organizationMembershipRevoked && rejectRevokedOrganization) {
+    throw new ApiError('ORG_MEMBERSHIP_REVOKED', 'The active organization changed during the request.', undefined, res.status, true);
+  }
   return parseSuccessBody<T>(res);
+}
+
+// Older policy APIs do not echo the resolved organization. Label their reads
+// with the request's tab scope for display, without treating it as verified.
+async function readWorkspacePolicy<T extends object>(path: string) {
+  const requestOrganizationId = getActiveOrgId();
+  const result = await request<T>(path, undefined, { rejectRevokedOrganization: true });
+  if (getActiveOrgId() !== requestOrganizationId) {
+    throw new ApiError('CODE_REVIEW_POLICY_ORG_MISMATCH', 'The active organization changed during the request.');
+  }
+  return { ...result, requestOrganizationId };
 }
 
 function get<T>(path: string, options?: RequestInit): Promise<T> {
@@ -131,6 +149,31 @@ function patch<T>(path: string, body: unknown): Promise<T> {
   });
 }
 
+// The settings endpoint has no revision precondition. A later visit to the same
+// workspace must wait for its outstanding PATCH before sending another one.
+const settingsWrites = new Map<string, Promise<SingleResponse<Organization>>>();
+async function updateOrganizationSettings(data: Record<string, unknown>): Promise<SingleResponse<Organization>> {
+  const organization = getActiveOrgId();
+  if (!organization) throw new ApiError('WORKSPACE_SELECTION_REQUIRED', 'Select a workspace before changing its settings.');
+  const visit = getActiveOrgSelectionVersion();
+  const send = () => {
+    if (!isCurrentWorkspace(organization, visit)) throw new ApiError('AUTOSAVE_WORKSPACE_CHANGED', WORKSPACE_CHANGED_MESSAGE);
+    return patch<SingleResponse<Organization>>('/api/v1/settings', data);
+  };
+  const previous = settingsWrites.get(organization);
+  const write = previous ? previous.then(send, send) : send();
+  settingsWrites.set(organization, write);
+  try {
+    const response = await write;
+    if (response.data.id === organization && getActiveOrgId() === organization && visit !== getActiveOrgSelectionVersion()) {
+      window.dispatchEvent(new CustomEvent<string>(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, { detail: organization }));
+    }
+    return response;
+  } finally {
+    if (settingsWrites.get(organization) === write) settingsWrites.delete(organization);
+  }
+}
+
 function del<T>(path: string): Promise<T> {
   return request<T>(path, { method: 'DELETE' });
 }
@@ -155,7 +198,8 @@ async function uploadFile(file: File): Promise<{ url: string; file_name: string;
     body: formData,
   });
 
-  if (typeof window !== 'undefined' && res.headers.get('X-Org-Membership-Revoked') === '1') {
+  const organizationMembershipRevoked = res.headers.get('X-Org-Membership-Revoked') === '1';
+  if (typeof window !== 'undefined' && organizationMembershipRevoked) {
     maybeDispatchRevoked();
   }
 
@@ -166,10 +210,15 @@ async function uploadFile(file: File): Promise<{ url: string; file_name: string;
       body?.error?.message || res.statusText,
       body?.error?.details,
       res.status,
+      organizationMembershipRevoked,
     );
   }
 
   return res.json();
+}
+
+function repositoryPolicyPath(repositoryId: string): string {
+  return `/api/v1/repositories/${encodeURIComponent(repositoryId)}/code-review-policy`;
 }
 
 export const api = {
@@ -401,17 +450,44 @@ export const api = {
       patch<import('./types').SingleResponse<import('./types').CodeReviewDispute>>(`/api/v1/code-review-disputes/${disputeId}`, body),
     retry: (sessionId: string) =>
       post<import('./types').SingleResponse<import('./types').CodeReviewRetryResult>>(`/api/v1/code-reviews/${sessionId}/retry`),
-    getPolicy: () => get<import('./types').SingleResponse<import('./types').CodeReviewResolvedPolicy>>('/api/v1/code-review-policies'),
+    getPolicy: async () => {
+      const response = await readWorkspacePolicy<import('./types').SingleResponse<import('./types').CodeReviewResolvedPolicy>>('/api/v1/code-review-policies');
+      if (response.data.org_id !== undefined && response.requestOrganizationId !== null && response.data.org_id !== response.requestOrganizationId) {
+        throw new ApiError('CODE_REVIEW_POLICY_ORG_MISMATCH', 'The request resolved to a different organization.');
+      }
+      return response;
+    },
+    getRepositoryPolicy: (repositoryId: string) =>
+      get<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(repositoryPolicyPath(repositoryId)),
+    patchRepositoryPolicy: (repositoryId: string, body: import('./types').RepositoryPolicyPatch) =>
+      patch<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(repositoryPolicyPath(repositoryId), body),
+    applyRepositoryPolicyRevision: (repositoryId: string, revision: import('./types').RepositoryPolicyRevision, versionId?: string, preview = false) => {
+      const action = versionId ? `versions/${encodeURIComponent(versionId)}/restore` : 'reset';
+      return post<import('./types').SingleResponse<import('./types').RepositoryReviewPolicy>>(
+        `${repositoryPolicyPath(repositoryId)}/${action}${preview ? '/preview' : ''}`,
+        { expected_revision: revision },
+      );
+    },
+    listRepositoryPolicyVersions: (repositoryId: string, cursor?: string) =>
+      get<import('./types').ListResponse<import('./types').RepositoryPolicyVersion>>(
+        `${repositoryPolicyPath(repositoryId)}/versions?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      ),
+    compareRepositoryPolicyVersions: (repositoryId: string, newerId: string, olderId: string) => {
+      const searchParams = new URLSearchParams({ newer_id: newerId, older_id: olderId });
+      return get<import('./types').SingleResponse<import('./types').RepositoryPolicyComparison>>(
+        `${repositoryPolicyPath(repositoryId)}/compare?${searchParams.toString()}`,
+      );
+    },
     listPolicyVersions: (params?: { limit?: number; cursor?: string }) => {
       const searchParams = new URLSearchParams();
       if (params?.limit) searchParams.set('limit', String(params.limit));
       if (params?.cursor) searchParams.set('cursor', params.cursor);
       const qs = searchParams.toString();
-      return get<import('./types').ListResponse<import('./types').CodeReviewPolicyVersionSummary>>(`/api/v1/code-review-policies/versions${qs ? `?${qs}` : ''}`);
+      return readWorkspacePolicy<import('./types').ListResponse<import('./types').CodeReviewPolicyVersionSummary>>(`/api/v1/code-review-policies/versions${qs ? `?${qs}` : ''}`);
     },
     comparePolicyVersions: (newerId: string, olderId: string) => {
       const searchParams = new URLSearchParams({ newer_id: newerId, older_id: olderId });
-      return get<import('./types').SingleResponse<import('./types').CodeReviewPolicyComparison>>(`/api/v1/code-review-policies/compare?${searchParams.toString()}`);
+      return readWorkspacePolicy<import('./types').SingleResponse<import('./types').CodeReviewPolicyComparison>>(`/api/v1/code-review-policies/compare?${searchParams.toString()}`);
     },
     restorePolicyVersion: (policyId: string, expectedVersion: number) =>
       post<import('./types').SingleResponse<import('./types').CodeReviewPolicyRestoreResult>>(`/api/v1/code-review-policies/versions/${policyId}/restore`, {
@@ -432,7 +508,7 @@ export const api = {
       ),
     deleteGitHubTrigger: (repositoryId: string) =>
       del<void>(`/api/v1/code-review-github-trigger?repository_id=${encodeURIComponent(repositoryId)}`),
-    pendingSchedules: (cursor?: string, limit = 25) => get<import('./types').ListResponse<import('./types').CodeReviewScheduledTarget>>(`/api/v1/code-review-targets?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+    pendingSchedules: (cursor?: string, limit = 25) => readWorkspacePolicy<import('./types').ListResponse<import('./types').CodeReviewScheduledTarget>>(`/api/v1/code-review-targets?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
     requestReview: (prID: string, body: { request_id: string; mode: 'review_now' | 'recheck' | 'force_fresh'; reason?: string; override_size_limits?: boolean; override_review_session_id?: string; use_review_history?: boolean }) =>
       post<import('./types').SingleResponse<import('./types').CodeReviewRequestResponse>>(`/api/v1/pull-requests/${prID}/code-review/requests`, body),
     reviewNow: (prID: string, requestID: string) => api.codeReviews.requestReview(prID, { request_id: requestID, mode: 'review_now' }),
@@ -896,7 +972,11 @@ export const api = {
   },
   settings: {
     get: () => get<import('./types').SingleResponse<import('./types').Organization>>('/api/v1/settings'),
-    update: (data: Record<string, unknown>) => patch<import('./types').SingleResponse<import('./types').Organization>>('/api/v1/settings', data),
+    update: updateOrganizationSettings,
+    hasPendingWrite: () => {
+      const organization = getActiveOrgId();
+      return organization !== null && settingsWrites.has(organization);
+    },
     getAgentCapabilities: () =>
       get<import('./types').ListResponse<import('./types').AgentCapabilityDefinition>>('/api/v1/agent-capabilities'),
     getAgentCapabilityPolicy: () =>

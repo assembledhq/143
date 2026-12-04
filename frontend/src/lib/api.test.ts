@@ -9,6 +9,17 @@ describe('api client', () => {
     setActiveOrgId(null);
   });
 
+  it('rejects a legacy policy read that reports a revoked workspace without an org ID', async () => {
+    setActiveOrgId('org-1');
+    server.use(http.get('/api/v1/code-review-policies', () =>
+      HttpResponse.json({ data: { config: {} } }, { headers: { 'X-Org-Membership-Revoked': '1' } }),
+    ));
+    await expect(api.codeReviews.getPolicy()).rejects.toMatchObject({
+      organizationMembershipRevoked: true,
+      code: 'ORG_MEMBERSHIP_REVOKED',
+    });
+  });
+
   describe('issues', () => {
     it('fetches issues list', async () => {
       const mockData = {
@@ -685,7 +696,22 @@ describe('api client', () => {
       expect(result.data.name).toBe('Test Org');
     });
 
+    it('waits for workspace selection before sending a settings PATCH', async () => {
+      const writes: (string | null)[] = [];
+      server.use(http.patch('/api/v1/settings', ({ request }) => {
+        writes.push(request.headers.get('X-Active-Org-ID'));
+        return HttpResponse.json({ data: { id: 'org-1' } });
+      }));
+      setActiveOrgId(null);
+      await expect(api.settings.update({ name: 'Unscoped' })).rejects.toMatchObject({ code: 'WORKSPACE_SELECTION_REQUIRED' });
+      expect(writes).toEqual([]);
+      setActiveOrgId('org-1');
+      await api.settings.update({ name: 'Scoped' });
+      expect(writes).toEqual(['org-1']);
+    });
+
     it('updates settings', async () => {
+      setActiveOrgId('org-1');
       let capturedBody: unknown;
 
       server.use(

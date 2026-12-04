@@ -7,7 +7,15 @@ import { ErrorBoundary } from "@/components/error-boundary";
 import { ConnectivityNotice } from "@/components/connectivity-notice";
 import { ThemeProvider } from "@/components/theme-provider";
 import { DocumentTitle } from "@/components/document-title";
-import { ACTIVE_ORG_CHANGED_EVENT, getActiveOrgId } from "@/lib/active-org";
+import {
+  ACTIVE_ORG_CHANGED_EVENT,
+  RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT,
+  getActiveOrgId,
+  getActiveOrgSelectionVersion,
+  isCurrentWorkspace,
+} from "@/lib/active-org";
+import { ApiError } from "@/lib/api";
+import { queryKeys } from "@/lib/query-keys";
 
 export const DEFAULT_QUERY_STALE_TIME_MS = 30_000;
 export const DEFAULT_QUERY_GC_TIME_MS = 10 * 60_000;
@@ -20,6 +28,7 @@ function errorStatus(error: unknown): number | null {
 }
 
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (error instanceof ApiError && error.organizationMembershipRevoked) return false;
   const status = errorStatus(error);
   if (status !== null && status >= 400 && status < 500) {
     return false;
@@ -86,6 +95,23 @@ export function Providers({ children }: { children: React.ReactNode }) {
     window.addEventListener(ACTIVE_ORG_CHANGED_EVENT, handler);
     return () => window.removeEventListener(ACTIVE_ORG_CHANGED_EVENT, handler);
   }, []);
+
+  useEffect(() => {
+    const clientOrganization = getActiveOrgId();
+    const visit = getActiveOrgSelectionVersion();
+    const onEarlierVisitSaved = (event: Event) => {
+      const organizationId = (event as CustomEvent<string>).detail;
+      if (organizationId !== clientOrganization || !isCurrentWorkspace(organizationId, visit)) return;
+
+      const settings = { queryKey: queryKeys.settings.all, exact: true };
+      // An initial fetch may have started before the previous visit committed.
+      void queryClient.cancelQueries(settings).then(() => {
+        if (isCurrentWorkspace(organizationId, visit)) return queryClient.invalidateQueries(settings);
+      });
+    };
+    window.addEventListener(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, onEarlierVisitSaved);
+    return () => window.removeEventListener(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, onEarlierVisitSaved);
+  }, [queryClient]);
 
   useEffect(() => {
     // ── P-80 Shooting Star easter egg ──────────────────────────────────────────

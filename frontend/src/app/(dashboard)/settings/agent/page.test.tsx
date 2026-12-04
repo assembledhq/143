@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import { fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { createTestQueryClient, fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { notify } from "@/lib/notify";
 import { server } from "@/test/mocks/server";
 import type { CodingCredentialSummary } from "@/lib/types";
+import { act } from "@testing-library/react";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 import AgentPage from "./page";
 import { reorderRows } from "./credential-row-order";
 
@@ -70,6 +73,120 @@ function installHandlers() {
 }
 
 describe("Agent settings page", () => {
+  let previousOrg: string | null;
+  beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId("org-1");
+  });
+  afterEach(() => act(() => setActiveOrgId(previousOrg)));
+
+  it("waits for the workspace before editing coding defaults", async () => {
+    setActiveOrgId(null);
+    installHandlers();
+    renderWithProviders(<AgentPage />);
+    const model = screen.getByLabelText("Organization default Codex model");
+    expect(model).toBeDisabled();
+    expect(screen.getByLabelText("Organization default Claude Code reasoning")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add auth" })).toBeEnabled();
+    act(() => setActiveOrgId("org-1"));
+    await waitFor(() => expect(model).toBeEnabled());
+    expect(model).toHaveTextContent("gpt-5.6-sol");
+  });
+
+  it("explains how to finish Make default when the workspace changes during credential creation", async () => {
+    installHandlers();
+    const createdScopes: (string | null)[] = [];
+    const promotions: string[] = [];
+    const warning = vi.spyOn(notify, "warning");
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    server.use(
+      http.post("/api/v1/coding-credentials", async ({ request }) => {
+        createdScopes.push(request.headers.get("X-Active-Org-ID"));
+        await pending;
+        return HttpResponse.json({ id: "new-seat", org_id: "org-1", agent: "codex", priority: 2, status: "healthy" });
+      }),
+      http.patch("/api/v1/coding-credentials/reorder", () => { promotions.push("reorder"); return HttpResponse.json({}); }),
+      http.patch("/api/v1/settings", () => { promotions.push("settings"); return HttpResponse.json({}); }),
+    );
+    const user = userEvent.setup();
+    try {
+      renderWithProviders(<AgentPage />);
+      await user.click(screen.getByRole("button", { name: "Add auth" }));
+      const dialog = await screen.findByRole("dialog");
+      await user.click(within(dialog).getByRole("radio", { name: /API key/ }));
+      fireEvent.change(within(dialog).getByPlaceholderText("sk-..."), { target: { value: "synthetic-test-key" } });
+      await user.click(within(dialog).getByRole("combobox", { name: "Insertion point" }));
+      await user.click(screen.getByRole("option", { name: "Make default" }));
+      await user.click(within(dialog).getByRole("button", { name: "Save auth" }));
+      await waitFor(() => expect(createdScopes).toEqual(["org-1"]));
+      act(() => setActiveOrgId("org-2"));
+      release();
+      await waitFor(() => expect(warning).toHaveBeenCalledWith("Credential added", { description: expect.stringContaining("Set as default") }));
+      expect(promotions).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+
+  it("reports and repairs an interrupted credential promotion in the original workspace", async () => {
+    const partial = vi.spyOn(notify, "warning");
+    installHandlers();
+    const queryClient = createTestQueryClient();
+    let finishReorder!: () => void;
+    const reorderResponse = new Promise<void>((resolve) => { finishReorder = resolve; });
+    const reorderScopes: (string | null)[] = [];
+    const settingsWrites: { org: string | null; body: unknown }[] = [];
+    let order = ["a", "b"];
+    let defaultAgent = "codex";
+    server.use(
+      http.get("/api/v1/settings", ({ request }) => HttpResponse.json({ data: {
+        id: request.headers.get("X-Active-Org-ID"), settings: { default_agent_type: defaultAgent },
+      } })),
+      http.get("/api/v1/coding-credentials", () => HttpResponse.json({ data: order.map((id, i) => ({
+        id, org_id: "org-1", priority: i + 1, agent: id === "a" ? "codex" : "claude_code",
+        label: id === "a" ? "Seat A" : "Seat B", status: "healthy", auth_type: "subscription",
+      })), meta: {} })),
+      http.patch("/api/v1/coding-credentials/reorder", async ({ request }) => {
+        reorderScopes.push(request.headers.get("X-Active-Org-ID"));
+        const body = await request.json() as { ordered_ids: string[] };
+        order = body.ordered_ids;
+        await reorderResponse;
+        return HttpResponse.json({});
+      }),
+      http.patch("/api/v1/settings", async ({ request }) => {
+        const body = await request.json() as { settings: { default_agent_type: string } };
+        settingsWrites.push({ org: request.headers.get("X-Active-Org-ID"), body });
+        defaultAgent = body.settings.default_agent_type;
+        return HttpResponse.json({ data: { id: request.headers.get("X-Active-Org-ID"), settings: body.settings } });
+      }),
+    );
+    const first = renderWithProviders(<AgentPage />, { queryClient });
+    const [move] = await screen.findAllByRole("button", { name: "Move Seat B up" });
+    await waitFor(() => expect(move).toBeEnabled());
+    await userEvent.click(move);
+    await waitFor(() => expect(reorderScopes).toEqual(["org-1"]));
+    act(() => setActiveOrgId("org-2"));
+    first.unmount();
+    finishReorder();
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(settingsWrites).toEqual([]);
+    expect(order).toEqual(["b", "a"]);
+    expect(partial).toHaveBeenCalledWith(expect.stringMatching(/order saved/i), expect.anything());
+
+    act(() => setActiveOrgId("org-1"));
+    renderWithProviders(<AgentPage />);
+    await userEvent.click((await screen.findAllByRole("button", { name: "Edit Seat B" }))[0]);
+    const retry = screen.getByRole("button", { name: "Set as default" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(settingsWrites).toEqual([{
+      org: "org-1", body: { settings: { default_agent_type: "claude_code" } },
+    }]));
+    await waitFor(() => expect(retry).toBeDisabled());
+    expect(reorderScopes).toEqual(["org-1"]);
+  });
+
   it("renders the stack helper text without shared runtime controls", async () => {
     installHandlers();
 

@@ -3,6 +3,8 @@
 import { useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useWorkspaceSettings } from "@/hooks/use-workspace-settings";
+import { ErrorNotice } from "@/components/ui/error-notice";
 import { captureError } from "@/lib/errors";
 import { AutosaveIndicator } from "@/components/AutosaveIndicator";
 import { useAutosave } from "@/hooks/useAutosave";
@@ -38,9 +40,7 @@ import {
   ownerProviderForModel,
 } from "@/lib/model-constants";
 import type {
-  Organization,
   OrgSettings,
-  SingleResponse,
   CredentialSummary,
   ListResponse,
 } from "@/lib/types";
@@ -57,12 +57,8 @@ const EMPTY_PROVIDER_STATUS = {
 
 export default function LLMPage() {
   const queryClient = useQueryClient();
-
-  const { data: settings } = useQuery<SingleResponse<Organization>>({
-    queryKey: ["settings"],
-    queryFn: () => api.settings.get(),
-  });
-  const orgSettings = (settings?.data?.settings ?? {}) as OrgSettings;
+  const { workspaceId, organization, query: settingsQuery } = useWorkspaceSettings();
+  const orgSettings = (organization?.settings ?? {}) as OrgSettings;
 
   const { data: credentialsResp } = useQuery<ListResponse<CredentialSummary>>({
     queryKey: ["credentials"],
@@ -173,6 +169,7 @@ export default function LLMPage() {
     mutationFn: (payload) => api.settings.update(payload),
     applyOptimistic: applyOrgSettingsPatch,
     coalesce: coalesceSettingsPatch,
+    hasPendingWrite: api.settings.hasPendingWrite,
   });
 
   const keyMutation = useMutation({
@@ -286,6 +283,7 @@ export default function LLMPage() {
             project generation.
           </p>
           <DefaultModelCard
+            disabled={!organization}
             value={llmModel}
             reasoningEffort={reasoningEffort}
             modelGroups={enabledModelGroups}
@@ -303,6 +301,13 @@ export default function LLMPage() {
               })
             }
           />
+          {workspaceId && !organization && (settingsQuery.isError || settingsQuery.isSuccess) && (
+            <ErrorNotice
+              title="Could not load default model settings for this workspace."
+              action={{ label: "Retry", onClick: () => void settingsQuery.refetch() }}
+            />
+          )}
+          {!workspaceId && <p role="status" className="text-xs text-muted-foreground">Selecting workspace before editing the default model.</p>}
         </section>
 
         <section className="space-y-3">

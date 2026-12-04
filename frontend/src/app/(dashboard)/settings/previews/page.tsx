@@ -81,6 +81,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useWorkspaceSettings } from "@/hooks/use-workspace-settings";
 import { useOrgSettingsAutosave } from "@/hooks/use-org-settings-autosave";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { api, ApiError } from "@/lib/api";
@@ -99,7 +100,6 @@ import {
 } from "@/lib/settings-constants";
 import type {
   ListResponse,
-  Organization,
   OrgSettings,
   PreviewPolicySummary,
   PreviewSecretBundleRevealResult,
@@ -108,7 +108,6 @@ import type {
   PreviewSecretBundleSummary,
   PreviewSecretBundleUpsertRequest,
   Repository,
-  SingleResponse,
 } from "@/lib/types";
 
 const SECRET_FILE_KEY = "SECRET_FILE_CONTENT";
@@ -240,11 +239,8 @@ function AutoPreviewSection() {
     queryKey: queryKeys.repositories.all,
     queryFn: () => api.repositories.list(),
   });
-  const settingsQuery = useQuery<SingleResponse<Organization>>({
-    queryKey: queryKeys.settings.all,
-    queryFn: () => api.settings.get(),
-  });
-  const settings = (settingsQuery.data?.data.settings ?? {}) as OrgSettings;
+  const { organization } = useWorkspaceSettings();
+  const settings = (organization?.settings ?? {}) as OrgSettings;
   const poolValue =
     settings.preview_auto_pool_max_active ??
     DEFAULT_PREVIEW_AUTO_POOL_MAX_ACTIVE;
@@ -427,6 +423,7 @@ function AutoPreviewSection() {
           <Label htmlFor="preview-auto-pool">Concurrent auto-previews</Label>
           <Input
             id="preview-auto-pool"
+            disabled={!organization}
             inputMode="numeric"
             value={poolValue}
             onChange={(event) => {
@@ -449,6 +446,7 @@ function AutoPreviewSection() {
           </Label>
           <Input
             id="preview-session-prewarm-pool"
+            disabled={!organization}
             inputMode="numeric"
             value={sessionPrewarmPoolValue}
             onChange={(event) => {

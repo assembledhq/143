@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ReactNode,
 } from "react";
@@ -38,6 +39,7 @@ import { useAutosaveNumericField } from "@/hooks/useAutosaveNumericField";
 import { useOrgSettingsAutosave } from "@/hooks/use-org-settings-autosave";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { api } from "@/lib/api";
+import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { queryKeys } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 import {
@@ -1182,6 +1184,7 @@ function ResourceDefaultsSection() {
 
 export default function RuntimeSettingsPage() {
   usePageTitle("Sandboxes");
+  const organizationId = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null);
 
   return (
     <PageContainer size="default">
@@ -1191,15 +1194,21 @@ export default function RuntimeSettingsPage() {
             title="Sandboxes"
             description="Configure sandbox networking, capacity, and lifecycle defaults."
           />
-          <RuntimeSummary />
-          <SandboxNetworkSection />
-          <CapacityLimitsSection />
-          <SessionsAndCleanupSection />
-          <ResourceDefaultsSection />
-          <SettingsLastActivity
-            scopes={{ resource_type: "settings" }}
-            title="Sandbox settings activity"
-          />
+          {organizationId ? (
+            <>
+              <RuntimeSummary />
+              <SandboxNetworkSection />
+              <CapacityLimitsSection />
+              <SessionsAndCleanupSection />
+              <ResourceDefaultsSection />
+              <SettingsLastActivity
+                scopes={{ resource_type: "settings" }}
+                title="Sandbox settings activity"
+              />
+            </>
+          ) : (
+            <p role="status" className="text-muted-foreground">Selecting workspace before loading sandbox settings…</p>
+          )}
         </div>
       </TooltipProvider>
     </PageContainer>
