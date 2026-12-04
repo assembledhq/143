@@ -1,3 +1,4 @@
+import { replaceEqualDeep } from "@tanstack/react-query";
 import type { CodeReviewPolicyConfig, CodeReviewResolvedPolicy, SingleResponse } from "@/lib/types";
 
 export type PolicyPatch = { [key: string]: unknown };
@@ -21,6 +22,14 @@ export function overlappingPolicyFields(a: string[], b: string[]): boolean {
 
 export function policyFieldEdits(config: CodeReviewPolicyConfig): PolicyFieldEdit[] {
   return fields.get(config) ?? [];
+}
+
+// Compare the merge-patch result so deletions and arrays follow the same rules as the write.
+export function savedPolicyFields(draft: CodeReviewPolicyConfig, saved: CodeReviewPolicyConfig): PolicyFieldEdit[] {
+  const config = saved as unknown as PolicyPatch;
+  const applied = replaceEqualDeep(config, policyMerge(config, policyPatchFor(draft)));
+  const valueAt = (root: PolicyPatch, path: string[]) => path.reduce<unknown>((value, key) => isObject(value) ? value[key] : undefined, root);
+  return policyFieldEdits(draft).filter(({ path }) => valueAt(config, path) === valueAt(applied, path));
 }
 
 export function policyMerge(target: PolicyPatch, patch: PolicyPatch): PolicyPatch {

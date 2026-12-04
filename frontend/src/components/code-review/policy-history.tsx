@@ -4,7 +4,6 @@ import { useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Clock, History, RotateCcw } from "lucide-react";
 
-import { useAuth } from "@/hooks/use-auth";
 import { getActiveOrgId } from "@/lib/active-org";
 import { ApiError, api } from "@/lib/api";
 import { notify } from "@/lib/notify";
@@ -48,14 +47,13 @@ type LineDiffPart = {
   text: string;
 };
 
-export function CodeReviewPolicyHistory({ initiallyOpen = false, onClose, repositoryName = () => undefined, onSelectRepository }: {
+export function CodeReviewPolicyHistory({ isAdmin, initiallyOpen = false, onClose, repositoryName = () => undefined, onSelectRepository }: {
+  isAdmin: boolean;
   initiallyOpen?: boolean;
   onClose?: () => void;
   repositoryName?: (id: string) => string | undefined;
   onSelectRepository?: (id: string) => void;
-} = {}) {
-  const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
+}) {
   const organizationId = getActiveOrgId();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(initiallyOpen);

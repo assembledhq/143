@@ -1152,14 +1152,14 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       const org = drafts.organizationByConfig.get(draft);
       if (!org) return;
       if (!(error instanceof ApiError)) return;
-      if (error.organizationMembershipRevoked || [
+      const retainNewDraft = error.organizationMembershipRevoked || [
+        "AUTOSAVE_WORKSPACE_CHANGED",
         "CODE_REVIEW_POLICY_VERSION_CONFLICT",
         "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT",
         "CODE_REVIEW_POLICY_ORG_MISMATCH",
         "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE",
-      ].includes(error.code)) {
-        drafts.settleOrganization(org, draft, error);
-      }
+      ].includes(error.code);
+      drafts.settleOrganization(org, draft, error, !retainNewDraft);
       if (error.details && typeof error.details === "object" && "field" in error.details) {
         setInvalidPolicyField(String((error.details as { field: unknown }).field), org);
       }
@@ -1797,9 +1797,12 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                   : <ErrorNotice title={organizationDraftError.error.message} description="Your changes are available to retry on the latest version." />}
                 <div className="flex flex-wrap gap-2">
                   <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
-                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={() => {
+                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={async () => {
                       if (!readWritableOrganizationPolicy(policyDraftOrg)) return;
-                      const retry = drafts.retryOrganization(policyDraftOrg);
+                      const latest = await policyQuery.refetch({ cancelRefetch: false });
+                      if (!latest.isSuccess || !drafts.isActive() || !readWritableOrganizationPolicy(policyDraftOrg) ||
+                        drafts.organization.read(policyDraftOrg) !== organizationDraftError) return;
+                      const retry = drafts.retryOrganization(policyDraftOrg, latest.data.data.config);
                       if (retry) autosave.save(retry);
                     }}>Retry draft</Button>
                   </DisabledTooltip>
@@ -1972,6 +1975,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                 </div>
               </SectionGroup>
             {config ? <CodeReviewPolicyHistory
+              isAdmin={canManageOrganizationPolicy}
               initiallyOpen={organizationHistoryOpen}
               onClose={() => setOrganizationHistoryOpen(false)}
               repositoryName={policyRepositoryName}

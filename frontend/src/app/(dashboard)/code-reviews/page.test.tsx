@@ -887,6 +887,87 @@ it.each(["retry", "discard"])("keeps an organization draft through a network fai
   }
 });
 
+it.each([false, true])("reconciles a lost PATCH response before retrying the remaining organization draft (partial=%s)", async (partial) => {
+  mockCodeReviewBaseHandlers();
+  const guidance = "Already saved guidance.";
+  const instructions = "Still pending instructions.";
+  let saved = { ...policy.config };
+  const writes: Array<Partial<CodeReviewPolicyConfig>> = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, config: saved, policy: { version: writes.length ? 2 : 1 } } })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      const { config } = await request.json() as { config: Partial<CodeReviewPolicyConfig> };
+      writes.push(config);
+      if (writes.length === 1) {
+        saved = { ...saved, ...config };
+        return HttpResponse.error();
+      }
+      if (writes.length === 2) return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", message: "Temporarily unavailable" } }, { status: 503 });
+      if (writes.length === 3) return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_INVALID", message: "Invalid review instructions" } }, { status: 400 });
+      saved = { ...saved, ...config };
+      return HttpResponse.json({ data: { org_id: "org-1", version: 3 } });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  const edit = async (area: string, value: string) => {
+    const field = within(await screen.findByRole("region", { name: area })).getByRole("textbox");
+    await waitFor(() => expect(field).toBeEnabled());
+    act(() => { field.focus(); fireEvent.change(field, { target: { value } }); fireEvent.blur(field); });
+  };
+  await edit("Automated approval policy", guidance);
+  const retry = () => screen.getByRole("button", { name: "Retry draft" });
+  await screen.findByRole("button", { name: "Retry draft" });
+  if (partial) {
+    await userEvent.click(screen.getByRole("button", { name: "Add instructions" }));
+    await edit("Additional review instructions (optional)", instructions);
+    await screen.findByText("Temporarily unavailable");
+  }
+  await waitFor(() => expect(retry()).toBeEnabled());
+  await userEvent.click(retry());
+  if (partial) {
+    await screen.findByText("Invalid review instructions");
+    expect(screen.queryByText("Temporarily unavailable")).not.toBeInTheDocument();
+    expect(writes[2]).toEqual({ review_instructions: instructions });
+    await waitFor(() => expect(retry()).toBeEnabled());
+    await userEvent.click(retry());
+  }
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument());
+  expect(writes).toEqual(partial
+    ? [{ automated_approval_policy: guidance }, ...Array.from({ length: 3 }, () => ({ review_instructions: instructions }))]
+    : [{ automated_approval_policy: guidance }]);
+});
+
+it.each([
+  { workspaceRole: "admin", otherRole: "viewer" }, { workspaceRole: "viewer", otherRole: "admin" },
+] as const)("uses the selected workspace $workspaceRole role for organization history", async ({ workspaceRole, otherRole }) => {
+  mockCodeReviewBaseHandlers();
+  const reads = vi.fn();
+  server.use(
+    http.get("/api/v1/auth/me", () => HttpResponse.json({ data: {
+      id: "user-1", org_id: "org-2", name: "Policy editor", email: "editor@example.com", role: otherRole, created_at: "2026-01-01T00:00:00Z",
+    } satisfies User })),
+    http.get("/api/v1/auth/memberships", () => HttpResponse.json({ data: { active_org_id: "org-2", active_role: otherRole,
+      memberships: [{ org_id: "org-1", org_name: "First workspace", role: workspaceRole }],
+    } })),
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, capabilities: { repository_policy_writes: true } } })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: repositoryPolicyFixture(repo.id) })),
+    http.get("/api/v1/code-review-policies/versions", () => {
+      reads();
+      return HttpResponse.json({ data: [{ id: "policy-1", version: 1, active: true, summary: "Scoped history", changed_fields: [], created_at: "2026-06-25T09:00:00Z" }], meta: {} });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: workspaceRole === "admin" ? { tab: "policy", policy_repository_id: repo.id } : { tab: "policy" } });
+  if (workspaceRole === "admin") {
+    await userEvent.click(await screen.findByRole("button", { name: "Organization history" }));
+    const history = within(await screen.findByRole("dialog", { name: "Review policy history" }));
+    expect(await history.findByText(/Latest change: Scoped history/)).toBeInTheDocument();
+  } else {
+    await screen.findByText(/You have view-only access/);
+    expect(screen.queryByRole("button", { name: /Last activity:/ })).not.toBeInTheDocument();
+    expect(reads).not.toHaveBeenCalled();
+  }
+});
+
 it("keeps the last workspace policy and history read-only after a transient refresh failure", async () => {
   mockCodeReviewBaseHandlers();
   const queryClient = createTestQueryClient();
@@ -1313,7 +1394,7 @@ it("retains organization retry metadata when the page unmounts and the workspace
     rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
   });
   rerender(reviews);
-  expect(await screen.findByRole("button", { name: "Clear instructions" })).toBeEnabled();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Clear instructions" })).toBeEnabled());
   expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
   act(() => {
     setActiveOrgId("org-1");
@@ -1321,7 +1402,8 @@ it("retains organization retry metadata when the page unmounts and the workspace
     rerender(<DashboardDrafts><h1>Sessions</h1></DashboardDrafts>);
   });
   rerender(reviews);
-  await userEvent.click(await screen.findByRole("button", { name: "Retry draft" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Retry draft" })).toBeEnabled());
+  await userEvent.click(screen.getByRole("button", { name: "Retry draft" }));
   await waitFor(() => expect(writes).toEqual(Array.from({ length: 2 }, () => ({
     organization: "org-1",
     body: { config: { review_instructions: "" }, expected_version: 0, source: "reset" },

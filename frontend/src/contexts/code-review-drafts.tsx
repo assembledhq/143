@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useLayoutEffect, useState } from "react";
 import type { ApiError } from "@/lib/api";
-import { coalesceCodeReviewPolicy, overlappingPolicyFields, policyDraftFromFields, policyFieldEdits, retryPolicyDraft, type PolicyFieldEdit } from "@/lib/code-review-autosave";
+import { coalesceCodeReviewPolicy, overlappingPolicyFields, policyDraftFromFields, policyFieldEdits, retryPolicyDraft, savedPolicyFields, type PolicyFieldEdit } from "@/lib/code-review-autosave";
 import type { RepositoryPolicyDraftState } from "@/lib/repository-review-policy";
 import type { CodeReviewPolicyConfig, CodeReviewPolicyEditSource } from "@/lib/types";
 
@@ -41,13 +41,14 @@ function createCodeReviewDraftSession() {
   const session = {
     repository: createPolicyDraftStore<RepositoryPolicyDraftState>(),
     organization,
-    settleOrganization: (org: string, draft: CodeReviewPolicyConfig, error?: ApiError) => {
+    settleOrganization: (org: string, draft: CodeReviewPolicyConfig, error?: ApiError, retainedOnly = false) => {
       // Requests started in different workspace QueryClients may finish out of order.
       const results = resultsByOrg.get(org) ?? new Map<string, FieldResult>();
       resultsByOrg.set(org, results);
       for (const edit of policyFieldEdits(draft)) {
         const key = JSON.stringify(edit.path);
         const previous = results.get(key);
+        if (retainedOnly && (!previous?.failure || previous.order !== edit.order)) continue;
         if (previous && (previous.order > edit.order || (previous.order === edit.order && !previous.failure))) continue;
         const result: FieldResult = { path: edit.path, order: edit.order };
         if (error) result.failure = { value: edit.value, error, source: sourceByConfig.get(draft) };
@@ -73,14 +74,18 @@ function createCodeReviewDraftSession() {
       organization.change(org, { error: latest.error, draft: retry });
     },
     discardOrganization,
-    retryOrganization: (org: string) => {
+    retryOrganization: (org: string, saved: CodeReviewPolicyConfig) => {
       const pending = organization.read(org);
       if (!pending) return;
-      const retry = retryPolicyDraft(pending.draft);
+      const confirmed = savedPolicyFields(pending.draft, saved);
+      if (confirmed.length) session.settleOrganization(org, policyDraftFromFields(pending.draft, confirmed));
+      const remaining = organization.read(org);
+      if (!remaining) return;
+      const retry = retryPolicyDraft(remaining.draft);
       organizationByConfig.set(retry, org);
-      sourceByConfig.set(retry, sourceByConfig.get(pending.draft) ?? "manual");
+      sourceByConfig.set(retry, sourceByConfig.get(remaining.draft) ?? "manual");
       // Keep these fields pending at the retry's order until saved or discarded.
-      session.settleOrganization(org, retry, pending.error);
+      session.settleOrganization(org, retry, remaining.error);
       return retry;
     },
     organizationByConfig,

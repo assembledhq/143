@@ -35,10 +35,6 @@ vi.mock("@/lib/notify", () => ({
   notify: { success: mocks.success, error: mocks.error },
 }));
 
-vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: { id: "user-1", role: "admin" }, isLoading: false }),
-}));
-
 const versions: CodeReviewPolicyVersionSummary[] = [
   {
     id: "policy-3",
@@ -148,7 +144,7 @@ describe("CodeReviewPolicyHistory", () => {
 
   it("shows exact changes, Details, and restores history as a new version", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     const trigger = await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ });
     await user.click(trigger);
@@ -190,7 +186,7 @@ describe("CodeReviewPolicyHistory", () => {
       data: { policy: { id: "policy-3", org_id: "org-1", version: 3 } },
       requestOrganizationId: "org-1",
     });
-    renderWithProviders(<CodeReviewPolicyHistory initiallyOpen />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin initiallyOpen />);
 
     await userEvent.click(await screen.findByRole("button", { name: /Initial organization policy created/ }));
     expect(screen.getByText(/no earlier version to compare/i)).toBeInTheDocument();
@@ -208,7 +204,7 @@ describe("CodeReviewPolicyHistory", () => {
       ],
     }, 409));
     const select = vi.fn();
-    renderWithProviders(<CodeReviewPolicyHistory initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : "acme/worker"} onSelectRepository={select} />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : "acme/worker"} onSelectRepository={select} />);
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
     await user.click(await within(history).findByRole("button", { name: /Inline comment limit changed/ }));
     await user.click(within(history).getByRole("button", { name: "Restore as new version" }));
@@ -227,7 +223,7 @@ describe("CodeReviewPolicyHistory", () => {
     const user = userEvent.setup();
     mocks.listPolicyVersions.mockResolvedValue({ data: versions.slice(0, 2), meta: { next_cursor: "2" }, requestOrganizationId: "org-1" });
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
@@ -242,7 +238,7 @@ describe("CodeReviewPolicyHistory", () => {
     const user = userEvent.setup();
     mocks.listPolicyVersions.mockRejectedValueOnce(new Error("history unavailable"));
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: "Policy history unavailable" }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
@@ -271,7 +267,7 @@ describe("CodeReviewPolicyHistory", () => {
         },
       });
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
