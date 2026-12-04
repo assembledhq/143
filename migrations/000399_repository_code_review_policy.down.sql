@@ -7,7 +7,8 @@ DECLARE
 BEGIN
     LOOP
         BEGIN
-            LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+            -- Dropping the foreign key needs ACCESS EXCLUSIVE on its parent.
+            LOCK TABLE repositories IN ACCESS EXCLUSIVE MODE NOWAIT;
             LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE NOWAIT;
             RETURN;
         EXCEPTION WHEN lock_not_available THEN

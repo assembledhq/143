@@ -251,6 +251,7 @@ func TestRepositoryPolicyMigrationLockOrderPostgres(t *testing.T) {
 		{"upgrade while deleting a repository", "repositories IN ROW EXCLUSIVE MODE", "code_review_policies IN ROW EXCLUSIVE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
 		{"upgrade while metadata is read first", "code_review_session_metadata IN ACCESS SHARE MODE", "code_review_policies IN ACCESS SHARE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
 		{"upgrade while a wake reads policy first", "code_review_policies IN ACCESS SHARE MODE", "code_review_session_metadata IN ACCESS SHARE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
+		{"downgrade while a wake reads repository ownership first", "repositories IN ACCESS SHARE MODE", "code_review_policies IN ACCESS SHARE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
 		{"downgrade while deleting a repository", "repositories IN ROW EXCLUSIVE MODE", "code_review_policies IN ROW EXCLUSIVE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
 		{"downgrade while metadata is read first", "code_review_session_metadata IN ACCESS SHARE MODE", "code_review_policies IN ACCESS SHARE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
 		{"downgrade while a wake reads policy first", "code_review_policies IN ACCESS SHARE MODE", "code_review_session_metadata IN ACCESS SHARE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},

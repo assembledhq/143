@@ -471,10 +471,22 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 }
 
 func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, reviewBody string) (SubmitReviewResult, error) {
-	if _, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID); err != nil {
+	current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
+	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 	}
-	existingComments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, req.OutputKey, req.PreviousOutputKey, "")
+	if req.Decision == SubmitReviewDecisionApproved && hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.OutputKey)) {
+		// An existing terminal marker makes this a retry. Check for dismissal
+		// before touching any of the published material.
+		approval, found, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
+		if err != nil {
+			return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
+		}
+		if found && approval.ID != req.ExistingReviewID && strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA) && strings.EqualFold(approval.ReviewState, "DISMISSED") {
+			return SubmitReviewResult{}, errors.New("the existing formal approval was dismissed")
+		}
+	}
+	existingComments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
 	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(reviewPublicationRejection(err))
 	}
@@ -492,7 +504,7 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 		body := withCodeReviewFindingMarker(comment.Body, markerKey)
 		var existing githubReviewCommentItem
 		found := false
-		for _, outputKey := range []string{req.OutputKey, req.PreviousOutputKey, ""} {
+		for _, outputKey := range []string{"", req.OutputKey, req.PreviousOutputKey} {
 			candidateKey := codeReviewFindingMarkerKey(outputKey, comment.DedupeKey)
 			if strings.TrimSpace(candidateKey) == "" {
 				continue
@@ -960,25 +972,41 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 	return SubmitReviewResult{}, false, nil
 }
 
-func (s *GitHubSubmitter) findReviewCommentsByMarker(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, outputKeys ...string) ([]githubReviewCommentItem, error) {
-	want := make(map[string]struct{})
+func (s *GitHubSubmitter) findReviewCommentsByMarker(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, preferredOutput string, aliasOutputs ...string) ([]githubReviewCommentItem, error) {
+	wanted := make(map[string]string)
+	unresolved := make(map[string]bool)
+	aliases := make(map[string][]string)
+	var findingOrder []string
 	for _, comment := range req.Comments {
 		if strings.TrimSpace(comment.Path) == "" || comment.Line <= 0 || strings.TrimSpace(comment.Body) == "" {
 			continue
 		}
-		for _, outputKey := range outputKeys {
-			if key := codeReviewFindingMarkerKey(outputKey, comment.DedupeKey); key != "" {
-				want[codeReviewMarkerDigest(key)] = struct{}{}
+		key := codeReviewFindingMarkerKey(preferredOutput, comment.DedupeKey)
+		if key == "" {
+			continue
+		}
+		preferred := codeReviewMarkerDigest(key)
+		if unresolved[preferred] {
+			continue
+		}
+		findingOrder = append(findingOrder, preferred)
+		unresolved[preferred], wanted[preferred] = true, preferred
+		for _, outputKey := range aliasOutputs {
+			alias := codeReviewMarkerDigest(codeReviewFindingMarkerKey(outputKey, comment.DedupeKey))
+			if _, duplicate := wanted[alias]; !duplicate {
+				wanted[alias] = preferred
+				aliases[preferred] = append(aliases[preferred], alias)
 			}
 		}
 	}
-	if len(want) == 0 {
+	if len(unresolved) == 0 {
 		return nil, nil
 	}
 
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber)
-	matches := make([]githubReviewCommentItem, 0, len(want))
-	for path != "" && len(want) > 0 {
+	matches := make([]githubReviewCommentItem, 0, len(unresolved))
+	fallback := make(map[string][]githubReviewCommentItem)
+	for path != "" && len(unresolved) > 0 {
 		var page []githubReviewCommentItem
 		nextPath, err := s.getGitHubJSONPage(ctx, token, path, &page)
 		if err != nil {
@@ -986,7 +1014,12 @@ func (s *GitHubSubmitter) findReviewCommentsByMarker(ctx context.Context, token,
 		}
 		for _, comment := range page {
 			marker := extractCodeReviewFindingMarker(comment.Body)
-			if _, requested := want[marker]; !requested || comment.ID <= 0 {
+			preferred, requested := wanted[marker]
+			if !requested || !unresolved[preferred] || comment.ID <= 0 {
+				continue
+			}
+			if marker != preferred {
+				fallback[marker] = append(fallback[marker], comment)
 				continue
 			}
 			owned, err := s.ownsReviewAuthor(ctx, req.InstallationID, comment.User, comment.App)
@@ -995,10 +1028,29 @@ func (s *GitHubSubmitter) findReviewCommentsByMarker(ctx context.Context, token,
 			}
 			if owned {
 				matches = append(matches, comment)
-				delete(want, marker)
+				delete(unresolved, preferred)
 			}
 		}
 		path = nextPath
+	}
+	// Only findings without their preferred marker can use a legacy alias.
+nextFinding:
+	for _, preferred := range findingOrder {
+		if !unresolved[preferred] {
+			continue
+		}
+		for _, alias := range aliases[preferred] {
+			for _, comment := range fallback[alias] {
+				owned, err := s.ownsReviewAuthor(ctx, req.InstallationID, comment.User, comment.App)
+				if err != nil {
+					return nil, err
+				}
+				if owned {
+					matches = append(matches, comment)
+					continue nextFinding
+				}
+			}
+		}
 	}
 	return matches, nil
 }

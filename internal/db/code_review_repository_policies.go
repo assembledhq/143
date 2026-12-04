@@ -215,7 +215,11 @@ func beginCodeReviewPolicyWriter(ctx context.Context, conn DBTX) (pgx.Tx, error)
 	}
 	// Releasing a savepoint would keep SET LOCAL in the caller's transaction.
 	// Nested writes use the lock budget chosen by that transaction's owner.
-	if _, nested := conn.(pgx.Tx); nested {
+	_, transaction := conn.(pgx.Tx)
+	_, canBeginTopLevel := conn.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	})
+	if transaction && !canBeginTopLevel {
 		return tx, nil
 	}
 	// Bound each organization lock or publication fence wait within the HTTP
