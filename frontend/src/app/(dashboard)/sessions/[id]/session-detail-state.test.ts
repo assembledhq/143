@@ -461,6 +461,22 @@ describe("mergeSessionDetailStatusUpdate", () => {
     expect(next.data.status).toBe("idle");
     expect(next.data.threads).toEqual([{ ...baseThread, status: "idle" }]);
   });
+
+  it("keeps the review's first sandbox start when a status payload omits it", () => {
+    // Status streams carry the session row, which has no first sandbox start.
+    const statusPayload: SessionDetail = {
+      ...baseDetail,
+      origin: "code_review",
+      started_at: "2026-01-01T00:30:00.000Z",
+    };
+    const next = mergeSessionDetailStatusUpdate(
+      { data: { ...baseDetail, origin: "code_review", first_sandbox_started_at: "2026-01-01T00:02:00.000Z" } },
+      statusPayload,
+    );
+
+    expect(next.data.started_at).toBe("2026-01-01T00:30:00.000Z");
+    expect(next.data.first_sandbox_started_at).toBe("2026-01-01T00:02:00.000Z");
+  });
 });
 
 describe("getInitialComposerSelectedModel", () => {
