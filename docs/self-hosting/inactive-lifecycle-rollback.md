@@ -183,9 +183,9 @@ Use this procedure after migration 399 exhausts its lock attempts
 transaction rolls back, and the migration runner leaves its attempted target
 marked dirty. Address lock contention before retrying an upgrade.
 
-1. Pause migration and deployment jobs. Verify the failed command and its
-   initial clean schema version in the migration logs. Inspect the ledger and
-   both table definitions in a read-only `psql` session.
+1. Pause migration and deployment jobs and wait for the failed migrator to exit.
+   Confirm the failed command and initial clean schema version in the migration
+   logs. Inspect the ledger and both table definitions in a read-only `psql` session.
 
    ```sql
    SELECT version, dirty FROM public.schema_migrations;
