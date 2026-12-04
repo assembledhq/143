@@ -1981,8 +1981,7 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 				// No result means the orchestrator has no rate-limit signal to
 				// act on, so it cannot re-run the turn in this sandbox.
 				require.ErrorContains(t, err, "force-stop", "an unclean stop should fail the attempt")
-				require.ErrorContains(t, err, "sandbox destroyed", "an unclean stop should retire the sandbox so no later turn reuses it")
-				require.Equal(t, 1, provider.GetDestroyCalls(), "the sandbox should be destroyed once after an unclean stop")
+				require.Zero(t, provider.GetDestroyCalls(), "a force-stop whose exit was confirmed should leave the sandbox to normal cleanup")
 				require.Nil(t, result, "an unclean stop should not return a result the orchestrator could retry")
 				_, killed := handle.stopCalls()
 				require.True(t, killed, "the ignored interrupt should still escalate to force-stop")

@@ -540,7 +540,7 @@ func TestRunInteractiveCommand_UnconfirmedAbortDestroysSandbox(t *testing.T) {
 		wantDestroyed bool
 	}{
 		{name: "confirmed force-stop keeps the sandbox"},
-		{name: "failed force-stop destroys the sandbox", killErr: errors.New("send sigkill: exec failed"), wantDestroyed: true},
+		{name: "failed force-stop with a confirmed exit keeps the sandbox", killErr: errors.New("inspect signal helper: exec failed")},
 		{name: "exit Docker cannot confirm destroys the sandbox", waitErr: errors.New("interactive exec still running after its output closed"), wantDestroyed: true},
 	}
 	for _, tt := range tests {
