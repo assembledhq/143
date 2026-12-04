@@ -168,6 +168,16 @@ describe("sessionTimingStart", () => {
       expected: "2026-02-17T07:33:00Z",
     },
     {
+      name: "a completed review keeps its own start when a recheck's sandbox start races the read",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", completed_at: "2026-02-17T07:40:00Z", first_sandbox_started_at: "2026-02-17T07:45:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "a completed review uses its first sandbox start",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", completed_at: "2026-02-17T07:40:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:02:00Z",
+    },
+    {
       name: "a session that has not started has no timing start",
       session: { origin: "code_review" },
       expected: undefined,

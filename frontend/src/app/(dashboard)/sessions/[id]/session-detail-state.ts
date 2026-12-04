@@ -145,12 +145,19 @@ export function deriveEffectivePRStatus(prStatus?: PullRequestStatus | null, hea
  * turn would read as time spent queued.
  */
 export function sessionTimingStart(
-  session: Pick<SessionDetail, "origin" | "started_at" | "first_sandbox_started_at">,
+  session: Pick<SessionDetail, "origin" | "started_at" | "completed_at" | "first_sandbox_started_at">,
 ): string | undefined {
-  if (session.origin === "code_review" && session.first_sandbox_started_at) {
-    return session.first_sandbox_started_at;
+  const sandboxStart = session.first_sandbox_started_at;
+  if (session.origin !== "code_review" || !sandboxStart) {
+    return session.started_at;
   }
-  return session.started_at;
+  // A recheck can start between the reads behind one detail response, pairing
+  // this attempt's completion with the next attempt's first sandbox start.
+  // started_at comes from the same row as completed_at, so it stays coherent.
+  if (session.completed_at && new Date(sandboxStart).getTime() > new Date(session.completed_at).getTime()) {
+    return session.started_at;
+  }
+  return sandboxStart;
 }
 
 // Live status payloads omit first_sandbox_started_at, so a code review's
