@@ -12,6 +12,9 @@ STATIC_EGRESS_SUBNET="172.31.0.0/24"
 STATIC_EGRESS_RESOLV_CONF="/etc/143/sandbox-static-egress-resolv.conf"
 STATIC_EGRESS_DNS_IP="172.31.0.2"
 STATIC_EGRESS_CAPABILITY_FILE="/etc/143/static-egress-capable"
+# Left by install-static-egress-worker.sh when it defers its probe; the
+# egress gate re-runs reconciliation while it exists.
+STATIC_EGRESS_PROBE_DEFERRED_MARKER="/run/143/static-egress-probe-deferred"
 STATIC_EGRESS_ENV_FILE="${STATIC_EGRESS_ENV_FILE:-/opt/143/.env}"
 STATIC_EGRESS_SECRETS_FILE="${STATIC_EGRESS_SECRETS_FILE:-/opt/143/static-egress-worker.env}"
 WORKER_COMPOSE_FILE="${WORKER_COMPOSE_FILE:-/opt/143/docker-compose.worker.yml}"
@@ -496,6 +499,9 @@ if [ -n "${STATIC_EGRESS_PUBLIC_IP:-}" ]; then
   "$DEPLOY_SCRIPT_DIR/install-static-egress-worker.sh"
 else
   rm -f "$STATIC_EGRESS_CAPABILITY_FILE"
+  # A probe deferred while static egress was still configured is moot now;
+  # left in place, it would make the egress gate demand the capability.
+  rm -f "$STATIC_EGRESS_PROBE_DEFERRED_MARKER"
 fi
 
 # /run is tmpfs on systemd hosts, so recreate the sandbox auth socket parent

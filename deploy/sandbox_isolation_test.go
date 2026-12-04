@@ -1565,6 +1565,13 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, strings.Index(script, `touch "$PROBE_DEFERRED_MARKER"`), probeIdx, "deferring leaves a marker")
 	require.Less(t, strings.Index(script, `rm -f "$PROBE_DEFERRED_MARKER"`), capabilityIdx, "a probe that ran clears the marker before publishing the capability")
 
+	// Disabling static egress clears a marker a deferred probe left, along
+	// with the capability: otherwise the gate would keep demanding it.
+	rec, err := os.ReadFile("scripts/reconcile-worker-host.sh")
+	require.NoError(t, err)
+	require.Contains(t, string(rec), `STATIC_EGRESS_PROBE_DEFERRED_MARKER="/run/143/static-egress-probe-deferred"`, "same marker as the installer and the gate")
+	require.Contains(t, string(rec), "else\n  rm -f \"$STATIC_EGRESS_CAPABILITY_FILE\"\n  # A probe deferred while static egress was still configured is moot now;\n  # left in place, it would make the egress gate demand the capability.\n  rm -f \"$STATIC_EGRESS_PROBE_DEFERRED_MARKER\"\nfi")
+
 	// Maintenance deploys replace the proxy only after the blocking drain
 	// (so the restart can't cut proxied streams of running sessions, nor
 	// happen at all when the session guard refuses the deploy), then run the
