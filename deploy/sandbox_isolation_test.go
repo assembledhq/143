@@ -1429,23 +1429,101 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, strings.Index(script, `touch "$PROBE_DEFERRED_MARKER"`), probeIdx, "deferring leaves a marker")
 	require.Less(t, strings.Index(script, `rm -f "$PROBE_DEFERRED_MARKER"`), capabilityIdx, "a probe that ran clears the marker before publishing the capability")
 
-	// After support services are recreated, deploy.sh gates the worker
-	// rollout on the replacement proxy and re-probes static egress through it.
+	// After support services are recreated, deploy.sh runs the egress gate
+	// before the worker rollout.
 	deploy, err := os.ReadFile("scripts/deploy.sh")
 	require.NoError(t, err)
 	d := string(deploy)
 	recreate := strings.Index(d, "      recreate_worker_other_services\n")
-	gate := strings.Index(d, "for want in 172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129; do")
-	rerun := strings.Index(d, "if [ -e /run/143/static-egress-probe-deferred ] || [ -e /etc/143/static-egress-capable ]; then")
+	gate := strings.Index(d, `/opt/143/deploy/scripts/sandbox-egress-gate.sh; then`)
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
 	require.Positive(t, recreate)
-	require.Positive(t, gate, "always waits for the replacement proxy's listeners on both bridges")
-	require.Positive(t, rerun)
-	require.Less(t, recreate, gate)
-	require.Less(t, gate, rerun, "the probe runs only once the replacement listens")
-	require.Less(t, rerun, rolling, "and before the worker rollout")
-	block := d[gate:rolling]
-	require.Contains(t, block, "isn't listening on both sandbox bridges after 60s")
-	require.Contains(t, block, "sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox")
-	require.Contains(t, block, "the capability isn't published", "requires that the probe actually ran and published the capability")
+	require.Positive(t, gate)
+	require.Less(t, recreate, gate, "the gate runs once the replacement proxy has been started")
+	require.Less(t, gate, rolling, "and before the worker rollout")
+	require.Contains(t, d, `scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh"`, "deploy ships the gate")
+	require.Contains(t, d, "mv /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh")
+
+	// Fresh provisioning and cloud-init start the proxy, run the gate, and
+	// only then start the worker.
+	provision, err := os.ReadFile("scripts/provision.sh")
+	require.NoError(t, err)
+	p := string(provision)
+	proxyUp := strings.Index(p, "up -d --no-deps sandbox-egress-proxy")
+	pGate := strings.Index(p, "  /opt/143/deploy/scripts/sandbox-egress-gate.sh\nSTART_PROXY")
+	fullUp := strings.Index(p, "docker compose -f $COMPOSE_FILE_REMOTE up -d'\nSTART")
+	require.Positive(t, proxyUp)
+	require.Positive(t, pGate)
+	require.Less(t, proxyUp, pGate)
+	require.Less(t, pGate, fullUp, "provisioning gates the worker on the proxy and the static-egress probe")
+	cloudInit, err := os.ReadFile("cloud-init/worker.yml")
+	require.NoError(t, err)
+	ci := string(cloudInit)
+	ciGate := strings.Index(ci, "up -d --no-deps sandbox-egress-proxy' && /opt/143/deploy/scripts/sandbox-egress-gate.sh && touch /run/143-egress-ready")
+	ciWorker := strings.Index(ci, "test -f /run/143-egress-ready && su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --remove-orphans'")
+	require.Positive(t, ciGate)
+	require.Positive(t, ciWorker)
+	require.Less(t, ciGate, ciWorker)
+}
+
+// TestSandboxEgressGate runs sandbox-egress-gate.sh with a fake ss and a fake
+// host reconciliation.
+func TestSandboxEgressGate(t *testing.T) {
+	t.Parallel()
+	const all = "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129"
+	for _, tc := range []struct {
+		name, listen, reconcile string
+		marker, capability      bool
+		wantErr                 string
+		wantReconcile           bool
+	}{
+		{name: "not a static-egress worker", listen: all},
+		{name: "proxy missing a listener", listen: "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130", wantErr: "isn't listening on both sandbox bridges"},
+		{name: "deferred probe now passes", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
+		{name: "existing capability is re-probed", listen: "0.0.0.0:3130 *:3129", capability: true, reconcile: `touch "$CAP"`, wantReconcile: true},
+		{name: "probe deferred again", listen: all, marker: true, reconcile: `:`, wantErr: "didn't run through sandbox-egress-proxy", wantReconcile: true},
+		{name: "probe fails", listen: all, capability: true, reconcile: `exit 1`, wantErr: "probe through sandbox-egress-proxy failed", wantReconcile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			require.NoError(t, os.MkdirAll(bin, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "ss"), []byte(fakeSSScript), 0o755))
+			marker, capFile, called := filepath.Join(dir, "deferred"), filepath.Join(dir, "capable"), filepath.Join(dir, "reconciled")
+			if tc.marker {
+				require.NoError(t, os.WriteFile(marker, nil, 0o644))
+			}
+			if tc.capability {
+				require.NoError(t, os.WriteFile(capFile, nil, 0o644))
+			}
+			reconcile := filepath.Join(dir, "reconcile.sh")
+			require.NoError(t, os.WriteFile(reconcile, []byte("#!/usr/bin/env bash\ntouch \""+called+"\"\nMARKER=\""+marker+"\" CAP=\""+capFile+"\"\n"+tc.reconcile+"\n"), 0o755))
+			// Run as if root so the fake reconciliation is called without sudo.
+			script, err := filepath.Abs("scripts/sandbox-egress-gate.sh")
+			require.NoError(t, err)
+			cmd := exec.Command("bash", "-c", `id() { echo 0; }; export -f id; exec bash "$0"`, script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"FAKE_SS_LISTEN="+tc.listen,
+				"SANDBOX_EGRESS_GATE_TIMEOUT_SECONDS=2",
+				"STATIC_EGRESS_PROBE_DEFERRED_MARKER="+marker,
+				"STATIC_EGRESS_CAPABILITY_FILE="+capFile,
+				"RECONCILE_WORKER_HOST="+reconcile,
+				"DEPLOY_MODE=maintenance",
+				"DEPLOY_MODE_FILE="+filepath.Join(dir, "deploy-mode"),
+			)
+			out, err := cmd.CombinedOutput()
+			if tc.wantErr != "" {
+				require.Error(t, err, string(out))
+				require.Contains(t, string(out), tc.wantErr)
+			} else {
+				require.NoError(t, err, string(out))
+			}
+			_, statErr := os.Stat(called)
+			require.Equal(t, tc.wantReconcile, statErr == nil, "reconciliation called: %s", out)
+			_, modeErr := os.Stat(filepath.Join(dir, "deploy-mode"))
+			require.True(t, os.IsNotExist(modeErr), "the deploy-mode handoff file is removed")
+		})
+	}
 }

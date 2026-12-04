@@ -903,6 +903,10 @@ if [ "$ROLE" = "worker" ]; then
   # installs it as the 143-sandbox-netpolicy service.
   scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-netpolicy.sh" \
     deploy@"$HOST":/opt/143/deploy/scripts/sandbox-netpolicy.sh.new
+  # Run after support services are recreated: waits for sandbox-egress-proxy
+  # and re-probes static egress through it before the worker starts.
+  scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh" \
+    deploy@"$HOST":/opt/143/deploy/scripts/sandbox-egress-gate.sh.new
 
   # Sync the sandbox-resolv.conf writer. This is the single source of truth
   # for /etc/143/sandbox-resolv.conf, which gets bind-mounted into every
@@ -944,6 +948,8 @@ if [ "$ROLE" = "worker" ]; then
      && mv /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-firewall.sh \
      && mv /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh \
      && chmod +x /opt/143/deploy/scripts/sandbox-netpolicy.sh \
+     && mv /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh \
+     && chmod +x /opt/143/deploy/scripts/sandbox-egress-gate.sh \
      && mv /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && chmod +x /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && mv /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh \
@@ -951,7 +957,7 @@ if [ "$ROLE" = "worker" ]; then
      && mv /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && chmod +x /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && mv /opt/143/Dockerfile.dnsmasq.new /opt/143/Dockerfile.dnsmasq \
-     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
+     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
 
   echo "Reconciling worker host invariants..."
   if [ -n "${STATIC_EGRESS_PUBLIC_IP:-}" ]; then
@@ -2923,48 +2929,11 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
       recreate_worker_other_services
-      # sandbox-egress-proxy was just recreated. Gate the worker rollout on
-      # the replacement: with the redirect active, sandboxes on this worker
-      # have no web egress if it failed to start (for example on a malformed
-      # operator allowlist), and the old proxy no longer covers for it.
-      proxy_ready=false
-      for _ in $(seq 1 60); do
-        listening="$(ss -Hltn 2>/dev/null | awk '{print $4}')"
-        proxy_ready=true
-        for want in 172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129; do
-          port="${want##*:}"
-          if ! printf '%s\n' "$listening" | grep -qxE "(${want%:*}|0\.0\.0\.0|\*):${port}"; then
-            proxy_ready=false
-            break
-          fi
-        done
-        [ "$proxy_ready" = true ] && break
-        sleep 1
-      done
-      if [ "$proxy_ready" != true ]; then
-        echo "ERROR: the recreated sandbox-egress-proxy isn't listening on both sandbox bridges after 60s; not starting the new worker." >&2
-        echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
+      # sandbox-egress-proxy was just recreated: wait for it on both bridges
+      # and, on a static-egress worker, re-probe static egress through it
+      # before the new worker starts.
+      if ! DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
         exit 1
-      fi
-      # On a static-egress worker, re-probe through the replacement proxy
-      # (host reconciliation probed through the old one, or deferred because
-      # none was listening), so the published capability reflects the proxy
-      # sandboxes will use. Reconciliation clears the deferral marker and
-      # republishes the capability only when the probe passes.
-      if [ -e /run/143/static-egress-probe-deferred ] || [ -e /etc/143/static-egress-capable ]; then
-        echo "Re-running worker host reconciliation to probe static egress through the new sandbox-egress-proxy..."
-        # Same mode handoff as run_worker_host_reconcile: sudo drops the env.
-        printf '%s %s\n' "${DEPLOY_MODE:-maintenance}" "$(date +%s)" > /opt/143/.deploy-mode
-        if ! sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox; then
-          rm -f /opt/143/.deploy-mode
-          echo "ERROR: the static-egress probe through the new sandbox-egress-proxy failed; not starting the new worker." >&2
-          exit 1
-        fi
-        rm -f /opt/143/.deploy-mode
-        if [ -e /run/143/static-egress-probe-deferred ] || [ ! -e /etc/143/static-egress-capable ]; then
-          echo "ERROR: the static-egress probe didn't run through the new sandbox-egress-proxy; the capability isn't published. Not starting the new worker." >&2
-          exit 1
-        fi
       fi
     fi
   fi
