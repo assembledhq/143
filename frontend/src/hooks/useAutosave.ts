@@ -208,7 +208,8 @@ async function run(
     } catch {
       message = DEFAULT_ERROR_MESSAGE;
     }
-    toast.error(workspaceChanged ? WORKSPACE_CHANGED_MESSAGE : message);
+    const expiredBeforeSend = workspaceChanged && err instanceof Error && "code" in err && err.code === "AUTOSAVE_WORKSPACE_CHANGED";
+    toast.error(expiredBeforeSend ? WORKSPACE_CHANGED_MESSAGE : message);
     emit(entry, "error", ownerIds);
   } finally {
     // NOTE: `inFlight` flips to false only after `invalidateQueries` settles.
