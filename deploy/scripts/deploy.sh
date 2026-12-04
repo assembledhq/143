@@ -2479,13 +2479,25 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   # through it. Maintenance deploys call it after the blocking drain, so the
   # restart can't cut a proxied download or model response, and before the
   # new worker starts, so no sandbox is created while it's down.
+  # image_has_sandbox_egress_proxy: whether the release image ships the
+  # proxy (older releases, which a rollback may deploy, don't).
+  image_has_sandbox_egress_proxy() {
+    docker run --rm --pull never --entrypoint /bin/sh "ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}" \
+      -c 'test -x /bin/sandbox-egress-proxy' < /dev/null
+  }
+
   recreate_sandbox_egress_proxy() {
-    if [ "$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)" = off ]; then
-      # Nothing goes through the proxy; the release may not even ship it.
-      echo "Sandbox egress is off; leaving sandbox-egress-proxy as it is."
-    else
+    # Run the proxy whenever the release ships it, even with egress off, so
+    # switching the mode later doesn't redirect web traffic to nothing. Only
+    # an image without it (a rollback, allowed with egress off) skips it.
+    if image_has_sandbox_egress_proxy; then
       echo "Replacing sandbox-egress-proxy after the drain..."
       docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    elif [ "$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)" = off ]; then
+      echo "This release has no sandbox-egress-proxy and sandbox egress is off; not starting it."
+    else
+      echo "ERROR: this release has no sandbox-egress-proxy, but sandbox egress isn't off." >&2
+      return 1
     fi
     DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh
   }
@@ -2494,16 +2506,14 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   # release image without the proxy when sandbox egress needs it: the drain
   # would stop the old worker and the proxy could then not start.
   check_sandbox_egress_proxy_image() {
-    local mode image="ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}"
+    local mode
     mode="$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)"
-    if [ "$mode" = off ]; then
+    if [ "$mode" = off ] || image_has_sandbox_egress_proxy; then
       return 0
     fi
-    if ! docker run --rm --pull never --entrypoint /bin/sh "$image" -c 'test -x /bin/sandbox-egress-proxy' < /dev/null; then
-      echo "ERROR: sandbox egress is in $mode mode, but $image has no sandbox-egress-proxy. Not draining the worker." >&2
-      echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
-      return 1
-    fi
+    echo "ERROR: sandbox egress is in $mode mode, but ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest} has no sandbox-egress-proxy. Not draining the worker." >&2
+    echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
+    return 1
   }
 
   deploy_worker_blue_green() {

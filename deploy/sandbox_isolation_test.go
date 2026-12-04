@@ -1618,9 +1618,16 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	imageCheck := strings.Index(bg, "      check_sandbox_egress_proxy_image || return 1\n")
 	require.Positive(t, imageCheck)
 	require.Less(t, imageCheck, drain, "the image is checked before the drain")
-	require.Contains(t, fn, "if [ \"$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)\" = off ]; then", "no proxy recreation with egress off")
+	// The proxy is started whenever the release ships it, even with egress
+	// off (so a later switch to enforce has a proxy behind the redirect);
+	// only an image without it, with egress off, skips it.
+	has := strings.Index(fn, "    if image_has_sandbox_egress_proxy; then\n      echo \"Replacing sandbox-egress-proxy after the drain...\"\n      docker compose -f \"$COMPOSE_FILE\" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1\n    elif [ \"$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)\" = off ]; then")
+	require.Positive(t, has)
+	probeFn := d[strings.Index(d, "  image_has_sandbox_egress_proxy() {"):strings.Index(d, "  recreate_sandbox_egress_proxy() {")]
+	require.Contains(t, probeFn, "--entrypoint /bin/sh \"ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}\"")
+	require.Contains(t, probeFn, "-c 'test -x /bin/sandbox-egress-proxy'")
 	check := d[strings.Index(d, "  check_sandbox_egress_proxy_image() {"):]
-	require.Contains(t, check[:800], "--entrypoint /bin/sh \"$image\" -c 'test -x /bin/sandbox-egress-proxy'")
+	require.Contains(t, check[:600], `if [ "$mode" = off ] || image_has_sandbox_egress_proxy; then`)
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
 	require.Contains(t, d, `scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh"`, "deploy ships the gate")
 	routine := strings.Index(d, "Skipping supporting-service recreation for routine worker deploy")
