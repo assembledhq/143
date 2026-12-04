@@ -8281,7 +8281,7 @@
     },
     {
       "id": "internal/services/codereview/scheduling.go:Service.deferCapacitySchedule",
-      "source_sha256": "a17210c1a24dfb126c400459cf4b6be58c59b7cd6fb7f11309d84b6116fc9297",
+      "source_sha256": "0327d28f9ae2d592f6c00f9ceb3660456a648e9ab27bad0e90462a26e1e4356e",
       "operation": "Service.deferCapacitySchedule: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed guard expressions: err != nil && !errors.Is(err, pgx.ErrNoRows)",
@@ -8290,7 +8290,7 @@
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/services/codereview/scheduling.go:973",
+        "internal/services/codereview/scheduling.go:1126",
         "Discovered: boundary-caller",
         "Boundary/call candidate: db.NewJobStore",
         "Lock/transaction syntax: s.scheduling.store.WithLockedPR"
