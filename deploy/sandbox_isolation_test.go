@@ -1636,6 +1636,8 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Contains(t, probeFn, "-c 'test -x /bin/sandbox-egress-proxy'")
 	check := d[strings.Index(d, "  check_sandbox_egress_proxy_image() {"):strings.Index(d, "  deploy_worker_blue_green() {")]
 	require.Contains(t, check, "    if ! image_has_sandbox_egress_proxy; then")
+	require.Contains(t, check, `if ! SANDBOX_EGRESS_PROXY_RUNNING="$proxy_running" /opt/143/deploy/scripts/sandbox-egress-gate.sh --check-ports; then`,
+		"before the drain, no other listener may hold the proxy's ports")
 	require.Contains(t, check, `docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T sandbox-egress-proxy --check-config < /dev/null`,
 		"before the drain, the new proxy checks this host's configuration (e.g. the operator allowlist) with the service's environment and mounts")
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
@@ -1747,6 +1749,46 @@ func TestSandboxEgressGate(t *testing.T) {
 			require.True(t, os.IsNotExist(modeErr), "the deploy-mode handoff file is removed")
 			_, reqErr := os.Stat(filepath.Join(dir, "defer-request"))
 			require.True(t, os.IsNotExist(reqErr), "the gate clears the deploy's defer request")
+		})
+	}
+}
+
+// sandbox-egress-gate.sh --check-ports finds listeners that would keep the
+// proxy from binding its gateway addresses, before a deploy drains anything.
+func TestSandboxEgressGateCheckPorts(t *testing.T) {
+	t.Parallel()
+	script, err := filepath.Abs("scripts/sandbox-egress-gate.sh")
+	require.NoError(t, err)
+	gw := "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129"
+	for _, tc := range []struct {
+		name, listen, running string
+		wantErr               bool
+	}{
+		{name: "nothing listening", running: "0"},
+		{name: "unrelated ports", listen: "0.0.0.0:22 *:8080", running: "0"},
+		{name: "wildcard IPv4 on a proxy port", listen: "0.0.0.0:3130", running: "1", wantErr: true},
+		{name: "wildcard IPv6 on a proxy port", listen: "[::]:3129", running: "1", wantErr: true},
+		{name: "the running proxy's own sockets", listen: gw, running: "1"},
+		{name: "gateway sockets with no proxy running", listen: "172.30.0.1:3130", running: "0", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bin := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "ss"), []byte(fakeSSScript), 0o755))
+			cmd := exec.Command("bash", script, "--check-ports")
+			cmd.Env = append(os.Environ(),
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"FAKE_SS_LISTEN="+tc.listen,
+				"SANDBOX_EGRESS_PROXY_RUNNING="+tc.running,
+				"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(bin, "defer-request"),
+			)
+			out, err := cmd.CombinedOutput()
+			if tc.wantErr {
+				require.Error(t, err, string(out))
+				require.Contains(t, string(out), "couldn't bind its sandbox bridge gateways")
+			} else {
+				require.NoError(t, err, string(out))
+			}
 		})
 	}
 }

@@ -77,6 +77,26 @@ if [ "${1:-}" = --mode ]; then
   exit 0
 fi
 
+# --check-ports: fail if another listener would keep the proxy from binding
+# its gateway addresses (a wildcard socket on a proxy port does on Linux),
+# so a deploy can find out before it drains the worker. Sockets on the exact
+# gateway addresses are the running proxy's own, unless the caller says the
+# proxy isn't running (SANDBOX_EGRESS_PROXY_RUNNING=0).
+if [ "${1:-}" = --check-ports ]; then
+  ports="$(for want in $LISTENERS; do echo "${want##*:}"; done | sort -u | paste -sd'|' -)"
+  pattern="^(0\.0\.0\.0|\*|\[::\]|\[::ffff:0\.0\.0\.0\]):(${ports})$"
+  if [ "${SANDBOX_EGRESS_PROXY_RUNNING:-1}" = 0 ]; then
+    pattern="$pattern|^($(printf '%s\n' $LISTENERS | sed 's/\./\\./g' | paste -sd'|' -))$"
+  fi
+  conflicts="$(ss -Hltn 2>/dev/null | awk '{print $4}' | grep -E "$pattern" || true)"
+  if [ -n "$conflicts" ]; then
+    echo "ERROR: other listeners hold sandbox-egress-proxy's ports on every address, so it couldn't bind its sandbox bridge gateways:" >&2
+    printf '  %s\n' $conflicts >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 # The deploy's request to defer the proxy-dependent probe has done its job:
 # any deferred probe runs below, through the running proxy.
 rm -f "${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"

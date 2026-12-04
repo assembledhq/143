@@ -2516,6 +2516,17 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
       return 1
     fi
+    # Nothing else may hold the proxy's ports: a wildcard listener would keep
+    # the replacement from binding, and listeners on the gateway addresses
+    # must be the running proxy's.
+    local proxy_running=0
+    if [ -n "$(docker compose -f "$COMPOSE_FILE" ps -q --status running sandbox-egress-proxy 2>/dev/null)" ]; then
+      proxy_running=1
+    fi
+    if ! SANDBOX_EGRESS_PROXY_RUNNING="$proxy_running" /opt/143/deploy/scripts/sandbox-egress-gate.sh --check-ports; then
+      echo "ERROR: stop the service using the sandbox-egress-proxy ports first. Not draining the worker." >&2
+      return 1
+    fi
     # The replacement must also start with this host's configuration (for
     # example the operator allowlist): check it with the service's own
     # environment and mounts, since after the drain it would be too late.
