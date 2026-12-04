@@ -44,7 +44,7 @@ if [ "$1" = "info" ]; then
   exit 0
 fi
 if [ "$1" = "version" ]; then
-  echo "29.0.0"
+  echo "${FAKE_DOCKER_VERSION:-29.0.0}"
   exit 0
 fi
 if [ "$1" = "inspect" ]; then
@@ -1395,6 +1395,15 @@ func TestSandboxNetpolicyWritesEgressClients(t *testing.T) {
 	again, err := os.ReadFile(filepath.Join(f.root, "run", "sandbox-egress", "clients.tsv"))
 	require.NoError(t, err)
 	require.Equal(t, string(written), string(again), "an unreadable Docker leaves the client table unchanged")
+
+	// Docker Engine before 28 derives MACs from IPs: publish no identities,
+	// so no sandbox can inherit another's org grants through a reused address.
+	out, err = f.run("sandbox-netpolicy.sh", []string{"FAKE_DOCKER_VERSION=27.5.1", "FIREWALL_SCRIPT=" + mustAbs(t, "scripts/sandbox-firewall.sh")}, "check")
+	require.NoError(t, err, out)
+	require.Contains(t, out, "publishing no per-org egress grants")
+	old, err := os.ReadFile(filepath.Join(f.root, "run", "sandbox-egress", "clients.tsv"))
+	require.NoError(t, err)
+	require.Empty(t, string(old), "no client identities on Docker Engine < 28")
 }
 
 func mustAbs(t *testing.T, rel string) string {

@@ -321,8 +321,17 @@ render_clients() {
 }
 
 write_clients() {
-  local table
-  if ! table="$(render_clients "$@")"; then
+  local table major
+  # The proxy trusts an entry only while the address's MAC matches. Docker
+  # Engine before 28 derives endpoint MACs from IPs, so a recycled address
+  # would look like the same container and could inherit another org's
+  # grants. Publish no identities there: every sandbox gets the platform
+  # allowlist only.
+  major="$(docker version -f '{{.Server.Version}}' 2>/dev/null | cut -d. -f1 || true)"
+  if ! [[ "$major" =~ ^[0-9]+$ ]] || [ "$major" -lt 28 ]; then
+    log "Docker Engine ${major:-unknown} can't tell recycled sandbox addresses apart; publishing no per-org egress grants (upgrade to Engine 28+)"
+    table=""
+  elif ! table="$(render_clients "$@")"; then
     log "could not read sandbox containers from Docker; leaving the egress client table unchanged"
     return 1
   fi
