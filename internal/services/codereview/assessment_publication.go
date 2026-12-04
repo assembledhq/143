@@ -28,14 +28,20 @@ func HistoricalRollingReviewRequiresFormalApproval(body string) bool {
 // update and the separate formal-approval marker must be found before approval
 // is recorded as confirmed.
 func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, false)
+	return s.reconcilePublication(ctx, req, false, false)
+}
+
+// ReconcileLegacyPublicationReceipt is read-only and can link an App-owned
+// dismissed review as historical publication. It never confirms that approval.
+func (s *GitHubSubmitter) ReconcileLegacyPublicationReceipt(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
+	return s.reconcilePublication(ctx, req, false, true)
 }
 
 // ReconcileLegacyPublication can restore the previous rolling summary if the
 // approval was only written into its body. Call with the PR publication lock
 // held after permission to publish the staged decision has been revoked.
 func (s *GitHubSubmitter) ReconcileLegacyPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.RepairIncompleteApprovalPublication(ctx, req)
+	return s.reconcilePublication(ctx, req, true, true)
 }
 
 // RepairIncompleteApprovalPublication verifies the original receipt and,
@@ -43,10 +49,10 @@ func (s *GitHubSubmitter) ReconcileLegacyPublication(ctx context.Context, req Su
 // previous body. The caller owns the PR publication lock and must establish
 // that this repair is authorized. This path never sends an approval.
 func (s *GitHubSubmitter) RepairIncompleteApprovalPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, true)
+	return s.reconcilePublication(ctx, req, true, false)
 }
 
-func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitReviewRequest, restoreSummary bool) (SubmitReviewResult, bool, error) {
+func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitReviewRequest, restoreSummary, allowDismissed bool) (SubmitReviewResult, bool, error) {
 	if s == nil || s.tokens == nil || req.InstallationID <= 0 || req.PullNumber <= 0 || req.OutputKey == "" || req.HeadSHA == "" {
 		return SubmitReviewResult{}, false, errors.New("incomplete assessment publication identity")
 	}
@@ -76,7 +82,8 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			// previous terminal marker on the recorded App-owned review proves
 			// that the superseded assessment is no longer visible.
 			approval, approvalFound, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
-			if err != nil || approvalFound && approval.SubmittedCommitSHA == req.HeadSHA && approval.ReviewState == "APPROVED" {
+			if err != nil || approvalFound && strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA) &&
+				(strings.EqualFold(approval.ReviewState, "APPROVED") || strings.EqualFold(approval.ReviewState, "DISMISSED")) {
 				return result, false, err
 			}
 			current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
@@ -91,9 +98,11 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 		return result, false, nil
 	}
 	historicalApprovalRequired := req.HistoricalOutcome && req.ExistingReviewID != 0 && HistoricalRollingReviewRequiresFormalApproval(result.ProviderBody)
-	if req.Decision == SubmitReviewDecisionApproved || historicalApprovalRequired {
+	if req.ExistingReviewID == 0 && allowDismissed && strings.EqualFold(result.ReviewState, "DISMISSED") {
+		result.Dismissed = true
+	} else if req.Decision == SubmitReviewDecisionApproved || historicalApprovalRequired {
 		if req.ExistingReviewID == 0 {
-			if result.ReviewState != "APPROVED" {
+			if !strings.EqualFold(result.ReviewState, "APPROVED") {
 				return result, false, nil
 			}
 			result.FormalApprovalID = &result.ID
@@ -103,7 +112,23 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			if err != nil {
 				return result, false, err
 			}
-			if !found || approval.ID == result.ID || !strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA) || !strings.EqualFold(approval.ReviewState, "APPROVED") {
+			matching := found && approval.ID != result.ID && strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA)
+			switch {
+			case matching && strings.EqualFold(approval.ReviewState, "APPROVED"):
+				result.FormalApprovalID = &approval.ID
+				result.FormalApprovalURL = &approval.URL
+				if historicalApprovalRequired {
+					result.FormalApprovalCommitSHA = approval.SubmittedCommitSHA
+				}
+			case matching && strings.EqualFold(approval.ReviewState, "DISMISSED"):
+				if !allowDismissed {
+					if historicalApprovalRequired {
+						return result, false, ErrHistoricalRollingApprovalUnverified
+					}
+					return result, false, nil
+				}
+				result.Dismissed = true
+			default:
 				if historicalApprovalRequired {
 					return result, false, ErrHistoricalRollingApprovalUnverified
 				}
@@ -112,13 +137,9 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 				}
 				return result, false, err
 			}
-			result.FormalApprovalID = &approval.ID
-			result.FormalApprovalURL = &approval.URL
-			if historicalApprovalRequired {
-				result.FormalApprovalCommitSHA = approval.SubmittedCommitSHA
-			}
 		}
 	}
+
 	result.Body = req.VisibleBody()
 	if len(req.Comments) > 0 {
 		dedupeKeys := make(map[string]string)
@@ -131,7 +152,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			}
 		}
 		if req.ExistingReviewID != 0 {
-			comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
+			comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, req.OutputKey, req.PreviousOutputKey, "")
 			if err != nil {
 				return result, false, err
 			}

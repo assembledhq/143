@@ -151,10 +151,11 @@ func TestHistoricalApprovalReceiptStopsAutomaticReviewPostgres(t *testing.T) {
 			if tt.wrongID || tt.conflictingReceipt || tt.pending {
 				return
 			}
-			if tt.approved {
-				_, err = f.stores.CodeReviews.GetLatestCompletedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
-				require.ErrorIs(t, err, pgx.ErrNoRows, "verified provider approval must not supply a reusable local verdict")
-			}
+			_, err = f.stores.CodeReviews.GetLatestCompletedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
+			require.ErrorIs(t, err, pgx.ErrNoRows, "verified historical publication must not supply a reusable local verdict")
+			previous, err := f.stores.CodeReviews.GetLatestPublishedReviewForStatus(ctx, f.job.OrgID, f.job.PullRequestID)
+			require.NoError(t, err, "a later in-flight review can find the historical receipt to link to")
+			require.Equal(t, recovered, previous, "the status lookup should surface the recovered review even without a local verdict")
 			pr, err := f.stores.PullRequests.GetByID(ctx, f.job.OrgID, f.job.PullRequestID)
 			require.NoError(t, err, "read the target for a later push")
 			snapshot := &queuedIdentitySnapshot{snapshot: ghservice.CodeReviewPullRequestSnapshot{

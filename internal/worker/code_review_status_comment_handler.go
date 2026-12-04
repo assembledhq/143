@@ -125,7 +125,7 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 			}
 			var previousCompleted *models.CodeReviewSessionMetadata
 			if !codeReviewMetadataTerminal(lockedLatest.Status) {
-				previous, previousErr := lockedCodeReviews.GetLatestCompletedByPullRequest(lockCtx, job.OrgID, metadata.PullRequestID)
+				previous, previousErr := lockedCodeReviews.GetLatestPublishedReviewForStatus(lockCtx, job.OrgID, metadata.PullRequestID)
 				if previousErr == nil {
 					previousCompleted = &previous
 					if previous.GitHubReviewID != nil && strings.TrimSpace(stringPtrValue(previous.GitHubReviewURL)) != "" && !isHistoricalCodeReviewPublication(previous) {
@@ -257,6 +257,8 @@ func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, prev
 		switch {
 		case reason == fullAssessmentPolicyDisabledReason:
 			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.")
+		case reason == legacyApprovalWithdrawnReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer withdrew its approval summary after rechecking the pull request and restored the previous GitHub review summary.")
 		case reason == fullAssessmentIneligibleReason:
 			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because it was no longer eligible for publication.")
 		case reason == "repository review policy changed before publication":

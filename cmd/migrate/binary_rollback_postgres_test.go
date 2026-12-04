@@ -241,65 +241,69 @@ func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
 
 func TestRepositoryPolicyMigrationLockOrderPostgres(t *testing.T) {
 	t.Parallel()
-	migration, observer := newContentMigrationPostgres(t, false)
-	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion-1), "install the schema used by the serving API")
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	tests := []struct {
+		name       string
+		firstLock  string
+		secondLock string
+		start      uint
+		target     uint
+	}{
+		{"upgrade while deleting a repository", "repositories IN ROW EXCLUSIVE MODE", "code_review_policies IN ROW EXCLUSIVE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
+		{"upgrade while metadata is read first", "code_review_session_metadata IN ACCESS SHARE MODE", "code_review_policies IN ACCESS SHARE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
+		{"upgrade while a wake reads policy first", "code_review_policies IN ACCESS SHARE MODE", "code_review_session_metadata IN ACCESS SHARE MODE", repositoryPolicySchemaVersion - 1, repositoryPolicySchemaVersion},
+		{"downgrade while deleting a repository", "repositories IN ROW EXCLUSIVE MODE", "code_review_policies IN ROW EXCLUSIVE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
+		{"downgrade while metadata is read first", "code_review_session_metadata IN ACCESS SHARE MODE", "code_review_policies IN ACCESS SHARE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
+		{"downgrade while a wake reads policy first", "code_review_policies IN ACCESS SHARE MODE", "code_review_session_metadata IN ACCESS SHARE MODE", repositoryPolicySchemaVersion, repositoryPolicySchemaVersion - 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			migration, observer := newContentMigrationPostgres(t, false)
+			require.NoError(t, migration.Migrate(tt.start), "install the starting schema")
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
 
-	openTransaction := func() pgx.Tx {
-		conn, err := pgx.ConnectConfig(ctx, observer.Config())
-		require.NoError(t, err, "give each serving transaction its own PostgreSQL connection")
-		t.Cleanup(func() { require.NoError(t, conn.Close(context.Background()), "close the serving connection") })
-		tx, err := conn.Begin(ctx)
-		require.NoError(t, err, "begin a serving transaction")
-		return tx
-	}
-	deletion := openTransaction()
-	defer func() { _ = deletion.Rollback(context.Background()) }()
-	scheduler := openTransaction()
-	defer func() { _ = scheduler.Rollback(context.Background()) }()
-	_, err := deletion.Exec(ctx, "LOCK TABLE repositories IN ROW EXCLUSIVE MODE")
-	require.NoError(t, err, "take the parent-table lock of a repository delete before it cascades")
-	var ignored bool
-	require.NoError(t, scheduler.QueryRow(ctx, "SELECT EXISTS (SELECT FROM code_review_session_metadata)").Scan(&ignored), "hold the metadata read lock before policy resolution")
+			serving, err := pgx.ConnectConfig(ctx, observer.Config())
+			require.NoError(t, err, "open a dedicated connection for the serving transaction")
+			t.Cleanup(func() { require.NoError(t, serving.Close(context.Background()), "close the serving connection") })
+			tx, err := serving.Begin(ctx)
+			require.NoError(t, err, "begin a serving transaction")
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			_, err = tx.Exec(ctx, "LOCK TABLE "+tt.firstLock)
+			require.NoError(t, err, "take the first lock in the serving transaction")
 
-	done := make(chan struct{})
-	var migrationErr error
-	go func() {
-		defer close(done)
-		migrationErr = migration.Migrate(repositoryPolicySchemaVersion)
-	}()
-	t.Cleanup(func() {
-		// Deferred rollbacks release serving locks even if the test exits early.
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Error("migration did not finish after releasing the serving transactions")
-		}
-	})
-	waitForMigrationLock := func(table, mode string) {
-		t.Helper()
-		require.Eventually(t, func() bool {
-			var waiting bool
-			err := observer.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
-				WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
-				  AND relation=$1::regclass AND mode=$2 AND NOT granted)`, table, mode).Scan(&waiting)
-			return err == nil && waiting
-		}, 5*time.Second, 10*time.Millisecond, "observe the migration waiting for %s on %s", mode, table)
+			done := make(chan struct{})
+			var migrationErr error
+			go func() {
+				defer close(done)
+				migrationErr = migration.Migrate(tt.target)
+			}()
+			t.Cleanup(func() {
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("migration did not finish after releasing the serving transaction")
+				}
+			})
+
+			require.Eventually(t, func() bool {
+				var retrying bool
+				err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname=current_database() AND wait_event='PgSleep'
+					  AND query LIKE '%DO $acquire_review_policy_locks$%')`).Scan(&retrying)
+				return err == nil && retrying
+			}, 5*time.Second, 10*time.Millisecond, "observe the migration backing off after the lock conflict")
+			_, err = tx.Exec(ctx, "LOCK TABLE "+tt.secondLock+" NOWAIT")
+			require.NoError(t, err, "the serving transaction can take its second lock while the migration backs off")
+			require.NoError(t, tx.Rollback(ctx), "release both locks held by the serving transaction")
+
+			select {
+			case <-done:
+				require.NoError(t, migrationErr, "apply the migration once the complete lock set is available")
+			case <-ctx.Done():
+				t.Fatal("migration did not finish before the test deadline")
+			}
+			requireCallerIntentMigrationLedger(t, ctx, migration, observer, tt.target, false)
+		})
 	}
-	waitForMigrationLock("repositories", "ShareRowExclusiveLock")
-	_, err = deletion.Exec(ctx, "LOCK TABLE code_review_policies IN ROW EXCLUSIVE MODE NOWAIT")
-	require.NoError(t, err, "repository deletion can still acquire its cascade lock")
-	require.NoError(t, deletion.Rollback(ctx), "release the repository deletion fixture")
-	waitForMigrationLock("code_review_session_metadata", "AccessExclusiveLock")
-	_, err = scheduler.Exec(ctx, "LOCK TABLE code_review_policies IN ACCESS SHARE MODE NOWAIT")
-	require.NoError(t, err, "the existing metadata reader can still resolve the effective policy")
-	require.NoError(t, scheduler.Rollback(ctx), "release the metadata read so the migration can finish")
-	select {
-	case <-done:
-		require.NoError(t, migrationErr, "the real migration must finish without deadlocking either serving transaction")
-	case <-ctx.Done():
-		t.Fatal("migration did not finish before the test deadline")
-	}
-	requireCallerIntentMigrationLedger(t, ctx, migration, observer, repositoryPolicySchemaVersion, false)
 }
