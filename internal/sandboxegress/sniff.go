@@ -22,7 +22,10 @@ const (
 	maxHTTPHeadBytes    = 32 << 10
 )
 
-var errSniffLimit = errors.New("client sent too much data before a hostname")
+var (
+	errSniffLimit   = errors.New("client sent too much data before a hostname")
+	errAbsoluteForm = errors.New("HTTP request target names a host")
+)
 
 // recordingReader reads from r and keeps a copy of every byte so the bytes
 // can be replayed to the upstream server once the hostname is known.
@@ -85,12 +88,18 @@ func ReadTLSServerName(r io.Reader) (string, []byte, error) {
 }
 
 // ReadHTTPHost reads an HTTP/1.x request head from r and returns the Host
-// (without port) and every byte read.
+// (without port) and every byte read. A request whose target names a host
+// ("GET http://a/", CONNECT) has none: Go takes the host from the target and
+// drops the Host header, but the bytes forwarded upstream keep both, and a
+// shared frontend may route by the header instead.
 func ReadHTTPHost(r io.Reader) (string, []byte, error) {
 	rec := &recordingReader{r: r, limit: maxHTTPHeadBytes}
 	req, err := http.ReadRequest(bufio.NewReaderSize(rec, 4096))
 	if err != nil {
 		return "", rec.buf.Bytes(), err
+	}
+	if req.URL.Host != "" {
+		return "", rec.buf.Bytes(), errAbsoluteForm
 	}
 	host := req.Host
 	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {

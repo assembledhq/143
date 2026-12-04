@@ -115,6 +115,21 @@ func TestReadHTTPHost(t *testing.T) {
 	assert.Contains(t, string(prefix), "User-Agent: t\r\n\r\n")
 }
 
+// A request target that names a host gives no hostname: Go would report the
+// target's host while the forwarded Host header could name another.
+func TestReadHTTPHostRefusesAbsoluteForm(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		"GET http://allowed.example.com/ HTTP/1.1\r\nHost: denied.example.com\r\n\r\n",
+		"GET http://allowed.example.com/ HTTP/1.1\r\nHost: allowed.example.com\r\n\r\n",
+		"CONNECT denied.example.com:443 HTTP/1.1\r\nHost: allowed.example.com\r\n\r\n",
+	} {
+		host, _, err := ReadHTTPHost(strings.NewReader(raw))
+		require.ErrorIs(t, err, errAbsoluteForm, raw)
+		assert.Empty(t, host, raw)
+	}
+}
+
 // Request heads up to maxHTTPHeadBytes are read; larger ones are refused.
 func TestReadHTTPHostHeadLimit(t *testing.T) {
 	t.Parallel()
@@ -599,6 +614,9 @@ func TestServerChecksEveryHTTPRequest(t *testing.T) {
 
 	out, _ = send(t, "GET / HTTP/1.1\r\nHost: allowed.example.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
 	assert.Empty(t, out, "h2c upgrades are refused: the proxy couldn't see the multiplexed requests")
+
+	out, _ = send(t, "GET http://allowed.example.com/ HTTP/1.1\r\nHost: other.example.com\r\n\r\n")
+	assert.Empty(t, out, "a request target naming an allowed host can't carry a Host header for a denied one")
 }
 
 func TestForwardHTTPRequestsRefusesUpgradesAndHugeHeads(t *testing.T) {
@@ -608,6 +626,12 @@ func TestForwardHTTPRequestsRefusesUpgradesAndHugeHeads(t *testing.T) {
 	err := forwardHTTPRequests(&dst, strings.NewReader(in), func(string) string { return "" }, zerolog.Nop())
 	require.ErrorIs(t, err, errRequestDenied, "upgrades end request-level checks, so they are refused")
 	assert.Empty(t, dst.String(), "nothing of the upgrade request is forwarded")
+
+	dst.Reset()
+	fronted := "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\nGET http://a.example.com/ HTTP/1.1\r\nHost: denied.example.com\r\n\r\n"
+	err = forwardHTTPRequests(&dst, strings.NewReader(fronted), func(string) string { return "" }, zerolog.Nop())
+	require.ErrorIs(t, err, errRequestDenied, "a later request whose target names a host is refused")
+	assert.Equal(t, "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n", dst.String(), "only the first request was forwarded")
 
 	dst.Reset()
 	huge := "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\nGET / HTTP/1.1\r\nHost: a.example.com\r\nX-Pad: " + strings.Repeat("a", 512<<10) + "\r\n\r\n"

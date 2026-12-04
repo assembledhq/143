@@ -71,7 +71,8 @@ func (m *meterReader) forward(dst io.Writer, buffered int) error {
 
 // forwardHTTPRequests reads HTTP/1.x requests from src and forwards each to
 // dst byte for byte, but only after check(host) returns "" for its Host.
-// A denied request, an oversized request head, or any protocol upgrade ends
+// A denied request, a request target that names a host, an oversized
+// request head, or any protocol upgrade ends
 // the connection: after an upgrade (WebSocket, h2c) the proxy could no
 // longer see which host later traffic is for, and the upstream might even
 // decline it and keep serving HTTP requests the proxy hasn't checked.
@@ -90,6 +91,12 @@ func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) s
 				ev.Warn().Str("decision", "blocked").Str("reason", "request_head_too_large").Msg("sandbox egress HTTP request blocked")
 			}
 			return err
+		}
+		if req.URL.Host != "" {
+			// See ReadHTTPHost: the Host header forwarded upstream could
+			// name a different host than the one checked.
+			ev.Warn().Str("decision", "blocked").Str("reason", "absolute_form").Msg("sandbox egress HTTP request blocked")
+			return errRequestDenied
 		}
 		host := req.Host
 		if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
