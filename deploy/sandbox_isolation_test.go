@@ -31,6 +31,7 @@ if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
   if [ "$#" -eq 0 ]; then echo '[]'; exit 0; fi
   [ "$1" = "-f" ] || exit 2
   case "$2" in
+    *IPAM.Config*Gateway*) if [ -f "$dir/gateway" ]; then cat "$dir/gateway"; fi ;;
     *IPAM.Config*) cat "$dir/subnet" ;;
     *.Containers*) if [ -f "$dir/members" ]; then cat "$dir/members"; fi ;;
     *bridge.name*) echo "<no value>" ;;
@@ -580,6 +581,17 @@ func TestSandboxFirewallFailsClosed(t *testing.T) {
 		require.Error(t, err, "firewall must not enable default-deny without the allow-list reconciler")
 		require.Contains(t, out, "is missing or not executable", "failure should name the missing reconciler")
 		require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "no rules should change when the reconciler is missing")
+	})
+
+	t.Run("bridge gateway is not the proxy address", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		f.write(filepath.Join("docker", "networks", sandboxNet, "gateway"), "172.30.0.254\n")
+		out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+		require.Error(t, err, "firewall must not redirect web traffic to an address the proxy isn't on")
+		require.Contains(t, out, "has gateway 172.30.0.254", "failure should name the bridge's gateway")
+		require.Equal(t, -1, indexOfCall(f.calls(), "iptables-restore"), "no rules should change on a mismatched gateway")
 	})
 
 	t.Run("docker nftables backend", func(t *testing.T) {
@@ -1306,6 +1318,59 @@ func TestSandboxFirewallEgressRedirectFollowsProxy(t *testing.T) {
 	out, err = f.run("sandbox-firewall.sh", nil, sandboxNet)
 	require.NoError(t, err, out)
 	require.Empty(t, f.chain("v4-nat", chain+"-N"), "log mode removes the redirect when the proxy stops")
+}
+
+// TestReconcileEnsureBridgePinsGateway: the egress proxy, the redirect, the
+// gate and the static-egress probe all assume the subnet's first host address
+// is the bridge gateway, so reconciliation creates bridges with it and
+// refuses an existing bridge with another gateway.
+func TestReconcileEnsureBridgePinsGateway(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("scripts/reconcile-worker-host.sh")
+	require.NoError(t, err)
+	src := string(data)
+	start := strings.Index(src, "ensure_bridge() {")
+	require.GreaterOrEqual(t, start, 0, "reconcile should define ensure_bridge")
+	end := strings.Index(src[start:], "\n}\n")
+	require.Positive(t, end)
+	fn := src[start : start+end+3]
+
+	run := func(f *sandboxNetFixture) (string, error) {
+		script := filepath.Join(f.root, "ensure-bridge.sh")
+		f.write("ensure-bridge.sh", "set -euo pipefail\n"+fn+"ensure_bridge \"$@\"\n")
+		bash, err := exec.LookPath("bash")
+		require.NoError(t, err)
+		cmd := exec.Command(bash, script, sandboxNet, "172.30.0.0/24")
+		cmd.Env = f.env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("creates the bridge with the pinned gateway", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		_, _ = run(f) // the fake docker can't create networks; the call is what matters
+		require.Contains(t, strings.Join(f.calls(), "\n"), "docker network create --driver bridge --subnet 172.30.0.0/24 --gateway 172.30.0.1 ")
+	})
+	for _, gw := range []string{"", "172.30.0.1"} {
+		t.Run("accepts gateway "+gw, func(t *testing.T) {
+			t.Parallel()
+			f := newSandboxNetFixture(t)
+			f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+			f.write(filepath.Join("docker", "networks", sandboxNet, "gateway"), gw+"\n")
+			out, err := run(f)
+			require.NoError(t, err, out)
+		})
+	}
+	t.Run("refuses another gateway", func(t *testing.T) {
+		t.Parallel()
+		f := newSandboxNetFixture(t)
+		f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, nil)
+		f.write(filepath.Join("docker", "networks", sandboxNet, "gateway"), "172.30.0.254\n")
+		out, err := run(f)
+		require.Error(t, err)
+		require.Contains(t, out, "has gateway '172.30.0.254'; expected 172.30.0.1")
+	})
 }
 
 // TestSandboxFirewallBootModeKeepsEgressPolicy: at boot, before Docker (and

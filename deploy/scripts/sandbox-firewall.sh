@@ -271,6 +271,17 @@ else
   echo "ERROR: cannot derive the bridge gateway for $NETWORK ($SUBNET); set SANDBOX_GATEWAY_IP." >&2
   exit 1
 fi
+# REDIRECT sends connections to the bridge's own address, so a bridge with a
+# different gateway would redirect web traffic to an address the proxy isn't
+# on. Refuse before changing any rules (empty means Docker's default).
+if [ "$BOOT" -eq 0 ]; then
+  DOCKER_GATEWAY=$(docker network inspect "$NETWORK" \
+    -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+  if [ -n "$DOCKER_GATEWAY" ] && [ "$DOCKER_GATEWAY" != "$GATEWAY_IP" ]; then
+    echo "ERROR: docker network '$NETWORK' has gateway $DOCKER_GATEWAY, but sandbox-egress-proxy listens on $GATEWAY_IP. Recreate the network with gateway $GATEWAY_IP." >&2
+    exit 1
+  fi
+fi
 
 # Print the rules in CHAIN (from `iptables -S` style output on stdin) whose
 # --comment is exactly TAG. Exact matching matters: one network's tag can be

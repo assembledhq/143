@@ -142,7 +142,7 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 		if flag != "" && flag != "static" {
 			return cfg, fmt.Errorf("SANDBOX_EGRESS_BRIDGES entry %q: unknown flag %q", entry, flag)
 		}
-		gateway := subnet.Addr().Next() // Docker gives the bridge the first host address
+		gateway := subnet.Addr().Next() // reconcile-worker-host.sh pins the bridge gateway here
 		for _, p := range []struct {
 			port  uint16
 			proto sandboxegress.Protocol

@@ -107,15 +107,34 @@ export DEPLOY_MODE
 ensure_bridge() {
   local network="$1"
   local subnet="$2"
-  local existing_subnet
+  # sandbox-egress-proxy, the firewall's redirect, the egress gate and the
+  # static-egress probe all use the subnet's first host address as the bridge
+  # gateway (the REDIRECT target is the bridge's own address), so pin it.
+  local gateway="${subnet%.*/*}.1"
+  local existing_subnet existing_gateway
 
   existing_subnet=$(docker network inspect "$network" \
     -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
   if [ -z "$existing_subnet" ]; then
     docker network create --driver bridge \
       --subnet "$subnet" \
+      --gateway "$gateway" \
       --label managed-by=143 "$network"
-  elif [ "$existing_subnet" != "$subnet" ]; then
+    return 0
+  fi
+  existing_gateway=$(docker network inspect "$network" \
+    -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+  # Empty means Docker's default, the first host address.
+  if [ -n "$existing_gateway" ] && [ "$existing_gateway" != "$gateway" ]; then
+    echo "ERROR: $network network has gateway '$existing_gateway'; expected $gateway." >&2
+    echo "  The sandbox egress proxy only listens on $gateway. To recreate the network:" >&2
+    echo "    1. docker compose -f /opt/143/docker-compose.worker.yml down" >&2
+    echo "    2. docker network rm $network" >&2
+    echo "    3. Re-run deploy (or provision-worker) for this host." >&2
+    echo "  Step 1 will drain in-flight coding turns; plan for a maintenance window." >&2
+    exit 1
+  fi
+  if [ "$existing_subnet" != "$subnet" ]; then
     echo "ERROR: $network network has subnet '$existing_subnet'; expected $subnet." >&2
     echo "  This worker was provisioned before the pinned-subnet change. To upgrade:" >&2
     echo "    1. docker compose -f /opt/143/docker-compose.worker.yml down" >&2
