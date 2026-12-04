@@ -57,7 +57,23 @@ type Config struct {
 	OriginalDst func(net.Conn) (netip.AddrPort, error)
 	Logger      zerolog.Logger
 	Now         func() time.Time
+	// MaxConns caps concurrent connections across all clients and
+	// MaxConnsPerClient per sandbox address, so one sandbox can't exhaust
+	// the proxy for everyone else. Zero means the defaults.
+	MaxConns          int
+	MaxConnsPerClient int
+	// PolicyRecheck is how often a stream admitted only because the host was
+	// in log mode re-checks the mode, so switching to enforce cuts it off.
+	PolicyRecheck time.Duration
+	// ModeReload is how often the mode file may be re-read (default 2s).
+	ModeReload time.Duration
 }
+
+const (
+	defaultMaxConns          = 1024
+	defaultMaxConnsPerClient = 128
+	defaultPolicyRecheck     = 2 * time.Second
+)
 
 // Server is the sandbox egress proxy.
 type Server struct {
@@ -65,6 +81,11 @@ type Server struct {
 	mode    *fileCache[Mode]
 	clients *fileCache[map[netip.Addr]Client]
 	arp     *fileCache[map[netip.Addr]string]
+
+	limitMu      sync.Mutex
+	active       int
+	activeClient map[netip.Addr]int
+	lastRefusal  map[netip.Addr]time.Time
 }
 
 // NewServer validates cfg and returns a Server.
@@ -78,10 +99,24 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.ARPFile == "" {
 		cfg.ARPFile = "/proc/net/arp"
 	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = defaultMaxConns
+	}
+	if cfg.MaxConnsPerClient <= 0 {
+		cfg.MaxConnsPerClient = defaultMaxConnsPerClient
+	}
+	if cfg.PolicyRecheck <= 0 {
+		cfg.PolicyRecheck = defaultPolicyRecheck
+	}
+	if cfg.ModeReload <= 0 {
+		cfg.ModeReload = 2 * time.Second
+	}
 	return &Server{
-		cfg:     cfg,
-		mode:    newFileCache(cfg.ModeFile, 2*time.Second, parseModeFile, DefaultMode),
-		clients: newFileCache(cfg.ClientsFile, time.Second, ParseClients, map[netip.Addr]Client{}),
+		activeClient: map[netip.Addr]int{},
+		lastRefusal:  map[netip.Addr]time.Time{},
+		cfg:          cfg,
+		mode:         newFileCache(cfg.ModeFile, cfg.ModeReload, parseModeFile, DefaultMode),
+		clients:      newFileCache(cfg.ClientsFile, time.Second, ParseClients, map[netip.Addr]Client{}),
 		// ARP is checked on every connection: it is the fresh view of which
 		// endpoint holds an address right now.
 		arp: newFileCache(cfg.ARPFile, 0, ParseARP, map[netip.Addr]string{}),
@@ -108,7 +143,64 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, l Listener) error {
 			}
 			return err
 		}
-		wg.Go(func() { s.handle(ctx, conn, l) })
+		// Admission happens before anything is read from the client, so a
+		// flood of idle connections can't pile up handlers.
+		clientIP, ok := s.admit(conn, l)
+		if !ok {
+			_ = conn.Close()
+			continue
+		}
+		wg.Go(func() {
+			defer s.release(clientIP)
+			s.handle(ctx, conn, l)
+		})
+	}
+}
+
+// admit applies the connection limits. It refuses clients outside the
+// listener's subnet outright.
+func (s *Server) admit(conn net.Conn, l Listener) (netip.Addr, bool) {
+	remote, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil || !l.Subnet.Contains(remote.Addr().Unmap()) {
+		return netip.Addr{}, false
+	}
+	ip := remote.Addr().Unmap()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	reason := ""
+	switch {
+	case s.active >= s.cfg.MaxConns:
+		reason = "proxy_connection_limit"
+	case s.activeClient[ip] >= s.cfg.MaxConnsPerClient:
+		reason = "client_connection_limit"
+	}
+	if reason != "" {
+		now := s.cfg.Now()
+		if now.Sub(s.lastRefusal[ip]) >= 10*time.Second {
+			s.lastRefusal[ip] = now
+			s.cfg.Logger.Warn().
+				Str("component", "sandbox-egress-proxy").
+				Str("bridge", l.Bridge).
+				Str("client_ip", ip.String()).
+				Str("decision", "refused").
+				Str("reason", reason).
+				Int("client_connections", s.activeClient[ip]).
+				Int("proxy_connections", s.active).
+				Msg("sandbox egress connection refused: too many concurrent connections")
+		}
+		return ip, false
+	}
+	s.active++
+	s.activeClient[ip]++
+	return ip, true
+}
+
+func (s *Server) release(ip netip.Addr) {
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	s.active--
+	if s.activeClient[ip]--; s.activeClient[ip] <= 0 {
+		delete(s.activeClient, ip)
 	}
 }
 
@@ -163,7 +255,6 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		return
 	}
 	clientIP := remote.Addr().Unmap()
-	mode := s.mode.get(s.cfg.Now())
 
 	_ = conn.SetReadDeadline(s.cfg.Now().Add(10 * time.Second))
 	var host string
@@ -177,6 +268,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
+	// Read the mode only now: the client may take seconds to send its
+	// hostname, and a switch to enforce in between must apply.
+	mode := s.mode.get(s.cfg.Now())
 	decision, client := s.Decide(clientIP, host)
 	if sniffErr != nil && decision.Reason == "no_hostname" {
 		decision.Reason = "unparseable_request"
@@ -238,7 +332,33 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	if _, err := upstream.Write(prefix); err != nil {
 		return
 	}
+	if !decision.Allowed {
+		// Admitted only because the host is in log mode: cut the stream off
+		// as soon as the host switches to enforce.
+		stop := make(chan struct{})
+		defer close(stop)
+		go s.closeOnEnforce(stop, ev, conn, upstream)
+	}
 	splice(conn, upstream)
+}
+
+func (s *Server) closeOnEnforce(stop <-chan struct{}, ev zerolog.Logger, conns ...net.Conn) {
+	t := time.NewTicker(s.cfg.PolicyRecheck)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if s.mode.get(s.cfg.Now()) == ModeEnforce {
+				ev.Warn().Str("decision", "blocked").Msg("sandbox egress stream closed: the host switched to enforce mode")
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				return
+			}
+		}
+	}
 }
 
 // resolvePublic resolves host's IPv4 addresses and returns the first public
@@ -261,10 +381,15 @@ func (s *Server) resolvePublic(ctx context.Context, host string) (netip.Addr, er
 	return netip.Addr{}, fmt.Errorf("%s has no public IPv4 address", host)
 }
 
+// copyBuffers bounds per-connection memory: two 16 KiB buffers per stream.
+var copyBuffers = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
+
 func splice(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
+		buf := copyBuffers.Get().(*[]byte)
+		_, _ = io.CopyBuffer(dst, src, *buf)
+		copyBuffers.Put(buf)
 		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		} else {

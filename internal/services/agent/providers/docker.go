@@ -842,26 +842,16 @@ func sandboxContainerLabels(cfg agent.SandboxConfig, createdAt time.Time) map[st
 	return labels
 }
 
-// sandboxEgressURLEnvKeys are the sandbox env vars whose URL host the sandbox
-// may reach: the 143 API and endpoints an org admin configures for model
-// providers and integrations. An explicit list, so no other env value (for
-// example one a repository's configuration can influence) can widen egress.
-var sandboxEgressURLEnvKeys = []string{
-	"INTERNAL_API_URL",
-	"ANTHROPIC_BASE_URL",
-	"OPENAI_BASE_URL",
-	"OPENROUTER_BASE_URL",
-	"OPENCODE_BASE_URL",
-	"MEZMO_BASE_URL",
-	"PAGERDUTY_API_URL",
-	"SENTRY_BASE_URL",
-	"LINEAR_API_URL",
-	"CIRCLECI_BASE_URL",
-}
+// sandboxEgressURLEnvKeys are the sandbox env vars whose URL host is granted
+// automatically. Only the platform's own API: provider and integration base
+// URLs can come from a member's personal credential, so their hosts must
+// already be on the platform allowlist or the org's admin-managed
+// egress_allowed_hosts.
+var sandboxEgressURLEnvKeys = []string{"INTERNAL_API_URL"}
 
 // SandboxEgressHosts returns the extra egress hosts for a sandbox: the org's
-// egress_allowed_hosts plus the host of each configured endpoint in
-// sandboxEgressURLEnvKeys, validated, de-duplicated and sorted.
+// egress_allowed_hosts plus the platform API host, validated, de-duplicated
+// and sorted.
 func SandboxEgressHosts(orgHosts []string, env map[string]string) []string {
 	seen := map[string]struct{}{}
 	add := func(rule string) {

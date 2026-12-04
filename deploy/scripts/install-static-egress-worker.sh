@@ -98,7 +98,30 @@ ip link show "$WG_INTERFACE" >/dev/null
 ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null
 ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null
 
-if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
+# With sandbox egress enforced (VIR-259), the probe's HTTPS request is
+# redirected to sandbox-egress-proxy, which sends it out through the tunnel,
+# so the probe also proves the proxy's static-egress path. If the proxy isn't
+# running yet (it is a support service that maintenance deploys recreate
+# after this script runs), the probe can't succeed. Skip it then rather than
+# fail host reconciliation, which would stop the deploy that starts the
+# proxy, and leave the previous capability file unchanged: the next deploy
+# probes again, and a stale or missing capability keeps static-egress
+# sandboxes off this worker.
+EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
+egress_proxy_down_in_enforce() {
+  local mode gateway
+  mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null || true)"
+  [ "$mode" = enforce ] || return 1
+  gateway="${STATIC_EGRESS_SUBNET%.*/*}.1"
+  ! ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE "(${gateway//./\\.}|0\.0\.0\.0|\*):3130"
+}
+PROBE_DEFERRED=false
+if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && egress_proxy_down_in_enforce; then
+  echo "WARNING: sandbox egress is enforced but sandbox-egress-proxy isn't listening yet; skipping the static egress probe and leaving ${CAPABILITY_FILE} unchanged. The next deploy probes again." >&2
+  PROBE_DEFERRED=true
+fi
+
+if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" != true ]; then
   if ! docker image inspect "$PROBE_IMAGE" >/dev/null 2>&1; then
     # This script runs as root, which has no ghcr.io registry credentials, so
     # this pull only works for public images. Private probe images must be
@@ -130,6 +153,11 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
     echo "ERROR: static egress probe returned '$observed_ip', expected '$PUBLIC_IP'." >&2
     exit 1
   fi
+fi
+
+if [ "$PROBE_DEFERRED" = true ]; then
+  echo "Installed static egress worker routing for ${STATIC_EGRESS_SUBNET} via ${WG_INTERFACE} (probe deferred)."
+  exit 0
 fi
 
 install -d -m 755 "$(dirname "$CAPABILITY_FILE")"

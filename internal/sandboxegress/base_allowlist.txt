@@ -3,9 +3,10 @@
 # Every sandbox may reach these hosts on TCP 443 (TLS, matched by SNI) and
 # TCP 80 (HTTP, matched by Host). Everything else is blocked when the host's
 # mode is "enforce". Orgs add hosts in sandbox network settings
-# (egress_allowed_hosts); hosts from org-configured *_BASE_URL / *_API_URL
-# settings are added per sandbox automatically. Operators can add hosts on
-# one worker in /etc/143/sandbox-egress/allowlist.
+# (egress_allowed_hosts, admin only); the platform API host (INTERNAL_API_URL)
+# is added per sandbox automatically. Custom model or integration endpoints
+# (e.g. a credential's base URL) must be listed here or by the org admin.
+# Operators can add hosts on one worker in /etc/143/sandbox-egress/allowlist.
 #
 # "*.example.com" matches subdomains of example.com, not example.com itself.
 # Keep each entry tied to a flow and say where it is evidenced.

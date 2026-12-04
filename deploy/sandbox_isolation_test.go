@@ -1381,3 +1381,25 @@ func mustAbs(t *testing.T, rel string) string {
 	require.NoError(t, err)
 	return abs
 }
+
+// TestStaticEgressProbeDefersWhileEnforcedProxyIsDown: with egress enforced
+// and the proxy not yet listening, the static-egress probe (whose HTTPS goes
+// through the proxy) is skipped rather than failing host reconciliation, and
+// the capability file is left as it was.
+func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("scripts/install-static-egress-worker.sh")
+	require.NoError(t, err)
+	script := string(data)
+	deferIdx := strings.Index(script, "if [ \"${STATIC_EGRESS_SKIP_PROBES:-false}\" != \"true\" ] && egress_proxy_down_in_enforce; then")
+	probeIdx := strings.Index(script, "if ! observed_ip=\"$(docker run --rm --network \"$STATIC_EGRESS_NETWORK\"")
+	earlyExit := strings.Index(script, "if [ \"$PROBE_DEFERRED\" = true ]; then")
+	capabilityIdx := strings.Index(script, "tmp_capability=\"${CAPABILITY_FILE}.tmp\"")
+	require.Positive(t, deferIdx)
+	require.Positive(t, probeIdx)
+	require.Less(t, deferIdx, probeIdx, "the deferral check runs before the probe")
+	require.Contains(t, script, "[ \"$PROBE_DEFERRED\" != true ]", "the probe is skipped when deferred")
+	require.Positive(t, earlyExit)
+	require.Less(t, earlyExit, capabilityIdx, "a deferred probe exits before rewriting the capability file")
+	require.Contains(t, script, `EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"`, "same mode file as sandbox-firewall.sh")
+}

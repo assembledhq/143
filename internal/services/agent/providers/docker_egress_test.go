@@ -22,8 +22,8 @@ func TestSandboxEgressHosts(t *testing.T) {
 			"REPO_THING_API_URL": "https://not-on-the-key-list.example.com",
 		},
 	)
-	assert.Equal(t, []string{"*.example.org", "143.example.com", "api.stripe.com", "llm-gateway.example.com"}, got,
-		"org hosts plus *_BASE_URL/*_API_URL hosts, validated (no IPs), de-duplicated and sorted")
+	assert.Equal(t, []string{"*.example.org", "143.example.com", "api.stripe.com"}, got,
+		"org hosts plus the platform API host, validated (no IPs), de-duplicated and sorted; provider base URLs (possibly from a personal credential) are not granted")
 	assert.Empty(t, SandboxEgressHosts(nil, nil))
 }
 
@@ -32,9 +32,9 @@ func TestSandboxContainerLabelsCarryEgressHosts(t *testing.T) {
 	labels := sandboxContainerLabels(agent.SandboxConfig{
 		OrgID:       "org-1",
 		EgressHosts: []string{"api.stripe.com"},
-		Env:         map[string]string{"OPENAI_BASE_URL": "https://proxy.example.net"},
+		Env:         map[string]string{"OPENAI_BASE_URL": "https://proxy.example.net", "INTERNAL_API_URL": "https://143.example.com/api"},
 	}, time.Unix(0, 0))
-	assert.Equal(t, "api.stripe.com,proxy.example.net", labels[SandboxLabelEgressHosts])
+	assert.Equal(t, "143.example.com,api.stripe.com", labels[SandboxLabelEgressHosts])
 
 	labels = sandboxContainerLabels(agent.SandboxConfig{OrgID: "org-1"}, time.Unix(0, 0))
 	_, ok := labels[SandboxLabelEgressHosts]

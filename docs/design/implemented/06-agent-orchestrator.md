@@ -199,7 +199,7 @@ func (d *DockerProvider) Create(ctx context.Context, cfg SandboxConfig) (*Sandbo
 Sandboxes run on the pre-created `143-sandbox` (or, for static-egress orgs, `143-sandbox-static-egress`) bridge. `deploy/scripts/sandbox-firewall.sh` enforces:
 
 - **Blocked always**: private ranges and the metadata endpoint, and other sessions' containers on the bridge (VIR-260).
-- **Internet (VIR-259)**: TCP 443/80 is redirected to `sandbox-egress-proxy`, which allows a hostname only if it is on the platform allowlist (`internal/sandboxegress/base_allowlist.txt`: model APIs, GitHub, package registries, integration APIs), the org's `sandbox_network.egress_allowed_hosts`, or a host from the sandbox's configured `*_BASE_URL` / `*_API_URL`. Other ports, and services on the worker host other than the proxy, are dropped. In `log` mode (the default per worker) nothing is blocked and would-be blocks are logged; `enforce` blocks them.
+- **Internet (VIR-259)**: TCP 443/80 is redirected to `sandbox-egress-proxy`, which allows a hostname only if it is on the platform allowlist (`internal/sandboxegress/base_allowlist.txt`: model APIs, GitHub, package registries, integration APIs), the org's admin-managed `sandbox_network.egress_allowed_hosts`, or the platform API host (`INTERNAL_API_URL`). Custom model or integration base URLs must be on one of those lists. Other ports, and services on the worker host other than the proxy, are dropped. In `log` mode (the default per worker) nothing is blocked and would-be blocks are logged; `enforce` blocks them.
 
 DNS answers are not filtered yet.
 

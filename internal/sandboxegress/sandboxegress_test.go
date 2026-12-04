@@ -190,7 +190,7 @@ type testEnv struct {
 	dir      string
 }
 
-func newTestEnv(t *testing.T, mode Mode, static bool) *testEnv {
+func newTestEnv(t *testing.T, mode Mode, static bool, opts ...func(*Config)) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(string(mode)+"\n"), 0o644))
@@ -206,9 +206,17 @@ func newTestEnv(t *testing.T, mode Mode, static bool) *testEnv {
 			}
 			go func() {
 				defer c.Close()
-				// Echo the first line back with a marker, then close.
-				line, _ := bufio.NewReader(c).ReadString('\n')
-				_, _ = io.WriteString(c, "upstream:"+line)
+				// Echo each line back with a marker until the client is done.
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if line != "" {
+						_, _ = io.WriteString(c, "upstream:"+line)
+					}
+					if err != nil {
+						return
+					}
+				}
 			}()
 		}
 	}()
@@ -216,7 +224,7 @@ func newTestEnv(t *testing.T, mode Mode, static bool) *testEnv {
 	base, err := NewAllowlist([]string{"allowed.example.com"})
 	require.NoError(t, err)
 	d := fakeDialer{upstream: upstream.Addr().String(), dialed: make(chan netip.AddrPort, 4), static: make(chan bool, 4)}
-	srv, err := NewServer(Config{
+	cfg := Config{
 		Base:        base,
 		ModeFile:    filepath.Join(dir, "mode"),
 		ClientsFile: filepath.Join(dir, "clients.tsv"),
@@ -229,7 +237,11 @@ func newTestEnv(t *testing.T, mode Mode, static bool) *testEnv {
 			"internal.example.com": {netip.MustParseAddr("10.0.0.5")},
 		},
 		Logger: zerolog.Nop(),
-	})
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	srv, err := NewServer(cfg)
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -255,6 +267,7 @@ func (e *testEnv) request(t *testing.T, host string) string {
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
 	require.NoError(t, err)
+	_ = c.(*net.TCPConn).CloseWrite()
 	out, _ := io.ReadAll(c)
 	return string(out)
 }
@@ -263,7 +276,7 @@ func TestServerEnforceAllowsOnlyAllowlistedHosts(t *testing.T) {
 	t.Parallel()
 	e := newTestEnv(t, ModeEnforce, false)
 
-	assert.Equal(t, "upstream:GET / HTTP/1.1\r\n", e.request(t, "allowed.example.com"))
+	assert.True(t, strings.HasPrefix(e.request(t, "allowed.example.com"), "upstream:GET / HTTP/1.1\r\n"))
 	assert.Equal(t, netip.MustParseAddrPort("93.184.215.14:80"), <-e.dialer.dialed, "dials the resolved public address on the HTTP port")
 	assert.False(t, <-e.dialer.static)
 
@@ -301,7 +314,7 @@ func TestServerOrgHostsNeedMatchingMAC(t *testing.T) {
 		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
 		return d.Allowed && d.Reason == "org_allowlist"
 	}, 3*time.Second, 100*time.Millisecond)
-	assert.Equal(t, "upstream:GET / HTTP/1.1\r\n", e.request(t, "org.example.com"))
+	assert.True(t, strings.HasPrefix(e.request(t, "org.example.com"), "upstream:GET / HTTP/1.1\r\n"))
 }
 
 func TestServerIgnoresClientsOutsideSubnet(t *testing.T) {
@@ -349,4 +362,64 @@ func TestKernelLogPrefixMatchesFirewall(t *testing.T) {
 	data, err := os.ReadFile("../../deploy/scripts/sandbox-firewall.sh")
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `EGRESS_LOG_PREFIX="`+KernelLogPrefix+`"`)
+}
+
+func TestServerLimitsConnectionsPerClient(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false, func(c *Config) { c.MaxConnsPerClient = 3 })
+	var held []net.Conn
+	for range 3 {
+		c, err := net.Dial("tcp", e.ln.Addr().String())
+		require.NoError(t, err)
+		held = append(held, c) // idle: never sends a hostname
+	}
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	require.Eventually(t, func() bool {
+		e.srv.limitMu.Lock()
+		defer e.srv.limitMu.Unlock()
+		return e.srv.active == 3
+	}, 2*time.Second, 20*time.Millisecond)
+
+	extra, err := net.Dial("tcp", e.ln.Addr().String())
+	require.NoError(t, err)
+	defer extra.Close()
+	_ = extra.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = extra.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "a connection over the per-client limit is closed before anything is read")
+
+	_ = held[0].Close()
+	require.Eventually(t, func() bool {
+		e.srv.limitMu.Lock()
+		defer e.srv.limitMu.Unlock()
+		return e.srv.active == 2
+	}, 2*time.Second, 20*time.Millisecond, "closing a connection releases its slot")
+}
+
+func TestServerClosesLogModeStreamsAtEnforceCutover(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeLog, false, func(c *Config) {
+		c.PolicyRecheck = 50 * time.Millisecond
+		c.ModeReload = time.Millisecond
+	})
+	c, err := net.Dial("tcp", e.ln.Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: other.example.com\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "upstream:GET / HTTP/1.1\r\n", line, "log mode lets the stream through")
+
+	require.NoError(t, os.WriteFile(filepath.Join(e.dir, "mode"), []byte("enforce\n"), 0o644))
+	_, err = io.ReadAll(br)
+	require.NoError(t, err, "the stream ends (EOF) instead of hanging")
+	_, werr := io.WriteString(c, "more\n")
+	_, rerr := br.ReadString('\n')
+	assert.True(t, werr != nil || rerr != nil, "the stream is closed after the switch to enforce")
 }

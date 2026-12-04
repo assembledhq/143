@@ -332,7 +332,7 @@ proxy_listening() {
   local listening port
   listening="$(ss -Hltn 2>/dev/null | awk '{print $4}')" || return 1
   for port in "$EGRESS_PROXY_TLS_PORT" "$EGRESS_PROXY_HTTP_PORT"; do
-    printf '%s\n' "$listening" | grep -qxE "($GATEWAY_IP|0\.0\.0\.0|\*):$port" || return 1
+    printf '%s\n' "$listening" | grep -qxE "(${GATEWAY_IP//./\\.}|0\.0\.0\.0|\*):$port" || return 1
   done
 }
 
