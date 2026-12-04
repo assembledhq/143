@@ -1042,10 +1042,17 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
 
   // Build each edit from the latest policy verified for this organization.
   // Autosave submits the changed fields against that organization's version.
-  const visiblePolicy = policyDraftOrg && policyQuery.data?.requestOrganizationId === policyDraftOrg && !policyQuery.isError
+  const readError = policyQuery.error;
+  const transientReadError = readError instanceof TypeError || (readError instanceof ApiError && !readError.organizationMembershipRevoked &&
+    (readError.status === 408 || readError.status === 429 || (readError.status ?? 0) >= 500));
+  // A transient failure can preserve a readable view, but cannot restore one after access was denied.
+  const [hadReadablePolicy, setHadReadablePolicy] = useState(false);
+  const mayDisplayPolicy = !isUnauthorized && (policyQuery.isSuccess || (hadReadablePolicy && policyQuery.isRefetchError && transientReadError));
+  if (mayDisplayPolicy !== hadReadablePolicy) setHadReadablePolicy(mayDisplayPolicy);
+  const visiblePolicy = policyDraftOrg && policyQuery.data?.requestOrganizationId === policyDraftOrg && mayDisplayPolicy
     ? policyQuery.data.data : undefined;
   const config = visiblePolicy?.config ?? null;
-  const verifiedPolicy = visiblePolicy?.org_id === policyDraftOrg;
+  const verifiedPolicy = policyQuery.isSuccess && visiblePolicy?.org_id === policyDraftOrg;
   const canManageOrganizationPolicy = !isUnauthorized && !isTransientError && isPolicyAdministrator(
     policyDraftOrg, user, policyMemberships.isSuccess ? policyMemberships.data.data.memberships : undefined,
   );
@@ -1120,7 +1127,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
         }
         return saved;
       } catch (error) {
-        if (error instanceof ApiError && error.status === 404 && !error.organizationMembershipRevoked) {
+        if (error instanceof TypeError || (error instanceof ApiError && error.status === 404 && !error.organizationMembershipRevoked)) {
           throw new ApiError("CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", "Policy saving is temporarily unavailable. Retry your draft when it is available.");
         }
         throw error;
@@ -1775,10 +1782,12 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
               action={<AutosaveIndicator status={autosave.status} />}
               className="space-y-6"
             >
-              {policyQuery.isError ? <ErrorNotice title="Review policy could not be loaded" action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} /> : null}
+              {policyQuery.isError ? <ErrorNotice title={config ? "Review policy could not be refreshed" : "Review policy could not be loaded"}
+                description={config ? "Showing the last loaded policy. Editing resumes after a successful refresh." : undefined}
+                action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} /> : null}
               {!canManageOrganizationPolicy ? (
               <p className="text-sm text-muted-foreground">You have view-only access to this policy. An organization administrator can change review behavior and GitHub setup.</p>
-              ) : config && !verifiedPolicy ? (
+              ) : config && !verifiedPolicy && !policyQuery.isError ? (
                 <p className="text-sm text-muted-foreground">Policy editing is unavailable until the server verifies this workspace.</p>
               ) : null}
               {canManageOrganizationPolicy && organizationDraftError ? <div className="space-y-2">

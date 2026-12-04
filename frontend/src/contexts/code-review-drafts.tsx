@@ -38,7 +38,7 @@ function createCodeReviewDraftSession() {
     for (const result of resultsByOrg.get(org)?.values() ?? []) delete result.failure;
     organization.change(org, undefined);
   };
-  return {
+  const session = {
     repository: createPolicyDraftStore<RepositoryPolicyDraftState>(),
     organization,
     settleOrganization: (org: string, draft: CodeReviewPolicyConfig, error?: ApiError) => {
@@ -79,7 +79,8 @@ function createCodeReviewDraftSession() {
       const retry = retryPolicyDraft(pending.draft);
       organizationByConfig.set(retry, org);
       sourceByConfig.set(retry, sourceByConfig.get(pending.draft) ?? "manual");
-      discardOrganization(org);
+      // Keep these fields pending at the retry's order until saved or discarded.
+      session.settleOrganization(org, retry, pending.error);
       return retry;
     },
     organizationByConfig,
@@ -95,6 +96,7 @@ function createCodeReviewDraftSession() {
     activate: () => { active = true; },
     deactivate: () => { active = false; },
   };
+  return session;
 }
 
 type CodeReviewDraftSession = ReturnType<typeof createCodeReviewDraftSession>;
