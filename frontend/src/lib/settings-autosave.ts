@@ -1,12 +1,4 @@
-import type { QueryClient } from "@tanstack/react-query";
 import type { Organization, OrgSettings, SingleResponse } from "@/lib/types";
-
-export const RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT = "returned-workspace-settings-saved";
-
-export interface ReturnedWorkspaceSettingsSavedDetail {
-  organizationId: string;
-  originatingClient: QueryClient;
-}
 
 /**
  * Patch shape used by every `api.settings.update(...)` autosave call.

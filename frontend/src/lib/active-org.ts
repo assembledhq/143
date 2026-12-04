@@ -19,6 +19,7 @@ export function isCurrentWorkspace(id: string | null, version: number): boolean 
 }
 
 export const ACTIVE_ORG_CHANGED_EVENT = 'active-org-changed';
+export const RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT = 'returned-workspace-settings-saved';
 export const ORG_MEMBERSHIP_REVOKED_EVENT = 'org-membership-revoked';
 
 export function getActiveOrgId(): string | null {
