@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import { fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { createTestQueryClient, fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
 import type { CodingCredentialSummary } from "@/lib/types";
+import { act } from "@testing-library/react";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 import AgentPage from "./page";
 import { reorderRows } from "./credential-row-order";
 
@@ -70,6 +72,59 @@ function installHandlers() {
 }
 
 describe("Agent settings page", () => {
+  let previousOrg: string | null;
+  beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId("org-1");
+  });
+  afterEach(() => act(() => setActiveOrgId(previousOrg)));
+
+  it("waits for the workspace before editing coding defaults", async () => {
+    setActiveOrgId(null);
+    installHandlers();
+    renderWithProviders(<AgentPage />);
+    const model = screen.getByLabelText("Organization default Codex model");
+    expect(model).toBeDisabled();
+    expect(screen.getByLabelText("Organization default Claude Code reasoning")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add auth" })).toBeEnabled();
+    act(() => setActiveOrgId("org-1"));
+    await waitFor(() => expect(model).toBeEnabled());
+    expect(model).toHaveTextContent("gpt-5.6-sol");
+  });
+
+  it("keeps a pending credential reorder from changing the next workspace's default agent", async () => {
+    installHandlers();
+    const queryClient = createTestQueryClient();
+    let finishReorder!: () => void;
+    const reorderResponse = new Promise<void>((resolve) => { finishReorder = resolve; });
+    const reorderScopes: (string | null)[] = [];
+    const settingsScopes: (string | null)[] = [];
+    server.use(
+      http.get("/api/v1/coding-credentials", () => HttpResponse.json({ data: [
+        { id: "a", org_id: "org-1", priority: 1, agent: "codex", label: "Seat A", status: "healthy", auth_type: "subscription" },
+        { id: "b", org_id: "org-1", priority: 2, agent: "claude_code", label: "Seat B", status: "healthy", auth_type: "subscription" },
+      ], meta: {} })),
+      http.patch("/api/v1/coding-credentials/reorder", async ({ request }) => {
+        reorderScopes.push(request.headers.get("X-Active-Org-ID"));
+        await reorderResponse;
+        return HttpResponse.json({});
+      }),
+      http.patch("/api/v1/settings", ({ request }) => {
+        settingsScopes.push(request.headers.get("X-Active-Org-ID"));
+        return HttpResponse.json({});
+      }),
+    );
+    renderWithProviders(<AgentPage />, { queryClient });
+    const [move] = await screen.findAllByRole("button", { name: "Move Seat B up" });
+    await waitFor(() => expect(move).toBeEnabled());
+    await userEvent.click(move);
+    await waitFor(() => expect(reorderScopes).toEqual(["org-1"]));
+    act(() => setActiveOrgId("org-2"));
+    finishReorder();
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(settingsScopes).toEqual([]);
+  });
+
   it("renders the stack helper text without shared runtime controls", async () => {
     installHandlers();
 

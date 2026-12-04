@@ -6,6 +6,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { notify as toast } from "@/lib/notify";
 import { api } from "@/lib/api";
+import { getActiveOrgSelectionVersion, isCurrentWorkspace, WORKSPACE_CHANGED_MESSAGE } from "@/lib/active-org";
+import { useWorkspaceSettings } from "@/hooks/use-workspace-settings";
 import {
   apiKeyHelp,
   DEFAULT_OPENCODE_BACKING_PROVIDER,
@@ -31,7 +33,7 @@ import {
 import { CODING_AGENT_REASONING_OPTIONS_BY_AGENT, toCodingAgentReasoningEffort } from "@/lib/coding-agent-reasoning";
 import { getOrgDefaultCodingAgentModel, getOrgDefaultCodingAgentReasoning } from "@/lib/org-coding-agent-defaults";
 import { queryKeys } from "@/lib/query-keys";
-import type { AgentCapabilityDefinition, AgentCapabilityGrant, CodingCredentialDistribution, CodingCredentialStackSettings, CodingCredentialSummary, ListResponse, Organization, OrgSettings, SingleResponse } from "@/lib/types";
+import type { AgentCapabilityDefinition, AgentCapabilityGrant, CodingCredentialDistribution, CodingCredentialStackSettings, CodingCredentialSummary, ListResponse, OrgSettings, SingleResponse } from "@/lib/types";
 import { CodingAuthStack } from "@/components/coding-auth-stack";
 import { EmptyState } from "@/components/empty-state";
 import { AGENTS_BY_KEY } from "@/lib/agents";
@@ -195,12 +197,8 @@ export default function AgentPage() {
   const spreadLoad = distribution === "spread";
   const selected = rows.find((row) => row.id === selectedId) ?? null;
 
-  const { data: settingsResponse } = useQuery<SingleResponse<Organization>>({
-    queryKey: queryKeys.settings.all,
-    queryFn: () => api.settings.get(),
-  });
-
-  const settings = (settingsResponse?.data?.settings ?? {}) as OrgSettings;
+  const { organization } = useWorkspaceSettings();
+  const settings = (organization?.settings ?? {}) as OrgSettings;
 
   const { data: capabilityCatalogResponse } = useQuery<ListResponse<AgentCapabilityDefinition>>({
     queryKey: queryKeys.settings.agentCapabilityCatalog,
@@ -273,9 +271,12 @@ export default function AgentPage() {
 
   const reorderMutation = useMutation({
     mutationFn: async (nextRows: CodingCredentialSummary[]) => {
+      const visit = getActiveOrgSelectionVersion();
+      if (!organization || !isCurrentWorkspace(organization.id, visit)) throw new Error(WORKSPACE_CHANGED_MESSAGE);
       await api.codingCredentials.reorder("org", nextRows.map((row) => row.id));
       const nextDefault = nextRows.find((row) => row.status === "healthy") ?? nextRows[0];
       if (nextDefault && settings.default_agent_type !== nextDefault.agent) {
+        if (!isCurrentWorkspace(organization.id, visit)) throw new Error(WORKSPACE_CHANGED_MESSAGE);
         await api.settings.update({ settings: { default_agent_type: nextDefault.agent } });
       }
     },
@@ -290,7 +291,10 @@ export default function AgentPage() {
   });
 
   const stackCreateMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (defaultVisit: number | null) => {
+      if (defaultVisit !== null && (!organization || !isCurrentWorkspace(organization.id, defaultVisit))) {
+        throw new Error(WORKSPACE_CHANGED_MESSAGE);
+      }
       const nextLabel = label.trim() || (
         provider === "opencode"
           ? openCodeCredentialLabel(effectiveOpenCodeBackingProvider)
@@ -314,11 +318,11 @@ export default function AgentPage() {
             : {}),
       });
     },
-    onSuccess: async (created) => {
+    onSuccess: async (created, defaultVisit) => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.codingCredentials.all });
       await queryClient.invalidateQueries({ queryKey: queryKeys.settings.all });
       closeAddModal();
-      if (insertionMode === "make_default") {
+      if (defaultVisit !== null && isCurrentWorkspace(created.org_id, defaultVisit)) {
         const nextRows = moveRowToTop([created, ...rows], created.id);
         await reorderMutation.mutateAsync(nextRows);
       }
@@ -365,7 +369,7 @@ export default function AgentPage() {
   );
   // Insertion point and "Set as default" only reorder stored priorities,
   // which a spread stack ignores until spreading is turned off again.
-  const showInsertionSelect = selectedProvider.supportsStackOrder && !spreadLoad;
+  const showInsertionSelect = Boolean(organization) && selectedProvider.supportsStackOrder && !spreadLoad;
   const showAuthTypeSelector = selectedProvider.supportsSubscription;
   const addBusy = stackCreateMutation.isPending;
 
@@ -421,7 +425,7 @@ export default function AgentPage() {
         return;
       }
     }
-    stackCreateMutation.mutate();
+    stackCreateMutation.mutate(showInsertionSelect && insertionMode === "make_default" ? getActiveOrgSelectionVersion() : null);
   }
 
   if (!isAdmin) {
@@ -526,6 +530,7 @@ export default function AgentPage() {
         <section className="space-y-4">
           <OrgAuthsHeader showReorderHint={!spreadLoad} spreadLoad={spreadLoad} />
           <CodingAuthStack
+            reorderDisabled={!organization}
             rows={rows}
             selectedId={selectedId}
             distribution={distribution}
@@ -537,12 +542,12 @@ export default function AgentPage() {
             }}
             onMove={(id, direction) => {
               const nextRows = moveRows(rows, id, direction);
-              void reorderMutation.mutateAsync(nextRows);
+              reorderMutation.mutate(nextRows);
             }}
             onReorder={(sourceId, targetId, position) => {
               const nextRows = reorderRows(rows, sourceId, targetId, position);
               if (nextRows === rows) return;
-              void reorderMutation.mutateAsync(nextRows);
+              reorderMutation.mutate(nextRows);
             }}
           />
         </section>
@@ -574,7 +579,7 @@ export default function AgentPage() {
                       // Settings PATCHes are read/merge/whole-blob writes, so
                       // serialize these controls to prevent overlapping saves
                       // from discarding one another.
-                      disabled={defaultsMutation.isPending}
+                      disabled={!organization || defaultsMutation.isPending}
                       // Patch only the edited key: the server deep-merges settings, so
                       // sending the whole map would let a second edit revert the first
                       // one it raced with off a stale cache.
@@ -596,7 +601,7 @@ export default function AgentPage() {
                   <div className="space-y-2">
                     <Label htmlFor={`org-default-reasoning-${agent}`}>{label} reasoning</Label>
                     <Select
-                      disabled={defaultsMutation.isPending}
+                      disabled={!organization || defaultsMutation.isPending}
                       value={getOrgDefaultCodingAgentReasoning(settings, agent) || "__default__"}
                       onValueChange={(value) => defaultsMutation.mutate({
                         coding_agent_reasoning_defaults: { [agent]: value === "__default__" ? "" : toCodingAgentReasoningEffort(value) },
@@ -711,8 +716,8 @@ export default function AgentPage() {
                       {!spreadLoad ? (
                         <Button
                           variant="outline"
-                          onClick={() => void reorderMutation.mutateAsync(moveRowToTop(rows, selected.id))}
-                          disabled={selected.priority === 1}
+                          onClick={() => reorderMutation.mutate(moveRowToTop(rows, selected.id))}
+                          disabled={!organization || selected.priority === 1}
                         >
                           Set as default
                         </Button>

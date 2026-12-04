@@ -154,12 +154,12 @@ function patch<T>(path: string, body: unknown): Promise<T> {
 const settingsWrites = new Map<string, Promise<SingleResponse<Organization>>>();
 async function updateOrganizationSettings(data: Record<string, unknown>): Promise<SingleResponse<Organization>> {
   const organization = getActiveOrgId();
+  if (!organization) throw new ApiError('WORKSPACE_SELECTION_REQUIRED', 'Select a workspace before changing its settings.');
   const visit = getActiveOrgSelectionVersion();
   const send = () => {
     if (!isCurrentWorkspace(organization, visit)) throw new ApiError('AUTOSAVE_WORKSPACE_CHANGED', WORKSPACE_CHANGED_MESSAGE);
     return patch<SingleResponse<Organization>>('/api/v1/settings', data);
   };
-  if (organization === null) return send();
   const previous = settingsWrites.get(organization);
   const write = previous ? previous.then(send, send) : send();
   settingsWrites.set(organization, write);

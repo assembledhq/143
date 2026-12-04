@@ -119,6 +119,23 @@ describe("LLMPage", () => {
     await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledExactlyOnceWith({ settings: { llm_reasoning_effort: "high" } }));
   });
 
+  it("recovers default model editing after the first settings read fails", async () => {
+    settingsGetMock.mockRejectedValueOnce(new Error("Temporary network failure"));
+    renderWithProviders(<LLMPage />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    const model = screen.getByRole("combobox", { name: "LLM Model" });
+    const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+    expect(model).toBeDisabled();
+    expect(effort).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Provider keys" })).toBeVisible();
+    await userEvent.click(retry);
+    await waitFor(() => expect(model).toBeEnabled());
+    expect(effort).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(settingsGetMock).toHaveBeenCalledTimes(2);
+    expect(settingsUpdateMock).not.toHaveBeenCalled();
+  });
+
   it("renders the page header", async () => {
     renderWithProviders(<LLMPage />);
 

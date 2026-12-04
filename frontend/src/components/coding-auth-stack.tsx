@@ -77,6 +77,7 @@ export function CodingAuthStack({
   distribution,
   onDistributionChange,
   distributionPending = false,
+  reorderDisabled = false,
 }: {
   rows: CodingCredentialSummary[];
   selectedId: string | null;
@@ -87,10 +88,13 @@ export function CodingAuthStack({
   distribution?: CodingCredentialDistribution;
   onDistributionChange?: (distribution: CodingCredentialDistribution) => void;
   distributionPending?: boolean;
+  reorderDisabled?: boolean;
 }) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<{ id: string; position: DropPosition } | null>(null);
   const spread = distribution === "spread";
+
+  const canReorder = !spread && !reorderDisabled;
 
   if (rows.length === 0) {
     return (
@@ -188,7 +192,7 @@ export function CodingAuthStack({
                 size="icon"
                 aria-label={`Move ${row.label} up`}
                 onClick={() => onMove(row.id, "up")}
-                disabled={spread || index === 0}
+                disabled={!canReorder || index === 0}
               >
                 <MoveUp className="h-4 w-4" />
               </Button>
@@ -198,7 +202,7 @@ export function CodingAuthStack({
                 size="icon"
                 aria-label={`Move ${row.label} down`}
                 onClick={() => onMove(row.id, "down")}
-                disabled={spread || index === rows.length - 1}
+                disabled={!canReorder || index === rows.length - 1}
               >
                 <MoveDown className="h-4 w-4" />
               </Button>
@@ -235,9 +239,9 @@ export function CodingAuthStack({
               return (
                 <TableRow
                   key={row.id}
-                  draggable={!spread}
+                  draggable={canReorder}
                   onDragStart={(event) => {
-                    if (spread) return;
+                    if (!canReorder) return;
                     setDraggingId(row.id);
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData("text/plain", row.id);
@@ -261,7 +265,7 @@ export function CodingAuthStack({
                   }}
                   onDrop={(event) => {
                     event.preventDefault();
-                    if (draggingId && draggingId !== row.id && dragOver?.id === row.id) {
+                    if (canReorder && draggingId && draggingId !== row.id && dragOver?.id === row.id) {
                       onReorder(draggingId, row.id, dragOver.position);
                     }
                     setDraggingId(null);
@@ -282,7 +286,7 @@ export function CodingAuthStack({
                     <div
                       className={cn(
                         "flex h-9 items-center gap-2 rounded-lg border border-border bg-muted/30 px-3 text-sm font-medium text-foreground",
-                        spread ? "cursor-default" : "cursor-grab active:cursor-grabbing",
+                        canReorder ? "cursor-grab active:cursor-grabbing" : "cursor-default",
                       )}
                     >
                       <span>{row.priority}</span>
@@ -322,7 +326,7 @@ export function CodingAuthStack({
                         size="icon"
                         aria-label={`Move ${row.label} up`}
                         onClick={() => onMove(row.id, "up")}
-                        disabled={spread || index === 0}
+                        disabled={!canReorder || index === 0}
                       >
                         <MoveUp className="h-4 w-4" />
                       </Button>
@@ -332,7 +336,7 @@ export function CodingAuthStack({
                         size="icon"
                         aria-label={`Move ${row.label} down`}
                         onClick={() => onMove(row.id, "down")}
-                        disabled={spread || index === rows.length - 1}
+                        disabled={!canReorder || index === rows.length - 1}
                       >
                         <MoveDown className="h-4 w-4" />
                       </Button>

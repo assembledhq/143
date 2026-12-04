@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { act } from "@testing-library/react";
 import { fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 import PreviewSettingsPage from "./page";
 
 const repos = [
@@ -20,7 +21,11 @@ async function renderPreviewSettingsTab(tabName: "Secret bundles") {
 }
 
 describe("PreviewSettingsPage", () => {
+  let previousOrg: string | null;
+  afterEach(() => act(() => setActiveOrgId(previousOrg)));
   beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId("org-1");
     server.use(
       http.get("*/api/v1/previews/policies", () => HttpResponse.json({ data: [], meta: {} })),
       http.get("*/api/v1/settings", () => HttpResponse.json({
@@ -48,6 +53,18 @@ describe("PreviewSettingsPage", () => {
         });
       }),
     );
+  });
+
+  it("waits for the workspace before editing organization preview limits", async () => {
+    setActiveOrgId(null);
+    renderWithProviders(<PreviewSettingsPage />);
+    const pool = await screen.findByLabelText("Concurrent auto-previews");
+    expect(pool).toBeDisabled();
+    expect(screen.getByLabelText("Speculative preview slots")).toBeDisabled();
+    expect(screen.getByRole("tab", { name: "Secret bundles" })).toBeEnabled();
+    act(() => setActiveOrgId("org-1"));
+    await waitFor(() => expect(pool).toBeEnabled());
+    expect(pool).toHaveValue("4");
   });
 
   it("renders auto-preview policies first and autosaves mode and pool changes", async () => {

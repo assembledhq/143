@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderWithProviders, screen, waitFor, userEvent } from '@/test/test-utils';
+import { act } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/test/mocks/server';
+import { getActiveOrgId, setActiveOrgId } from '@/lib/active-org';
 import SettingsPage from './page';
 
 const {
@@ -71,7 +75,10 @@ vi.mock('@/hooks/use-auth', () => ({
 }));
 
 describe('SettingsPage', () => {
+  let previousOrg: string | null;
   beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId('org-1');
     settingsGetMock.mockClear();
     settingsUpdateMock.mockClear();
     settingsNetworkStatusMock.mockClear();
@@ -105,6 +112,7 @@ describe('SettingsPage', () => {
   });
 
   afterEach(() => {
+    act(() => setActiveOrgId(previousOrg));
     vi.useRealTimers();
   });
 
@@ -117,6 +125,39 @@ describe('SettingsPage', () => {
 
     expect(screen.getByLabelText('Organization name')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'General settings', level: 1 })).not.toBeInTheDocument();
+  });
+
+  it('requires workspace selection and scoped repair settings before enabling branch repair', async () => {
+    setActiveOrgId(null);
+    const settings = { data: { id: 'org-1', name: 'First workspace', settings: {
+      session_automation: { automatic_follow_through: { resolve_conflicts_when_idle: false } },
+    } } };
+    settingsGetMock.mockResolvedValue(settings);
+    const { api: realApi } = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+    settingsUpdateMock.mockImplementationOnce(realApi.settings.update);
+    const writes: { org: string | null; body: unknown }[] = [];
+    server.use(http.patch('/api/v1/settings', async ({ request }) => {
+      writes.push({ org: request.headers.get('X-Active-Org-ID'), body: await request.json() });
+      return HttpResponse.json(settings);
+    }));
+    renderWithProviders(<SettingsPage />);
+    const repair = screen.getByRole('switch', { name: 'Resolve conflicts when idle' });
+    expect(repair).toBeDisabled();
+    expect(screen.getByLabelText('Organization name')).toBeDisabled();
+    expect(screen.getByRole('link', { name: 'Manage on Integrations' })).toBeVisible();
+    await userEvent.click(repair);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(settingsUpdateMock).not.toHaveBeenCalled();
+    act(() => setActiveOrgId('org-1'));
+    const scopedRepair = screen.getByRole('switch', { name: 'Resolve conflicts when idle' });
+    await waitFor(() => expect(scopedRepair).toBeEnabled());
+    expect(scopedRepair).not.toBeChecked();
+    await userEvent.click(scopedRepair);
+    await userEvent.click(await screen.findByRole('button', { name: 'Enable' }));
+    await waitFor(() => expect(writes).toEqual([{
+      org: 'org-1',
+      body: { settings: { session_automation: { automatic_follow_through: { resolve_conflicts_when_idle: true } } } },
+    }]));
   });
 
   it('displays the organization name from server', async () => {
@@ -141,7 +182,7 @@ describe('SettingsPage', () => {
     renderWithProviders(<SettingsPage />);
 
     const input = await screen.findByLabelText('Organization name');
-    expect(input).not.toBeDisabled();
+    await waitFor(() => expect(input).toBeEnabled());
 
     const user = userEvent.setup();
     await user.click(input);

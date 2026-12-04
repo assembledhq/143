@@ -103,7 +103,12 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
 }) {
   const drafts = useCodeReviewDrafts();
   const draft = useSyncExternalStore(drafts.repository.subscribe, () => drafts.repository.read(draftScope), () => undefined);
-  const onDraftChange = (next: Parameters<typeof drafts.repository.change>[1]) => drafts.repository.change(draftScope, next);
+  const onDraftChange = (next: Parameters<typeof drafts.repository.change>[1]) => {
+    // A save from a previous visit owns this draft until its response arrives.
+    if (drafts.repository.read(draftScope)?.pending) return false;
+    drafts.repository.change(draftScope, next);
+    return true;
+  };
   const queryClient = useQueryClient();
   const key = queryKeys.codeReviews.repositoryPolicy(repositoryID);
   const repositoryPolicy = useQuery({ queryKey: key, queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID) });
@@ -148,11 +153,11 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
-      onDraftChange(undefined);
+      drafts.repository.change(draftScope, undefined);
       setPreviewSelection(undefined);
     },
     onError: (error, request) => {
-      onDraftChange({ patch: "patch" in request ? request.patch : undefined, error });
+      drafts.repository.change(draftScope, { patch: "patch" in request ? request.patch : undefined, error });
       setPreviewSelection(undefined);
       void queryClient.invalidateQueries({ queryKey: key, exact: true });
     },
@@ -184,8 +189,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
     onDraftChange(next ? { patch: next } : undefined);
   };
   const submit = (request: { patch: RepositoryPolicyDraft } | PreviewSelection) => {
-    onDraftChange({ patch, pending: true });
-    save.mutate(request);
+    if (onDraftChange({ patch, pending: true })) save.mutate(request);
   };
   const suggestRoster = () => {
     const countKey = "agent_roster.reviewer_count";
@@ -221,7 +225,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
     {draft?.error ? <ErrorNotice title="Repository policy change could not be saved" description={invalidField
       ? `${policyFieldLabel(invalidField)}. ${draft.error.message}`
       : draft.error.message} /> : null}
-    {stale ? <ErrorNotice title="The policy changed while you were editing" description="Review the current values and your draft before applying your changes."
+    {stale && !pending ? <ErrorNotice title="The policy changed while you were editing" description="Review the current values and your draft before applying your changes."
       action={{ label: "Keep draft on current revision", onClick: () => onDraftChange({ patch: { ...patch, expected_revision: policy.revision } }) }} /> : null}
     <div className="flex flex-wrap gap-2">
       {count === 0 && canManage ? <Button type="button" variant="outline" size="sm" onClick={onOrganizationHistory}>Organization history</Button> : null}
@@ -273,14 +277,14 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
       {dependencies.missingGuidance ? <div className="space-y-2">
         <p className="text-sm text-destructive">Approval requires auto-approval guidance.</p>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" size="sm" variant="outline" onClick={focusGuidance}>Edit approval guidance</Button>
-          {policy.organization_config.automated_approval_policy.trim() ? <Button type="button" size="sm" variant="outline"
+          <Button type="button" size="sm" variant="outline" disabled={pending} onClick={focusGuidance}>Edit approval guidance</Button>
+          {policy.organization_config.automated_approval_policy.trim() ? <Button type="button" size="sm" variant="outline" disabled={pending}
             onClick={() => change(approvalGuidance, { type: "inherit" })}>Use organization guidance</Button> : null}
         </div>
       </div> : null}
       {!invalidReviewerCount && (dependencies.reduceCount || dependencies.reduceQuorum) ? <div className="space-y-2">
         <p className="text-sm">The panel can support {dependencies.count} reviewers. {dependencies.reduceCount ? "Reduce the reviewer count. " : ""}{dependencies.reduceQuorum ? "Reduce the quorum." : ""}</p>
-        <Button type="button" variant="outline" size="sm" onClick={suggestRoster}>Add required reviewer settings to this save</Button>
+        <Button type="button" variant="outline" size="sm" disabled={pending} onClick={suggestRoster}>Add required reviewer settings to this save</Button>
       </div> : null}
       {invalidNumber ? <p className="text-sm text-destructive">Enter a whole number for each customized limit.</p> : null}
       {invalidReviewerCount ? <p className="text-sm text-destructive">Reviewer count must be at least 1.</p> : null}
