@@ -2936,6 +2936,12 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   elif [ "$ROLE" = "worker" ]; then
     if [ "${DEPLOY_MODE:-routine}" = "routine" ]; then
       echo "Skipping supporting-service recreation for routine worker deploy; use DEPLOY_MODE=maintenance for host/runtime dependency changes."
+      # Host reconciliation may have deferred the static-egress probe (for
+      # example while the proxy was restarting): require it to pass through
+      # the running proxy before the new worker starts.
+      if ! DEPLOY_MODE=routine /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
+        exit 1
+      fi
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
       recreate_worker_other_services

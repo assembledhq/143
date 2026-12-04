@@ -1436,13 +1436,18 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.NoError(t, err)
 	d := string(deploy)
 	recreate := strings.Index(d, "      recreate_worker_other_services\n")
-	gate := strings.Index(d, `/opt/143/deploy/scripts/sandbox-egress-gate.sh; then`)
+	gate := strings.Index(d, `DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh; then`)
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
 	require.Positive(t, recreate)
 	require.Positive(t, gate)
 	require.Less(t, recreate, gate, "the gate runs once the replacement proxy has been started")
 	require.Less(t, gate, rolling, "and before the worker rollout")
 	require.Contains(t, d, `scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh"`, "deploy ships the gate")
+	routine := strings.Index(d, "Skipping supporting-service recreation for routine worker deploy")
+	routineGate := strings.Index(d, "if ! DEPLOY_MODE=routine /opt/143/deploy/scripts/sandbox-egress-gate.sh; then")
+	require.Positive(t, routineGate, "routine deploys run the gate too")
+	require.Less(t, routine, routineGate)
+	require.Less(t, routineGate, rolling, "before the worker rollout")
 	reconcileFn := d[strings.Index(d, "run_worker_host_reconcile() {"):strings.Index(d, "remote_shell_quote() {")]
 	require.Contains(t, reconcileFn, "if [ \"$DEPLOY_MODE\" = maintenance ]; then\n  date +%s > /opt/143/.static-egress-probe-defer\nelse\n  rm -f /opt/143/.static-egress-probe-defer\nfi\nsudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox",
 		"maintenance reconciliation defers the proxy-dependent probe (the gate runs it through the replacement); routine reconciliation probes now")
@@ -1476,17 +1481,19 @@ func TestSandboxEgressGate(t *testing.T) {
 	t.Parallel()
 	const all = "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129"
 	for _, tc := range []struct {
-		name, listen, reconcile string
-		marker, capability      bool
-		wantErr                 string
-		wantReconcile           bool
+		name, listen, reconcile, mode string
+		marker, capability            bool
+		wantErr                       string
+		wantReconcile                 bool
 	}{
-		{name: "not a static-egress worker", listen: all},
+		{name: "nothing deferred", listen: all},
+		{name: "probed already (capability, no marker)", listen: "0.0.0.0:3130 *:3129", capability: true},
 		{name: "proxy missing a listener", listen: "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130", wantErr: "isn't listening on both sandbox bridges"},
+		{name: "egress off, proxy down, nothing deferred", mode: "off"},
+		{name: "egress off but a probe was deferred", mode: "off", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
 		{name: "deferred probe now passes", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
-		{name: "existing capability is re-probed", listen: "0.0.0.0:3130 *:3129", capability: true, reconcile: `touch "$CAP"`, wantReconcile: true},
 		{name: "probe deferred again", listen: all, marker: true, reconcile: `:`, wantErr: "didn't run through sandbox-egress-proxy", wantReconcile: true},
-		{name: "probe fails", listen: all, capability: true, reconcile: `exit 1`, wantErr: "probe through sandbox-egress-proxy failed", wantReconcile: true},
+		{name: "probe fails", listen: all, marker: true, reconcile: `exit 1`, wantErr: "probe through sandbox-egress-proxy failed", wantReconcile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1517,7 +1524,11 @@ func TestSandboxEgressGate(t *testing.T) {
 				"DEPLOY_MODE=maintenance",
 				"DEPLOY_MODE_FILE="+filepath.Join(dir, "deploy-mode"),
 				"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
+				"EGRESS_MODE_FILE="+filepath.Join(dir, "mode"),
 			)
+			if tc.mode != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(tc.mode+"\n"), 0o644))
+			}
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "defer-request"), []byte("1\n"), 0o644))
 			out, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
@@ -1530,10 +1541,8 @@ func TestSandboxEgressGate(t *testing.T) {
 			require.Equal(t, tc.wantReconcile, statErr == nil, "reconciliation called: %s", out)
 			_, modeErr := os.Stat(filepath.Join(dir, "deploy-mode"))
 			require.True(t, os.IsNotExist(modeErr), "the deploy-mode handoff file is removed")
-			if !strings.Contains(tc.wantErr, "listening") {
-				_, reqErr := os.Stat(filepath.Join(dir, "defer-request"))
-				require.True(t, os.IsNotExist(reqErr), "the gate clears the deploy's defer request before probing")
-			}
+			_, reqErr := os.Stat(filepath.Join(dir, "defer-request"))
+			require.True(t, os.IsNotExist(reqErr), "the gate clears the deploy's defer request")
 		})
 	}
 }

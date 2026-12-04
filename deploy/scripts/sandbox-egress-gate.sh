@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# sandbox-egress-gate.sh — run after sandbox-egress-proxy (re)starts and
-# before a worker starts (VIR-259). Used by maintenance deploys (deploy.sh),
-# fresh provisioning (provision.sh) and cloud-init.
+# sandbox-egress-gate.sh — run before a worker starts (VIR-259): by every
+# worker deploy (routine and maintenance, after any support-service
+# recreation), fresh provisioning (provision.sh) and cloud-init.
 #
 #  1. Wait (bounded) until the proxy listens on both sandbox bridges. With the
 #     egress redirect active, sandboxes have no web egress without it, so a
 #     worker must not start on a host where it failed to come up (for example
 #     on a malformed operator allowlist).
-#  2. On a static-egress worker, re-run host reconciliation so the
-#     static-egress probe goes through this proxy: host reconciliation ran
-#     before the proxy (re)started, so it probed through the old one or
-#     deferred the probe. Fail unless the probe ran and the capability file
-#     is published, so the worker can admit static-egress work.
+#  2. If host reconciliation deferred the static-egress probe (the proxy
+#     wasn't listening, or a maintenance deploy was about to replace it),
+#     re-run reconciliation so the probe goes through the running proxy, and
+#     fail unless it ran and the capability file is published, so the worker
+#     can admit static-egress work.
+#
+# With sandbox egress off (no proxy in the path) and nothing deferred, there
+# is nothing to check.
 #
 # Runs as root, or as the deploy user with sudo for reconciliation.
 # DEPLOY_MODE (routine|maintenance) is handed to reconciliation like
@@ -26,6 +29,16 @@ RECONCILE="${RECONCILE_WORKER_HOST:-/opt/143/deploy/scripts/reconcile-worker-hos
 DEPLOY_MODE_FILE="${DEPLOY_MODE_FILE:-/opt/143/.deploy-mode}"
 # Keep in sync with sandbox-firewall.sh / cmd/sandbox-egress-proxy.
 LISTENERS="${SANDBOX_EGRESS_LISTENERS:-172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129}"
+EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
+
+egress_mode() {
+  local mode
+  mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null || true)"
+  case "$mode" in
+    off|log|enforce) echo "$mode" ;;
+    *) echo log ;; # same default as sandbox-firewall.sh
+  esac
+}
 
 proxy_listening() {
   local listening want
@@ -36,6 +49,14 @@ proxy_listening() {
     fi
   done
 }
+
+# The deploy's request to defer the proxy-dependent probe has done its job:
+# any deferred probe runs below, through the running proxy.
+rm -f "${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"
+
+if [ "$(egress_mode)" = off ] && [ ! -e "$PROBE_DEFERRED_MARKER" ]; then
+  exit 0
+fi
 
 deadline=$((SECONDS + TIMEOUT_SECONDS))
 until proxy_listening; do
@@ -48,12 +69,8 @@ until proxy_listening; do
 done
 echo "sandbox-egress-proxy is listening on both sandbox bridges."
 
-# The deploy's request to defer the proxy-dependent probe has done its job:
-# the probe runs now (below), through this proxy.
-rm -f "${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"
-
-if [ ! -e "$PROBE_DEFERRED_MARKER" ] && [ ! -e "$CAPABILITY_FILE" ]; then
-  exit 0 # not a static-egress worker
+if [ ! -e "$PROBE_DEFERRED_MARKER" ]; then
+  exit 0 # no deferred static-egress probe
 fi
 
 echo "Re-running worker host reconciliation to probe static egress through sandbox-egress-proxy..."
