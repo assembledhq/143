@@ -3982,7 +3982,8 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 	// the (possibly retried) result indicates a credential-level failure.
 	// No-ops cleanly for agent types whose auth flows do not pass through
 	// the unified resolver (e.g. Codex subscription via codexauth.Service).
-	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runtimeTracker, log)
+	runStopRequested := func() bool { return o.cancels != nil && o.cancels.StopReason(run.ID) != StopReasonNone }
+	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runStopRequested, runtimeTracker, log)
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
 	if !parseCredentialFailureSignal(result, time.Now()).RateLimited {
@@ -6181,7 +6182,8 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	// rate-limit or auth-rejected signals. Same semantics as the entry-turn
 	// path above; see shedOnRunResult.
 	if codeReviewTurn == nil {
-		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, runtimeTracker, log)
+		continueStopRequested := func() bool { return o.continueStopReason(session, threadID) != StopReasonNone }
+		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, continueStopRequested, runtimeTracker, log)
 	}
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
@@ -6192,14 +6194,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		o.shedOnRunResult(ctx, session.AgentType, session.OrgID, session.TriggeredByUserID, result, err, log, sandbox)
 	}
 
-	stopReason := StopReasonNone
-	if o.cancels != nil {
-		if isCodeReviewThreadTurn(session, threadID) {
-			stopReason = o.cancels.StopReasonScoped(session.ID, *threadID)
-		} else {
-			stopReason = o.cancels.StopReason(session.ID)
-		}
-	}
+	stopReason := o.continueStopReason(session, threadID)
 	wasCancelled := stopReason == StopReasonUserCancel || isUserCancelContext(ctx)
 	systemStopReason := interruptedStopReason(ctx, stopReason)
 	if codeReviewTurn != nil {
@@ -7860,6 +7855,33 @@ func (o *Orchestrator) failRunWithResultAndPhaseTerminal(ctx context.Context, ru
 	}
 	o.notifyPagerDutySessionComplete(ctx, run, models.SessionStatusFailed, errMsg)
 	o.enqueueLinearMilestone(ctx, run, "failed")
+}
+
+// continueStopReason is the graceful-stop reason that governs a
+// ContinueSession turn. A code review thread turn answers only to its own
+// scope, so a sibling reviewer's stop does not affect it.
+func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uuid.UUID) StopReason {
+	if o.cancels == nil {
+		return StopReasonNone
+	}
+	if isCodeReviewThreadTurn(session, threadID) {
+		return o.cancels.StopReasonScoped(session.ID, *threadID)
+	}
+	return o.cancels.StopReason(session.ID)
+}
+
+// fallbackRetryStopped reports that the turn is being stopped, so a rate-limit
+// fallback must not replay it on another credential. A graceful stop records
+// its reason before the execution context is cancelled, so both are checked.
+func fallbackRetryStopped(execCtx context.Context, stopRequested func() bool) bool {
+	return execCtx.Err() != nil || (stopRequested != nil && stopRequested())
+}
+
+func logFallbackRetryStopped(log zerolog.Logger, session *models.Session) {
+	log.Info().
+		Str("session_id", session.ID.String()).
+		Str("agent_type", string(session.AgentType)).
+		Msg("not retrying on a fallback credential: the turn is being stopped")
 }
 
 func isCodeReviewThreadTurn(run *models.Session, threadID *uuid.UUID) bool {
@@ -10217,6 +10239,7 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	result *AgentResult,
 	err error,
 	createBlockedMessage bool,
+	stopRequested func() bool,
 	runtimeTracker *runtimeProgressTracker,
 	log zerolog.Logger,
 ) (*AgentResult, error, bool) {
@@ -10226,6 +10249,10 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	}
 
 	o.shedOnRunResult(ctx, session.AgentType, session.OrgID, session.TriggeredByUserID, result, err, log, sandbox)
+	if fallbackRetryStopped(execCtx, stopRequested) {
+		logFallbackRetryStopped(log, session)
+		return result, err, false
+	}
 
 	resolution := o.resolveSessionCredentials(ctx, session, sandboxCfg)
 	if resolution.credentialLookupErr != nil {
@@ -10250,6 +10277,12 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	authBillingMode, authErr := o.prepareAgentAuthForRetry(ctx, session, writeCtx.ThreadID, retrySandbox, refreshedEnv)
 	if authErr != nil {
 		return result, authErr, false
+	}
+	// A stop can arrive while the fallback credential is prepared. Check again
+	// before switching the binding so a stopped turn is never replayed.
+	if fallbackRetryStopped(execCtx, stopRequested) {
+		logFallbackRetryStopped(log, session)
+		return result, err, false
 	}
 	*sandbox = *retrySandbox
 	prompt.UsageHint.BillingMode = authBillingMode

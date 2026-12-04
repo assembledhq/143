@@ -95,7 +95,7 @@ func TestCredentialRetryUpdatesOriginalRuntimeTracker(t *testing.T) {
 				result, err = orchestrator.retryOnTokenExpired(context.Background(), session.AgentType, orgID, nil, sessionID, TranscriptWriteContext{}, sandbox, adapter, context.Background(), prompt, &AgentResult{Error: "token_expired"}, errors.New("expired authentication"), tracker, logger)
 			} else {
 				var retried bool
-				result, err, retried = orchestrator.retrySessionOnCredentialRateLimit(context.Background(), session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir}, sandbox, adapter, context.Background(), prompt, &AgentResult{Error: "429 too many requests"}, errors.New("rate limited"), false, tracker, logger)
+				result, err, retried = orchestrator.retrySessionOnCredentialRateLimit(context.Background(), session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir}, sandbox, adapter, context.Background(), prompt, &AgentResult{Error: "429 too many requests"}, errors.New("rate limited"), false, nil, tracker, logger)
 				require.True(t, retried, "a fallback credential should execute another provider attempt")
 			}
 

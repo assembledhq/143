@@ -232,7 +232,7 @@ func TestCredentialFallbackKeepsExecutedBindingAfterAvailabilityProbe(t *testing
 		return result, nil
 	}}
 
-	actual, err, retried := o.retrySessionOnCredentialRateLimit(context.Background(), session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir, Env: sandbox.Env}, sandbox, adapter, context.Background(), prompt, result, nil, false, nil, zerolog.Nop())
+	actual, err, retried := o.retrySessionOnCredentialRateLimit(context.Background(), session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir, Env: sandbox.Env}, sandbox, adapter, context.Background(), prompt, result, nil, false, nil, nil, zerolog.Nop())
 
 	require.NoError(t, err, "a still-available third credential should pass the availability probe")
 	require.True(t, retried, "credential B should execute the bounded fallback attempt")
@@ -242,6 +242,70 @@ func TestCredentialFallbackKeepsExecutedBindingAfterAvailabilityProbe(t *testing
 	require.Equal(t, credentials[1].ID, sandbox.credentialResolution.Credential.Credential.ID, "an unused candidate C must not replace the returned result's executed binding")
 	require.Empty(t, coding.picks, "the availability check should resolve candidate C without executing it")
 	require.Nil(t, shared.credentialResolution, "fallback execution must not mutate the provider's cached sandbox handle")
+}
+
+func TestCredentialFallbackSkipsStoppingTurn(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		stopAtCheck  int
+		cancelExec   bool
+		wantRetried  bool
+		wantExecutes int
+	}{
+		{name: "no stop runs the fallback", wantRetried: true, wantExecutes: 1},
+		{name: "stop recorded before the fallback", stopAtCheck: 1},
+		{name: "stop recorded while the fallback credential is prepared", stopAtCheck: 2},
+		{name: "cancelled execution context", cancelExec: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			orgID, userID := uuid.New(), uuid.New()
+			credentials := make([]models.DecryptedCodingCredential, 0, 2)
+			for _, key := range []string{"synthetic-key-a", "synthetic-key-b"} {
+				credentials = append(credentials, models.DecryptedCodingCredential{ID: uuid.New(), OrgID: orgID, UserID: &userID, Provider: models.ProviderOpenAI, Status: models.CodingCredentialStatusActive, Config: models.OpenAIConfig{APIKey: key}})
+			}
+			coding := &executionCredentialProvider{rows: credentials, picks: append([]models.DecryptedCodingCredential(nil), credentials...)}
+			provider := &envSandboxProvider{}
+			env := NewAgentEnv(AgentEnvDeps{CodingCredentials: coding, Provider: provider, Logger: zerolog.Nop()})
+			o := &Orchestrator{env: env, provider: provider, logger: zerolog.Nop()}
+			session := &models.Session{ID: uuid.New(), OrgID: orgID, AgentType: models.AgentTypeCodex, TriggeredByUserID: &userID}
+			resolution := env.ResolveForModelWithCredential(context.Background(), orgID, session.AgentType, &userID, "")
+			shared := &Sandbox{ID: "fallback-handle", HomeDir: "/home/test", WorkDir: "/workspace"}
+			sandbox := sandboxWithCredentialResolution(shared, resolution, resolution.Env)
+			throttled := &AgentResult{Error: "429 too many requests", ExitCode: 130}
+			executes := 0
+			adapter := executionCredentialAdapter{execute: func(*Sandbox, *AgentPrompt, chan<- LogEntry) (*AgentResult, error) {
+				executes++
+				return &AgentResult{Summary: "finished on the fallback credential"}, nil
+			}}
+			checks := 0
+			stopRequested := func() bool {
+				checks++
+				return tt.stopAtCheck != 0 && checks >= tt.stopAtCheck
+			}
+			execCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.cancelExec {
+				cancel()
+			}
+
+			actual, err, retried := o.retrySessionOnCredentialRateLimit(context.Background(), session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir, Env: sandbox.Env}, sandbox, adapter, execCtx, &AgentPrompt{}, throttled, nil, false, stopRequested, nil, zerolog.Nop())
+
+			require.NoError(t, err, "the retry decision should not add an error")
+			require.Equal(t, tt.wantRetried, retried, "a stopping turn must not be replayed on a fallback credential")
+			require.Equal(t, tt.wantExecutes, executes, "the fallback should execute only when the turn is not stopping")
+			require.Equal(t, []uuid.UUID{credentials[0].ID}, coding.rateLimited, "the throttled credential should be marked whether or not the turn is retried")
+			if tt.wantRetried {
+				return
+			}
+			require.Same(t, throttled, actual, "a stopping turn should keep the throttled attempt's result")
+			require.Equal(t, credentials[0].ID, sandbox.credentialResolution.Credential.Credential.ID, "a stopping turn should keep the executed credential's binding")
+		})
+	}
 }
 
 func TestTokenExpiredRetryReloadsExecutedCredential(t *testing.T) {
@@ -442,7 +506,7 @@ func TestCredentialLookupAfterExecutionPreservesExecutedAttempt(t *testing.T) {
 			}}
 			ctx := jobctx.WithDeadLetterHooks(context.Background())
 
-			actual, err, retried := o.retrySessionOnCredentialRateLimit(ctx, session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir, Env: sandbox.Env}, sandbox, adapter, context.Background(), &AgentPrompt{}, initial, executionErr, true, nil, zerolog.Nop())
+			actual, err, retried := o.retrySessionOnCredentialRateLimit(ctx, session, TranscriptWriteContext{}, SandboxConfig{HomeDir: sandbox.HomeDir, Env: sandbox.Env}, sandbox, adapter, context.Background(), &AgentPrompt{}, initial, executionErr, true, nil, nil, zerolog.Nop())
 			jobctx.RunDeadLetterHooks(ctx, err)
 
 			expectedResult, expectedCalls, expectedCredential := initial, 0, credentials[0].ID
