@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/assembledhq/143/internal/db"
@@ -29,11 +30,13 @@ func TestLegacyPartialApprovalRetiresAfterLiveDowngradePostgres(t *testing.T) {
 		name          string
 		proof         bool
 		policyRevoked bool
+		policyHandoff bool
 	}{
 		{name: "failing live check restores a proven partial approval", proof: true},
 		{name: "failing live check keeps an ambiguous approval receipt-only"},
 		{name: "disabled policy restores a proven partial approval", proof: true, policyRevoked: true},
 		{name: "disabled policy keeps an ambiguous approval receipt-only", policyRevoked: true},
+		{name: "restored summary retries the interrupted enabled-policy handoff", proof: true, policyHandoff: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -69,11 +72,30 @@ func TestLegacyPartialApprovalRetiresAfterLiveDowngradePostgres(t *testing.T) {
 			live := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionNeedsHumanReview, FinalReviewBody: "The required check failed."}
 			expectedLookups := []codereviewsvc.SubmitReviewRequest{request}
 			services := &Services{CodeReviews: publisher}
-			if tt.policyRevoked {
+			if tt.policyRevoked || tt.policyHandoff {
 				policy := models.DefaultCodeReviewPolicyConfig()
-				policy.Enabled = false
+				policy.Enabled = tt.policyHandoff
 				_, err = f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, policy, nil)
 				require.NoError(t, err, "commit a policy that revokes the original approval")
+				if tt.policyHandoff {
+					failure := errors.New("temporarily unavailable snapshot")
+					handoff := &legacySummaryRestoredHandoff{err: failure}
+					services.CodeReviewLifecycle = handoff
+					err = resumeLegacyCodeReviewPublication(ctx, f.stores, services, zerolog.Nop(), f.job)
+					require.ErrorIs(t, err, failure, "the first handoff must report the transient failure")
+					var raw []byte
+					require.NoError(t, pool.QueryRow(ctx, `SELECT payload->'legacy_publication' FROM jobs WHERE org_id=$1 AND id=$2`,
+						f.job.OrgID, f.jobID).Scan(&raw), "load the restored checkpoint after restarting")
+					require.NoError(t, json.Unmarshal(raw, f.job.LegacyPublication), "reload the original controller checkpoint")
+					require.True(t, f.job.LegacyPublication.SummaryRestoredForPolicyChange, "preserve the outstanding enabled-policy handoff")
+					handoff.err = nil
+					require.NoError(t, resumeLegacyCodeReviewPublication(ctx, f.stores, services, zerolog.Nop(), f.job),
+						"resume the enabled-policy handoff after the snapshot recovers")
+					require.Equal(t, 2, handoff.calls, "retry only the missing scheduler handoff")
+					require.Equal(t, []codereviewsvc.SubmitReviewRequest{request}, publisher.repairs, "the restarted controller never repeats the repair")
+					require.Empty(t, publisher.requests, "the restarted controller never resends the old output")
+					return
+				}
 				err = resumeLegacyCodeReviewPublication(ctx, f.stores, services, zerolog.Nop(), f.job)
 			} else {
 				_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, live.Decision, live.FinalReviewBody, nil, &live)
@@ -113,4 +135,15 @@ func TestLegacyPartialApprovalRetiresAfterLiveDowngradePostgres(t *testing.T) {
 			require.Nil(t, state.ActiveSessionID, "release the original controller reservation")
 		})
 	}
+}
+
+type legacySummaryRestoredHandoff struct {
+	codeReviewLifecycleStub
+	err   error
+	calls int
+}
+
+func (h *legacySummaryRestoredHandoff) QueueCapturedIdentityReplacement(context.Context, codereviewsvc.ReviewChangedInput) (codereviewsvc.ReviewRequestedResult, error) {
+	h.calls++
+	return codereviewsvc.ReviewRequestedResult{Processed: h.err == nil}, h.err
 }

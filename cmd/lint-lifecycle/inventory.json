@@ -2126,7 +2126,7 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:RevokeScheduledCodeReviews",
-      "source_sha256": "b5ace680c512f0d2de7922fc18d869ee3e96075ae78b4585413a762ee2b952ec",
+      "source_sha256": "dc1f0f454c32a2aa08556efdc63f6ea7fc3864cbdd14bc42f732b3e94d2e7f67",
       "operation": "RevokeScheduledCodeReviews: indirect lifecycle caller",
       "owner": "RevokeScheduledCodeReviews in internal/db",
       "predicate": "AST-observed SQL predicates: WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.head_sha<>$3 AND ($4::uuid IS NULL OR m.session_id=$4) AND m.status IN ('queued','running') AND NOT EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=m.org_id AND a.session_id=m.session_id AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL)) | WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.head_sha<>$3 AND ($4::uuid IS NULL OR m.session_id=$4) AND m.status IN ('queued','running') AND a.review_scope='full' FOR UPDATE OF a | WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.session_id=$3 AND m.status IN ('queued','running') AND EXISTS(SELECT 1 FROM co [excerpt; see symbol source]",
@@ -11530,10 +11530,10 @@
     },
     {
       "id": "internal/worker/code_review_legacy_publication.go:resumeLegacyCodeReviewPublication",
-      "source_sha256": "d34fe4bd88874a24d56f87e8ad5b835d602c09000631d49f21598854c794b36f",
+      "source_sha256": "57515bcca16429682cfef588de467f874be923dcf8e7803e9633bc50cd53783e",
       "operation": "Recover a staged legacy GitHub review publication",
       "owner": "Leased run_code_review controller",
-      "predicate": "Require the original staged output key, head, session, captured policy and matching current metadata. Use the saved provider request and completion evidence. Only a nonterminal controller can revalidate a missing receipt for a new send. Exhausted rolling approvals retain their admission hold for reconciliation.",
+      "predicate": "Require the original staged output key, head, session, captured policy and matching current metadata. Use the saved provider request and completion evidence. Only a nonterminal controller can revalidate a missing receipt for a new send. Stale and exhausted rolling approvals retain their admission hold and can reconcile the original receipt. A restored summary preserves any outstanding policy handoff.",
       "lock": "Use the PR publication transaction and live job lease. Check the lease before provider writes and hold the job row only during local receipt settlement. Effective policy fences order a possible new send against policy writers.",
       "stale_result": "Confirm the original receipt independent of current policy. Restore only an exact owned rolling summary whose approval no longer qualifies and for which durable proof excludes a formal approval POST. Preserve uncertainty when the outcome cannot be confirmed.",
       "classification": "unfenced-needs-conversion",
