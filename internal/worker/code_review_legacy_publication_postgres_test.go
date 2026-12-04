@@ -26,10 +26,12 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 		expired        bool
 		approval       bool
 		expiredReceipt bool
+		stale          bool
 	}{
 		{name: "confirmed original receipt after policy disables reviews", disablePolicy: true, observed: true},
 		{name: "confirmed original receipt with unchanged policy", observed: true},
 		{name: "confirmed rolling approval releases its publication hold", approval: true, observed: true},
+		{name: "pushed head preserves old rolling receipt reconciliation", approval: true, observed: true, stale: true},
 		{name: "missing receipt retries only the frozen non-approval"},
 		{name: "a lost approval requires live approval to retry", approval: true},
 		{name: "an expired controller cannot stage or send", expired: true},
@@ -98,12 +100,29 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 				held, err := f.stores.CodeReviews.HasUnresolvedLegacyRollingApproval(ctx, f.job.OrgID, f.job.PullRequestID, nil, nil)
 				require.NoError(t, err, "read the staged rolling approval hold")
 				require.True(t, held, "an attempted rolling approval requires a verified receipt")
-				if tt.observed {
+				if tt.observed && !tt.stale {
 					_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='failed',retryable_failure=false
 						WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID)
 					require.NoError(t, err, "retain the exhausted review while reclaiming only the original controller")
+				}
+				if tt.observed {
 					provider.result.FormalApprovalID = new(int64(43))
 				}
+			}
+			if tt.stale {
+				err = db.NewCodeReviewScheduleStore(pool).WithLockedPR(ctx, f.job.OrgID, f.job.RepositoryID, f.job.PullRequestID,
+					func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+						return db.RevokeScheduledCodeReviews(ctx, tx, f.job.OrgID, f.job.PullRequestID, "new-head", &f.job.SessionID, state)
+					})
+				require.ErrorIs(t, err, db.ErrCodeReviewPublicationPending, "a newer head cannot revoke the unresolved controller")
+				_, err = f.stores.CodeReviews.MarkStale(ctx, f.job.OrgID, f.job.SessionID, "newer head superseded the review")
+				require.NoError(t, err, "represent stale metadata from an older revoker or nonscheduled path")
+				provider.found = false
+				var pending *RetryableError
+				require.ErrorAs(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), reloaded), &pending,
+					"an unavailable old receipt must remain in bounded reconciliation")
+				require.Len(t, provider.requests, 1, "a stale controller may never attempt another mutating send")
+				provider.found = true
 			}
 			if tt.expiredReceipt {
 				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
