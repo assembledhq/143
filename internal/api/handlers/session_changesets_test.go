@@ -340,6 +340,46 @@ func TestSessionHandlerPublishChangesetStackRejectsDraftSplit(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet(), "stack endpoint should check the split before recording intents")
 }
 
+// Creating the first split changeset inserts a planned child before any split
+// plan exists, so the draft check alone would let the unsplit primary publish.
+func TestSessionHandlerPublishChangesetStackRejectsUnmaterializedChild(t *testing.T) {
+	t.Parallel()
+
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err, "test should create database mock")
+	t.Cleanup(mock.Close)
+	orgID, sessionID := uuid.New(), uuid.New()
+	primaryID, childID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	mock.ExpectQuery("SELECT .+ FROM sessions").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionColumns).AddRow(retrySessionRow(
+			sessionID, orgID, models.SessionStatusCompleted, nil, nil, models.SandboxStateSnapshotted, nil, now,
+		)...))
+	primaryBranch := "143/primary"
+	mock.ExpectQuery("SELECT .*FROM session_changesets").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionChangesetColumns).
+			AddRow(primaryID, orgID, sessionID, true, 0, "Primary", "", models.ChangesetStatusReady,
+				"main", "main", &primaryBranch, nil, nil, nil, nil, nil, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now).
+			AddRow(childID, orgID, sessionID, false, 1, "Child", "", models.ChangesetStatusPlanned,
+				primaryBranch, primaryBranch, nil, &primaryID, nil, nil, nil, nil, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now))
+	coordinator := &internalPRCoordinatorStub{result: &publicationintent.PublicationIntentResult{
+		Status: publicationintent.ResultPRQueued, SessionID: sessionID,
+	}}
+	h := newSessionHandler(t, mock)
+	h.SetChangesetStore(db.NewSessionChangesetStore(mock))
+	h.SetPublicationIntentCoordinator(coordinator, true)
+	req := changesetRequest(http.MethodPost, "/sessions/"+sessionID.String()+"/changesets/publish-stack", sessionID.String(), nil, orgID, `{"author_mode":"auto"}`)
+	req = req.WithContext(middleware.WithActiveRole(req.Context(), string(models.RoleMember)))
+	w := httptest.NewRecorder()
+
+	h.PublishChangesetStack(w, req)
+
+	require.Equal(t, http.StatusConflict, w.Code, "an unmaterialized child should block stack publication: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "CHANGESET_NOT_MATERIALIZED", "the conflict should tell the caller to materialize the stack first")
+	require.Empty(t, coordinator.requests, "no changeset, the primary included, should get a publication intent")
+	require.NoError(t, mock.ExpectationsWereMet(), "stack endpoint should refuse before recording intents")
+}
+
 func TestSessionHandlerListChangesetsHandlesSessionLookupErrors(t *testing.T) {
 	t.Parallel()
 

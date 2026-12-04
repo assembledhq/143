@@ -1431,19 +1431,29 @@ func (h *SessionHandler) PublishChangesetStack(w http.ResponseWriter, r *http.Re
 		return
 	}
 	active := 0
+	unmaterialized := false
 	for _, changeset := range changesets {
 		if changeset.Status == models.ChangesetStatusAbandoned || changeset.Status == models.ChangesetStatusMerged {
 			continue
 		}
 		active++
+		if !changeset.IsPrimary && changeset.WorktreePath == nil {
+			unmaterialized = true
+		}
 	}
 	if active == 0 {
 		writeError(w, r, http.StatusConflict, "EMPTY_STACK", "the session has no publishable pull requests")
 		return
 	}
-	// A draft split leaves the primary holding the whole unsplit diff, so
-	// publishing now could open a pull request for files meant for another
-	// changeset or for omission. Refuse before recording any intent.
+	// Until a split is accepted, and every other changeset has its own
+	// worktree, the primary still holds the whole unsplit diff. Publishing now
+	// could open a pull request for files meant for another changeset or for
+	// omission, so refuse before recording any intent. A planned child exists
+	// before its split plan does, so the draft check alone does not cover it.
+	if unmaterialized {
+		writeError(w, r, http.StatusConflict, "CHANGESET_NOT_MATERIALIZED", "materialize every pull request in the stack before publishing it")
+		return
+	}
 	draftSplit, err := h.changesetStore.HasDraftSplit(r.Context(), orgID, sessionID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "SPLIT_STATUS_FAILED", "failed to load split status", err)
