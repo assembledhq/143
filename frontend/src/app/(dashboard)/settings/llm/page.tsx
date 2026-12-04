@@ -169,6 +169,7 @@ export default function LLMPage() {
     mutationFn: (payload) => api.settings.update(payload),
     applyOptimistic: applyOrgSettingsPatch,
     coalesce: coalesceSettingsPatch,
+    hasPendingWrite: api.settings.hasPendingWrite,
   });
 
   const keyMutation = useMutation({

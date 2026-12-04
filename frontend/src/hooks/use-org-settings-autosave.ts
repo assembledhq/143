@@ -44,6 +44,7 @@ export function useOrgSettingsAutosave() {
     },
     applyOptimistic: applyOrgSettingsPatch,
     coalesce: coalesceSettingsPatch,
+    hasPendingWrite: api.settings.hasPendingWrite,
     invalidateOnSettled: false,
   });
 }

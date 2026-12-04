@@ -90,6 +90,10 @@ function moveRows(rows: CodingCredentialSummary[], id: string, direction: "up" |
   return next;
 }
 
+function defaultCredential(rows: CodingCredentialSummary[]) {
+  return rows.find((row) => row.status === "healthy") ?? rows[0];
+}
+
 function moveRowToTop(rows: CodingCredentialSummary[], id: string) {
   const index = rows.findIndex((row) => row.id === id);
   if (index <= 0) return rows;
@@ -199,6 +203,8 @@ export default function AgentPage() {
 
   const { organization } = useWorkspaceSettings();
   const settings = (organization?.settings ?? {}) as OrgSettings;
+  const defaultAgent = settings.default_agent_type ?? "codex";
+  const canRepairDefault = selected && selected.id === defaultCredential(rows)?.id && selected.agent !== defaultAgent;
 
   const { data: capabilityCatalogResponse } = useQuery<ListResponse<AgentCapabilityDefinition>>({
     queryKey: queryKeys.settings.agentCapabilityCatalog,
@@ -274,11 +280,19 @@ export default function AgentPage() {
       const visit = getActiveOrgSelectionVersion();
       if (!organization || !isCurrentWorkspace(organization.id, visit)) throw new Error(WORKSPACE_CHANGED_MESSAGE);
       await api.codingCredentials.reorder("org", nextRows.map((row) => row.id));
-      const nextDefault = nextRows.find((row) => row.status === "healthy") ?? nextRows[0];
-      if (nextDefault && settings.default_agent_type !== nextDefault.agent) {
-        if (!isCurrentWorkspace(organization.id, visit)) throw new Error(WORKSPACE_CHANGED_MESSAGE);
-        await api.settings.update({ settings: { default_agent_type: nextDefault.agent } });
+      const nextDefault = defaultCredential(nextRows);
+      if (!nextDefault || defaultAgent === nextDefault.agent) return;
+      if (isCurrentWorkspace(organization.id, visit)) {
+        try {
+          await api.settings.update({ settings: { default_agent_type: nextDefault.agent } });
+          return;
+        } catch (error) {
+          captureError(error, { feature: "coding-auth-default-agent" });
+        }
       }
+      toast.warning("Credential order saved", {
+        description: "Could not confirm the default agent. Open the preferred credential in its workspace and choose Set as default to retry.",
+      });
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.codingCredentials.all });
@@ -716,8 +730,11 @@ export default function AgentPage() {
                       {!spreadLoad ? (
                         <Button
                           variant="outline"
-                          onClick={() => reorderMutation.mutate(moveRowToTop(rows, selected.id))}
-                          disabled={!organization || selected.priority === 1}
+                          onClick={() => {
+                            if (selected.priority === 1) defaultsMutation.mutate({ default_agent_type: selected.agent });
+                            else reorderMutation.mutate(moveRowToTop(rows, selected.id));
+                          }}
+                          disabled={!organization || reorderMutation.isPending || defaultsMutation.isPending || (selected.priority === 1 && !canRepairDefault)}
                         >
                           Set as default
                         </Button>

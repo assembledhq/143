@@ -14,6 +14,7 @@ import {
   getActiveOrgSelectionVersion,
   isCurrentWorkspace,
 } from "@/lib/active-org";
+import { ApiError } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 
 export const DEFAULT_QUERY_STALE_TIME_MS = 30_000;
@@ -27,6 +28,7 @@ function errorStatus(error: unknown): number | null {
 }
 
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (error instanceof ApiError && error.organizationMembershipRevoked) return false;
   const status = errorStatus(error);
   if (status !== null && status >= 400 && status < 500) {
     return false;

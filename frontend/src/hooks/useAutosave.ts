@@ -29,6 +29,8 @@ export interface UseAutosaveOptions<TVars> {
    */
   errorMessage?: string | ((error: unknown) => string);
   invalidateOnSettled?: boolean;
+  /** A request from an earlier visit may still change this cache's server value. */
+  hasPendingWrite?: () => boolean;
   onError?: (error: unknown, vars: TVars) => void;
   onSuccess?: (vars: TVars) => void;
 }
@@ -184,12 +186,14 @@ async function run(
   const mutationFn = entry.mutationFn!;
   const resolveErrorMessage = entry.errorMessage ?? DEFAULT_ERROR_MESSAGE;
   const invalidateOnSettled = entry.invalidateOnSettled;
+  let saved = false;
   try {
     if (!isCurrentWorkspace(entry.organizationId, entry.selectionVersion)) {
       throw new ApiError("AUTOSAVE_WORKSPACE_CHANGED", WORKSPACE_CHANGED_MESSAGE);
     }
     queryClient.setQueryData(queryKey, (current: unknown) => applyOptimistic(current, vars));
     await mutationFn(vars);
+    saved = true;
     entry.onSuccess?.(vars);
     emit(entry, "saved", ownerIds);
   } catch (err) {
@@ -222,10 +226,10 @@ async function run(
     // drop edits the user made after the failure. Rollback already reverted
     // the optimistic cache for the failed write, so the pending run starts
     // from the rolled-back baseline and applies only the new intent.
-    entry.inFlight = false;
     if (invalidateOnSettled && isCurrentWorkspace(entry.organizationId, entry.selectionVersion)) {
       await queryClient.invalidateQueries({ queryKey });
     }
+    entry.inFlight = false;
     if (entry.hasPending) {
       const next = entry.pendingVars;
       const nextOwnerIds = new Set(entry.pendingOwnerIds);
@@ -235,10 +239,14 @@ async function run(
       // Fire the coalesced follow-up through the entry's currently-registered
       // fns (refreshed on every dispatch), so a caller who queued mid-flight
       // with updated mutationFn/applyOptimistic drives the next run.
-      void run(queryClient, entry, next, queryKey, nextOwnerIds);
-    } else {
-      maybeEvictQueue(queryClient, entry.key, entry);
+      if (saved && deepEqual(vars, next)) {
+        // The completed request already saved the exact queued edit.
+        emit(entry, "saved", nextOwnerIds);
+      } else {
+        void run(queryClient, entry, next, queryKey, nextOwnerIds);
+      }
     }
+    maybeEvictQueue(queryClient, entry.key, entry);
   }
 }
 
@@ -291,6 +299,7 @@ export function useAutosave<TVars>({
   debounceMs = 0,
   errorMessage = DEFAULT_ERROR_MESSAGE,
   invalidateOnSettled = true,
+  hasPendingWrite,
   onError,
   onSuccess,
 }: UseAutosaveOptions<TVars>): UseAutosaveResult<TVars> {
@@ -380,19 +389,17 @@ export function useAutosave<TVars>({
 
   const dispatch = useCallback(
     (vars: TVars) => {
+      const entry = getQueue(queryClient, serializedKey, organizationId, selectionVersion);
+      // A refetch can replace optimistic data while an older write is pending.
+      // Only an idle queue can use the cache to decide an edit is redundant.
       const current = queryClient.getQueryData(queryKey);
-      if (current !== undefined && isCurrentWorkspace(organizationId, selectionVersion)) {
-        const next = applyOptimisticRef.current(current, vars);
-        // Guard against spurious autosaves: if applying `vars` would leave the
-        // cache unchanged, we already reached the requested end state (either
-        // from the server, from our own optimistic write, or from another
-        // component sharing the query scope). Skip the network call entirely.
-        if (deepEqual(current, next)) {
+      if (current !== undefined && !entry.inFlight && !hasPendingWrite?.() && isCurrentWorkspace(organizationId, selectionVersion)) {
+        if (deepEqual(current, applyOptimisticRef.current(current, vars))) {
+          maybeEvictQueue(queryClient, serializedKey, entry);
           return;
         }
       }
 
-      const entry = getQueue(queryClient, serializedKey, organizationId, selectionVersion);
       // First dispatcher wins on coalesce: if two components share a queryKey
       // with different coalesce fns, the first one registered is used for all
       // follow-ups. This keeps merges deterministic rather than dependent on
@@ -443,7 +450,7 @@ export function useAutosave<TVars>({
     },
     // queryKey identity can change per render; serializedKey is the actual dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, serializedKey],
+    [queryClient, serializedKey, hasPendingWrite],
   );
 
   const save = useCallback(
