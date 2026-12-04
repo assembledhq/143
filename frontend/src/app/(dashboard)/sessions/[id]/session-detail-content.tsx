@@ -658,10 +658,25 @@ type PRAuthInterceptDetails = {
 // create-PR-only fields. Create/push prompts may come from backend auth
 // interception or be synthesized from the current GitHub status before the
 // backend has rejected the action.
+// The changeset a pull request action was submitted against. The auth prompt
+// keeps it so its app-mode fallback acts on the same pull request even if the
+// user selected another one while the first request was in flight.
+type PRActionTarget = { changesetID?: string };
+
+type CreatePRActionOptions = {
+  draft?: boolean;
+  authorMode?: PRAuthorMode;
+  resumeToken?: string;
+  mergeWhenReady?: boolean;
+  target?: PRActionTarget;
+};
+
+type PushChangesActionOptions = { authorMode?: PRAuthorMode; resumeToken?: string; target?: PRActionTarget };
+
 type PRAuthPromptState =
-  | ({ purpose: "create_pr"; mergeWhenReady?: boolean } & PRAuthInterceptDetails)
+  | ({ purpose: "create_pr"; mergeWhenReady?: boolean; target: PRActionTarget } & PRAuthInterceptDetails)
   | ({ purpose: "create_branch" } & PRAuthInterceptDetails)
-  | ({ purpose: "push_changes" } & PRAuthInterceptDetails)
+  | ({ purpose: "push_changes"; target: PRActionTarget } & PRAuthInterceptDetails)
   | { purpose: "merge_pr" };
 
 type PRActionErrorState = {
@@ -4081,6 +4096,7 @@ export function SessionDetailContent({ id }: { id: string }) {
   const primaryChangeset = changesets.find((changeset) => changeset.is_primary) ?? changesets[0];
   const [selectedChangesetID, setSelectedChangesetID] = useState<string | null>(changesetParam);
   const selectedChangeset = changesets.find((changeset) => changeset.id === selectedChangesetID) ?? primaryChangeset;
+  const selectedPRActionTarget = useMemo<PRActionTarget>(() => ({ changesetID: selectedChangeset?.id }), [selectedChangeset?.id]);
   const selectedLocalPRActionError = localPRActionError &&
     (!localPRActionError.changesetID || localPRActionError.changesetID === selectedChangeset?.id) &&
     (!localPRActionError.changesetUpdatedAt ||
@@ -5108,14 +5124,18 @@ export function SessionDetailContent({ id }: { id: string }) {
   }, [githubPRParam, setGithubPRParam, setResumePRParam, setResumeActionParam]);
 
   const createPRMutation = useMutation({
-    mutationFn: (options?: { draft?: boolean; authorMode?: PRAuthorMode; resumeToken?: string; mergeWhenReady?: boolean }) =>
-      api.sessions.createPR(id, selectedChangeset ? { ...options, changesetId: selectedChangeset.id } : options),
-    onMutate: () => {
+    mutationFn: (options?: CreatePRActionOptions) => {
+      const { changesetID } = options?.target ?? selectedPRActionTarget;
+      return api.sessions.createPR(id, changesetID ? { ...options, changesetId: changesetID } : options);
+    },
+    onMutate: (options) => {
       setLocalPRActionError(null);
       setLocalPRState("submitting");
+      const target = options?.target ?? selectedPRActionTarget;
       return {
-        changesetID: selectedChangeset?.id,
-        changesetUpdatedAt: selectedChangeset?.updated_at,
+        target,
+        changesetID: target.changesetID,
+        changesetUpdatedAt: changesets.find((changeset) => changeset.id === target.changesetID)?.updated_at,
       };
     },
     onSuccess: (data, options) => {
@@ -5134,7 +5154,12 @@ export function SessionDetailContent({ id }: { id: string }) {
         isPRAuthInterceptDetails(err.details)) {
         setLocalPRState("idle");
         setLocalPRActionError(null);
-        setPRAuthPrompt({ ...err.details, purpose: "create_pr", mergeWhenReady: options?.mergeWhenReady || err.details.merge_when_ready === true });
+        setPRAuthPrompt({
+          ...err.details,
+          purpose: "create_pr",
+          mergeWhenReady: options?.mergeWhenReady || err.details.merge_when_ready === true,
+          target: context?.target ?? selectedPRActionTarget,
+        });
         clearPRResumeParams();
         return;
       }
@@ -5197,7 +5222,7 @@ export function SessionDetailContent({ id }: { id: string }) {
     },
   });
 
-  const submitCreatePR = useCallback((options?: { draft?: boolean; authorMode?: PRAuthorMode; resumeToken?: string; mergeWhenReady?: boolean }) => {
+  const submitCreatePR = useCallback((options?: CreatePRActionOptions) => {
     createPRMutation.mutate(options);
   }, [createPRMutation]);
 
@@ -5244,12 +5269,16 @@ export function SessionDetailContent({ id }: { id: string }) {
     : reviewUnavailableReason;
 
   const pushChangesMutation = useMutation({
-    mutationFn: (options?: { authorMode?: PRAuthorMode; resumeToken?: string }) =>
-      api.sessions.pushChangesToPR(id, { ...options, changesetId: selectedChangeset?.id }),
-    onMutate: () => {
+    mutationFn: (options?: PushChangesActionOptions) =>
+      api.sessions.pushChangesToPR(id, { ...options, changesetId: (options?.target ?? selectedPRActionTarget).changesetID }),
+    onMutate: (options) => {
       setLocalPushActionError(null);
       setLocalPushState("submitting");
-      return { targetsSplit: selectedChangeset?.is_primary === false };
+      const target = options?.target ?? selectedPRActionTarget;
+      return {
+        target,
+        targetsSplit: changesets.find((changeset) => changeset.id === target.changesetID)?.is_primary === false,
+      };
     },
     onSuccess: (_data, options, context) => {
       setLocalPushActionError(null);
@@ -5268,13 +5297,13 @@ export function SessionDetailContent({ id }: { id: string }) {
       }
       queryClient.invalidateQueries({ queryKey: ["session", id] });
     },
-    onError: (err, options) => {
+    onError: (err, options, context) => {
       if (err instanceof ApiError &&
         (err.code === "GITHUB_PR_AUTHORSHIP_REQUIRED" || err.code === "GITHUB_PR_AUTHORSHIP_REAUTH_REQUIRED") &&
         isPRAuthInterceptDetails(err.details)) {
         setLocalPushState("idle");
         setLocalPushActionError(null);
-        setPRAuthPrompt({ ...err.details, purpose: "push_changes" });
+        setPRAuthPrompt({ ...err.details, purpose: "push_changes", target: context?.target ?? selectedPRActionTarget });
         clearPRResumeParams();
         return;
       }
@@ -6312,11 +6341,11 @@ export function SessionDetailContent({ id }: { id: string }) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "create_pr" });
+      setPRAuthPrompt({ purpose: "create_pr", target: selectedPRActionTarget });
       return;
     }
     submitCreatePR(undefined);
-  }, [createPRMutation.isPending, ghBlocked, localPRState, submitCreatePR]);
+  }, [createPRMutation.isPending, ghBlocked, localPRState, selectedPRActionTarget, submitCreatePR]);
 
   const createBranch = useCallback(() => {
     if (localBranchState !== "idle" || createBranchMutation.isPending || !canCreateBranch) {
@@ -6334,11 +6363,11 @@ export function SessionDetailContent({ id }: { id: string }) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "create_pr", mergeWhenReady: true });
+      setPRAuthPrompt({ purpose: "create_pr", mergeWhenReady: true, target: selectedPRActionTarget });
       return;
     }
     submitCreatePR({ mergeWhenReady: true });
-  }, [canCreatePR, createPRMutation.isPending, ghBlocked, localPRState, submitCreatePR]);
+  }, [canCreatePR, createPRMutation.isPending, ghBlocked, localPRState, selectedPRActionTarget, submitCreatePR]);
 
   const pushChangesFromKeyboard = useCallback(() => {
     if (localPushState !== "idle" || pushChangesMutation.isPending || continueFromPRBranchMutation.isPending) {
@@ -6349,11 +6378,11 @@ export function SessionDetailContent({ id }: { id: string }) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "push_changes" });
+      setPRAuthPrompt({ purpose: "push_changes", target: selectedPRActionTarget });
       return;
     }
     pushChangesMutation.mutate(undefined);
-  }, [continueFromPRBranchMutation, ghBlocked, localPushState, pushBranchDiverged, pushChangesMutation]);
+  }, [continueFromPRBranchMutation, ghBlocked, localPushState, pushBranchDiverged, pushChangesMutation, selectedPRActionTarget]);
 
   const viewPRFromKeyboard = useCallback(() => {
     if (!selectedPR?.github_pr_url) {
@@ -7890,7 +7919,7 @@ export function SessionDetailContent({ id }: { id: string }) {
                 onClick={(event) => {
                   event.preventDefault();
                   setPRAuthPrompt(null);
-                  createPRMutation.mutate({ authorMode: "app", mergeWhenReady: prAuthPrompt.mergeWhenReady });
+                  createPRMutation.mutate({ authorMode: "app", mergeWhenReady: prAuthPrompt.mergeWhenReady, target: prAuthPrompt.target });
                 }}
               >
                 Create as 143
@@ -7901,7 +7930,7 @@ export function SessionDetailContent({ id }: { id: string }) {
                 onClick={(event) => {
                   event.preventDefault();
                   setPRAuthPrompt(null);
-                  pushChangesMutation.mutate({ authorMode: "app" });
+                  pushChangesMutation.mutate({ authorMode: "app", target: prAuthPrompt.target });
                 }}
               >
                 Push as 143

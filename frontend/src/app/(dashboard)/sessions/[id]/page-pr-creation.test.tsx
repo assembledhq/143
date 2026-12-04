@@ -1820,6 +1820,100 @@ describe('SessionDetailPage PR creation', () => {
     });
   });
 
+  it('falls back to creating as 143 on the changeset the request was submitted for', async () => {
+    const now = '2026-07-15T12:00:00Z';
+    const primaryID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const splitID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const createRequests: Array<{ changesetID: string | null; body: unknown }> = [];
+    let releaseAuthResponse: () => void = () => {};
+    const authResponseReleased = new Promise<void>((resolve) => {
+      releaseAuthResponse = resolve;
+    });
+    const detail: SessionDetail = {
+      ...mockSessions[0],
+      status: 'completed',
+      diff: '--- a/file.ts\n+++ b/file.ts\n@@ -1 +1 @@\n-old\n+new',
+      diff_stats: { added: 1, removed: 1, files_changed: 1 },
+      snapshot_key: 'snap-abc',
+      pr_creation_state: 'idle',
+      threads: [],
+      changesets: [
+        {
+          id: primaryID, is_primary: true, order_index: 0,
+          title: 'Foundation', summary: '', status: 'ready',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/foundation',
+          created_at: now, updated_at: now,
+        },
+        {
+          id: splitID, is_primary: false, order_index: 1,
+          title: 'API integration', summary: '', status: 'ready',
+          target_branch: 'main', base_branch: '143/foundation', working_branch: '143/api',
+          stacked_on_changeset_id: primaryID, worktree_path: '/workspace/api', created_at: now, updated_at: now,
+        },
+      ],
+    };
+
+    server.use(
+      http.get('/api/v1/sessions/:id', () => HttpResponse.json({ data: detail } satisfies SingleResponse<SessionDetail>)),
+      http.get('/api/v1/sessions/:id/pr', () => HttpResponse.json(
+        { error: { code: 'NOT_FOUND', message: 'pull request not found' } },
+        { status: 404 },
+      )),
+      http.get('/api/v1/users/me/github-status', () => HttpResponse.json({
+        connected: false,
+        has_repo_scope: false,
+        pr_authorship_mode: 'user_preferred',
+        pr_draft_default: false,
+      })),
+      http.post('/api/v1/sessions/:id/pr', async ({ request }) => {
+        createRequests.push({
+          changesetID: new URL(request.url).searchParams.get('changeset_id'),
+          body: await request.json().catch(() => undefined),
+        });
+        if (createRequests.length === 1) {
+          await authResponseReleased;
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'GITHUB_PR_AUTHORSHIP_REQUIRED',
+                message: 'Authorize GitHub to create this pull request as you.',
+                details: {
+                  connect_url: '/api/v1/users/me/github/connect?flow=pr_authorship',
+                  resume_token: 'resume-create-1',
+                  can_fallback_to_app: true,
+                },
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({ status: 'queued' }, { status: 202 });
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id={detail.id} />);
+
+    const user = userEvent.setup();
+    const header = await screen.findByTestId('session-detail-header-bar');
+    await user.click(await within(header).findByRole('button', { name: 'Create PR' }));
+    await waitFor(() => {
+      expect(createRequests).toHaveLength(1);
+    });
+    // The user picks another changeset while the first request is in flight.
+    await user.click(await screen.findByRole('button', { name: /API integration/ }));
+    releaseAuthResponse();
+
+    expect(await screen.findByText('Open this pull request as yourself?')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Create as 143' }));
+
+    await waitFor(() => {
+      expect(createRequests).toEqual([
+        { changesetID: primaryID, body: {} },
+        { changesetID: primaryID, body: { author_mode: 'app' } },
+      ]);
+    });
+  });
+
   it('opens the GitHub auth prompt when pressing p c and PR authorship is required', async () => {
     const sessionWithDiff: Session = {
       ...mockSessions[0],
@@ -2057,6 +2151,103 @@ describe('SessionDetailPage PR creation', () => {
       expect(toast.success).toHaveBeenCalledWith('Push queued');
     });
     expect(screen.queryByText('Pushing…')).not.toBeInTheDocument();
+  });
+
+  it('falls back to pushing as 143 on the pull request the push was submitted for', async () => {
+    const now = '2026-07-15T12:00:00Z';
+    const primaryID = '77777777-7777-4777-8777-777777777777';
+    const firstSplitID = '88888888-8888-4888-8888-888888888888';
+    const secondSplitID = '99999999-9999-4999-8999-999999999999';
+    const pushRequests: Array<{ changesetID: string | null; body: unknown }> = [];
+    let releaseAuthResponse: () => void = () => {};
+    const authResponseReleased = new Promise<void>((resolve) => {
+      releaseAuthResponse = resolve;
+    });
+    const split = (id: string, title: string, orderIndex: number, workingBranch: string) => ({
+      id, is_primary: false, order_index: orderIndex,
+      title, summary: '', status: 'pr_open' as const,
+      target_branch: 'main', base_branch: '143/foundation', working_branch: workingBranch,
+      stacked_on_changeset_id: primaryID, worktree_path: `/workspace/${workingBranch}`,
+      has_unpushed_changes: true, created_at: now, updated_at: now,
+    });
+    const detail: SessionDetail = {
+      ...mockSessions[0],
+      status: 'completed',
+      snapshot_key: 'snap-abc',
+      pr_creation_state: 'succeeded',
+      has_unpushed_changes: false,
+      pr_push_state: 'idle',
+      threads: [],
+      changesets: [
+        {
+          id: primaryID, is_primary: true, order_index: 0,
+          title: 'Foundation', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/foundation',
+          created_at: now, updated_at: now,
+        },
+        split(firstSplitID, 'API integration', 1, 'api'),
+        split(secondSplitID, 'Billing screens', 2, 'billing'),
+      ],
+    };
+
+    server.use(
+      http.get('/api/v1/sessions/:id', () => HttpResponse.json({ data: detail } satisfies SingleResponse<SessionDetail>)),
+      http.get('/api/v1/sessions/:id/pr', ({ request }) => {
+        const changesetID = new URL(request.url).searchParams.get('changeset_id') ?? primaryID;
+        return HttpResponse.json({ data: { ...mockPR, id: `pr-${changesetID}`, changeset_id: changesetID, status: 'open' } });
+      }),
+      http.get('/api/v1/users/me/github-status', () => HttpResponse.json({
+        connected: false,
+        has_repo_scope: false,
+        pr_authorship_mode: 'user_preferred',
+        pr_draft_default: false,
+      })),
+      http.post('/api/v1/sessions/:id/pr/push', async ({ request }) => {
+        pushRequests.push({
+          changesetID: new URL(request.url).searchParams.get('changeset_id'),
+          body: await request.json().catch(() => undefined),
+        });
+        if (pushRequests.length === 1) {
+          await authResponseReleased;
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'GITHUB_PR_AUTHORSHIP_REQUIRED',
+                message: 'Authorize GitHub to push as you.',
+                details: {
+                  connect_url: '/api/v1/users/me/github/connect?flow=pr_authorship',
+                  resume_token: 'resume-push-1',
+                  can_fallback_to_app: true,
+                },
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({ status: 'queued' }, { status: 202 });
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id={detail.id} />, { searchParams: { changeset: firstSplitID } });
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Push changes' }));
+    await waitFor(() => {
+      expect(pushRequests).toHaveLength(1);
+    });
+    // The user picks another pull request while the first push is in flight.
+    await user.click(await screen.findByRole('button', { name: /Billing screens/ }));
+    releaseAuthResponse();
+
+    expect(await screen.findByText('Push these changes as yourself?')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Push as 143' }));
+
+    await waitFor(() => {
+      expect(pushRequests).toEqual([
+        { changesetID: firstSplitID, body: {} },
+        { changesetID: firstSplitID, body: { author_mode: 'app' } },
+      ]);
+    });
   });
 
   // Mirror of the push case: an explicit resume_action=create_pr must dispatch
