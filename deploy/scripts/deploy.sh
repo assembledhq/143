@@ -2508,12 +2508,21 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   check_sandbox_egress_proxy_image() {
     local mode
     mode="$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)"
-    if [ "$mode" = off ] || image_has_sandbox_egress_proxy; then
+    if [ "$mode" = off ]; then
       return 0
     fi
-    echo "ERROR: sandbox egress is in $mode mode, but ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest} has no sandbox-egress-proxy. Not draining the worker." >&2
-    echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
-    return 1
+    if ! image_has_sandbox_egress_proxy; then
+      echo "ERROR: sandbox egress is in $mode mode, but ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest} has no sandbox-egress-proxy. Not draining the worker." >&2
+      echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
+      return 1
+    fi
+    # The replacement must also start with this host's configuration (for
+    # example the operator allowlist): check it with the service's own
+    # environment and mounts, since after the drain it would be too late.
+    if ! docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T sandbox-egress-proxy --check-config < /dev/null; then
+      echo "ERROR: the new sandbox-egress-proxy rejects this host's configuration (see above; check /etc/143/sandbox-egress/allowlist). Not draining the worker." >&2
+      return 1
+    fi
   }
 
   deploy_worker_blue_green() {

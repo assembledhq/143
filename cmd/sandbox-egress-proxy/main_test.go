@@ -57,3 +57,25 @@ func TestStaticEgressConfigHighBitMark(t *testing.T) {
 	}, 0x143, "wg-egress", zerolog.Nop())()
 	assert.Equal(t, 0x80000143, mark, "a valid high-bit mark is used, not dropped")
 }
+
+// --check-config catches what would stop the proxy at startup, such as a
+// malformed operator allowlist, without listening.
+func TestCheckConfig(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	allowlist := filepath.Join(dir, "allowlist")
+	env := map[string]string{
+		"SANDBOX_EGRESS_BRIDGES":        "143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static",
+		"SANDBOX_EGRESS_ALLOWLIST_FILE": allowlist,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	require.NoError(t, checkConfig(getenv), "no operator allowlist")
+	require.NoError(t, os.WriteFile(allowlist, []byte("# extra\npkgs.example.com\n*.cdn.example.org\n"), 0o644))
+	require.NoError(t, checkConfig(getenv), "a valid operator allowlist")
+	require.NoError(t, os.WriteFile(allowlist, []byte("not a host!\n"), 0o644))
+	require.Error(t, checkConfig(getenv), "a malformed operator allowlist")
+
+	env["SANDBOX_EGRESS_BRIDGES"] = ""
+	require.Error(t, checkConfig(getenv), "missing bridges")
+}
