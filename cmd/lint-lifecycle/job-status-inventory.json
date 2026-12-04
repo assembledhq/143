@@ -522,11 +522,22 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.CheckLegacyCodeReviewPublicationJob:sql:1",
+      "source_sha256": "5f07e988603482868c785f11509fe7de0b8c9d38e8bc805f599a26c87b41f54f",
+      "classification": "lease-owned",
+      "action_0a": "Check the exact running controller, live lease, tenant, session and output key before each provider mutation.",
+      "reason": "Provider writes require a live controller, while provider preparation must allow lease renewal.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:94",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.LockLegacyCodeReviewPublicationJob:sql:1",
       "source_sha256": "4e95dfdcf399d478cdaf9960b8b2ba5c86b2e328944abff83cd9bb88b403b8bf",
       "classification": "lease-owned",
       "action_0a": "Retain the exact running controller, live lease, tenant, session and output-key guards. A parked controller must not stage or publish.",
-      "reason": "The row lock prevents lease reclaim from overlapping receipt recovery or a provider send.",
+      "reason": "The row lock protects local receipt settlement after provider verification.",
       "evidence": [
         "internal/db/code_review_legacy_publication.go:29",
         "status = 'running'"

@@ -311,6 +311,34 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 	return s.deleteIssueComment(ctx, token, owner, repo, comment.ID)
 }
 
+type reviewPublicationWriteCheckKey struct{}
+
+type reviewPublicationWriteCheck struct {
+	check     func() error
+	attempted bool
+}
+
+// WithReviewPublicationWriteCheck installs a live lease check immediately before
+// each GitHub review write, after any read-only provider preparation.
+func WithReviewPublicationWriteCheck(ctx context.Context, check func() error) context.Context {
+	return context.WithValue(ctx, reviewPublicationWriteCheckKey{}, &reviewPublicationWriteCheck{check: check})
+}
+
+func checkReviewPublicationWrite(ctx context.Context) error {
+	state, ok := ctx.Value(reviewPublicationWriteCheckKey{}).(*reviewPublicationWriteCheck)
+	if !ok {
+		return nil
+	}
+	if err := state.check(); err != nil {
+		if !state.attempted {
+			return reviewPublicationNotAttempted(err)
+		}
+		return err
+	}
+	state.attempted = true
+	return nil
+}
+
 func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, error) {
 	if s == nil || s.tokens == nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(fmt.Errorf("github submitter is not configured"))
@@ -437,6 +465,9 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if err := checkReviewPublicationWrite(ctx); err != nil {
+		return SubmitReviewResult{}, err
+	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return SubmitReviewResult{}, fmt.Errorf("submit GitHub review: %w", ghservice.NewGitHubRequestError(ctx, err))
@@ -599,6 +630,9 @@ func (s *GitHubSubmitter) ensureFormalApprovalReceipt(ctx context.Context, token
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if err := checkReviewPublicationWrite(ctx); err != nil {
+		return SubmitReviewResult{}, fmt.Errorf("%w: %w", ErrReviewFormalApprovalNotAttempted, err)
+	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return SubmitReviewResult{}, fmt.Errorf("submit formal GitHub approval: %w", ghservice.NewGitHubRequestError(ctx, err))
@@ -638,6 +672,9 @@ func (s *GitHubSubmitter) updateReviewSummary(ctx context.Context, token, owner,
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if err := checkReviewPublicationWrite(ctx); err != nil {
+		return SubmitReviewResult{}, err
+	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return SubmitReviewResult{}, fmt.Errorf("update GitHub review summary: %w", ghservice.NewGitHubRequestError(ctx, err))
@@ -675,6 +712,9 @@ func (s *GitHubSubmitter) createReviewComment(ctx context.Context, token, owner,
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if err := checkReviewPublicationWrite(ctx); err != nil {
+		return SubmitReviewPostedComment{}, err
+	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return SubmitReviewPostedComment{}, fmt.Errorf("create GitHub review comment: %w", ghservice.NewGitHubRequestError(ctx, err))
@@ -1066,6 +1106,9 @@ func (s *GitHubSubmitter) updateReviewComment(ctx context.Context, token, owner,
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if err := checkReviewPublicationWrite(ctx); err != nil {
+		return err
+	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("update GitHub review comment: %w", ghservice.NewGitHubRequestError(ctx, err))

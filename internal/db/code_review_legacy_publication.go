@@ -87,6 +87,17 @@ func (s *CodeReviewStore) RestoreLegacyCodeReviewUnstartedSend(ctx context.Conte
 	`, orgID, jobID, attemptToken, sessionID, outputKey, noWrite, noFormal).Scan(&id)
 }
 
+// CheckLegacyCodeReviewPublicationJob verifies the live controller without
+// blocking job lease renewal during provider I/O.
+func (s *CodeReviewStore) CheckLegacyCodeReviewPublicationJob(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `
+		SELECT id FROM jobs WHERE org_id=$1 AND id=$2 AND lock_token=$3 AND status='running'
+		  AND job_type='run_code_review' AND lease_expires_at > clock_timestamp()
+		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
+	`, orgID, jobID, token, sessionID, outputKey).Scan(&id)
+}
+
 // LockLegacyCodeReviewPublicationJob holds the exact live controller lease.
 func (s *CodeReviewStore) LockLegacyCodeReviewPublicationJob(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string) error {
 	var id uuid.UUID

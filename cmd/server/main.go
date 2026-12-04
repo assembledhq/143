@@ -605,6 +605,8 @@ func main() {
 			SlackOutbound:         db.NewSlackOutboundMessageStore(pool),
 			SessionAttributions:   db.NewSessionAttributionStore(pool),
 			CodeReviewWorkspaces:  db.NewCodeReviewWorkspaceStore(pool),
+
+			LegacyCodeReviewCheckpoints: db.NewCodeReviewStore(controlPlaneDB),
 		}
 
 		// Build Phase 3+ services if runtime dependencies are available.

@@ -757,6 +757,9 @@ type Stores struct {
 	SessionAttributions   *db.SessionAttributionStore
 	CodeReviewWorkspaces  *db.CodeReviewWorkspaceStore // nil-safe: durable shared review preparation
 
+	// Legacy checkpoints may use the worker’s short-operation reserve.
+	LegacyCodeReviewCheckpoints *db.CodeReviewStore
+
 	LifecycleWriters *db.LifecycleWriterInstanceStore // nil-safe: global passive observation retention
 }
 
