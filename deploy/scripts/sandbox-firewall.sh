@@ -468,12 +468,12 @@ verify_isolation() {
     echo "VERIFY: proxy redirect chain $REDIRECT_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs (mode $EGRESS_MODE)" >&2
     ok=1
   fi
-  # Only in --verify (the watcher's check): applying must not depend on the
-  # proxy, which is a container. At boot the firewall runs before Docker and
-  # Docker requires it, so this check there would keep both down.
+  # A stopped proxy in enforce mode is an outage, not an isolation failure:
+  # web traffic fails closed. Warn, but don't fail verification: the deploy
+  # that would fix the proxy waits on this check, and at boot the firewall
+  # runs before Docker (which runs the proxy) can start.
   if [ "$VERIFY" -eq 1 ] && [ "$EGRESS_MODE" = enforce ] && ! proxy_listening; then
-    echo "VERIFY: the sandbox egress proxy is not listening on $GATEWAY_IP; sandbox web traffic fails (enforce mode)" >&2
-    ok=1
+    echo "WARNING: the sandbox egress proxy is not listening on $GATEWAY_IP; sandbox web traffic fails closed until it starts (enforce mode)" >&2
   fi
   return "$ok"
 }

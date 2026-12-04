@@ -1244,11 +1244,9 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 			require.Equal(t, expectedDockerUserRules(sandboxNet, "172.30.0.0/24", "br-aaaaaaaaaaaa", chain), f.chain("v4", "DOCKER-USER"), "DOCKER-USER ends with the egress chain jump")
 
 			out, err = f.run("sandbox-firewall.sh", env, "--verify", sandboxNet)
+			require.NoError(t, err, "applied rules should verify: %s", out)
 			if tc.mode == "enforce" && tc.listen == "" {
-				require.Error(t, err, "enforce mode without a listening proxy must not verify")
-				require.Contains(t, out, "egress proxy is not listening")
-			} else {
-				require.NoError(t, err, "applied rules should verify: %s", out)
+				require.Contains(t, out, "WARNING: the sandbox egress proxy is not listening", "a stopped proxy in enforce mode is reported, not a verify failure")
 			}
 		})
 	}
