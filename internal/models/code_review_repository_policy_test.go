@@ -132,7 +132,7 @@ func TestRepositoryPolicyRejectsNULBeforePersistence(t *testing.T) {
 	}
 }
 
-func TestCodeReviewRepositoryOrchestratorReasoningDefault(t *testing.T) {
+func TestCodeReviewRepositoryAgentReasoningDefaults(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, choice string
@@ -151,6 +151,15 @@ func TestCodeReviewRepositoryOrchestratorReasoningDefault(t *testing.T) {
 			require.NoError(t, err, "repository choice should use the same default as legacy organization settings")
 			require.Equal(t, tt.want, config.AgentRoster.ReasoningEffort, "complete snapshot should carry an explicit effective effort")
 			require.Equal(t, parent.AgentRoster.ReviewerReasoningEfforts, config.AgentRoster.ReviewerReasoningEfforts, "orchestrator choice must leave reviewer effort inherited")
+
+			other, err := json.Marshal(codeReviewAgentChoice{AgentType: AgentTypeClaudeCode, ReasoningEffort: ReasoningEffortMedium})
+			require.NoError(t, err, "encode a second reviewer with a saved explicit effort")
+			config, err = ComposeCodeReviewRepositoryPolicy(parent, map[string]json.RawMessage{
+				"agent_roster.reviewer_candidates": json.RawMessage("[" + tt.choice + "," + string(other) + "]"),
+			})
+			require.NoError(t, err, "reviewer choices should use the same default as the orchestrator")
+			require.Equal(t, []ReasoningEffort{tt.want, ReasoningEffortMedium}, config.AgentRoster.ReviewerReasoningEfforts, "default only the unspecified reviewer effort")
+			require.Equal(t, parent.AgentRoster.ReasoningEffort, config.AgentRoster.ReasoningEffort, "reviewer choices must not change the orchestrator's inherited effort")
 		})
 	}
 }
