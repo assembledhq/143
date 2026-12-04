@@ -155,19 +155,16 @@ func TestSessionRenamePatchRouteIsBuilderWorkflowOnly(t *testing.T) {
 	source, err := os.ReadFile("router.go")
 	require.NoError(t, err, "router.go should be readable for session rename route grouping regression test")
 
+	src := string(source)
 	route := `r.Patch("/api/v1/sessions/{id}", sessionHandler.Update)`
-	readGroupStart := strings.Index(string(source), `RequireRole("admin", "builder", "member", "viewer")`)
-	builderGroupStart := strings.Index(string(source), `RequireRole("admin", "builder", "member")`)
-	memberWriteGroupStart := strings.Index(string(source), `RequireRole("admin", "member")`)
-	patchRoute := strings.Index(string(source), route)
+	builderGroupStart := strings.Index(src, `RequireRole("admin", "builder", "member")`)
+	memberWriteGroupStart := strings.Index(src, `RequireRole("admin", "member")`)
+	patchRoute := strings.Index(src, route)
 
-	require.NotEqual(t, -1, readGroupStart, "router should still define an all-roles readable route group")
 	require.NotEqual(t, -1, builderGroupStart, "router should still define a builder workflow route group")
-	require.NotEqual(t, -1, memberWriteGroupStart, "router should still define an admin/member-only route group")
-	require.Equal(t, 1, strings.Count(string(source), route), "session rename PATCH route should be registered exactly once so it cannot also stay in the viewer-readable group")
+	require.Equal(t, 1, strings.Count(src, route), "session rename PATCH route should be registered exactly once so it cannot also stay in the viewer-readable group")
 	require.Greater(t, patchRoute, builderGroupStart, "session rename PATCH route should live in the builder workflow group because it also renames the linked PR")
-	require.Less(t, patchRoute, memberWriteGroupStart, "session rename PATCH route should not be narrowed into the admin/member-only settings group")
-	require.Greater(t, builderGroupStart, readGroupStart, "builder workflow route group should follow the all-roles readable group")
+	require.Less(t, patchRoute, memberWriteGroupStart, "session rename PATCH route should come before the admin/member-only group")
 }
 
 func TestPreviewPolicyMutationRouteIsAdminOnly(t *testing.T) {

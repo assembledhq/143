@@ -4033,7 +4033,7 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 		if wasCancelled {
 			log.Info().Msg("session cancelled by user")
 			deregisterSessionCancel()
-			o.handleCancelledSession(ctx, run, sandbox, result, run.CurrentTurn+1, activityExecution, log)
+			o.handleCancelledSession(ctx, run, sandbox, result, run.CurrentTurn+1, nil, activityExecution, log)
 			logAgentRunFinished(log, run, "cancelled", runStartedAt, func(event *zerolog.Event) {
 				event.Str("stop_reason", string(models.RuntimeStopReasonUserCancel))
 			})
@@ -4084,7 +4084,7 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 	if wasCancelled {
 		log.Info().Msg("agent exited after cancel, snapshotting and returning to idle")
 		deregisterSessionCancel()
-		o.handleCancelledSession(ctx, run, sandbox, result, run.CurrentTurn+1, activityExecution, log)
+		o.handleCancelledSession(ctx, run, sandbox, result, run.CurrentTurn+1, nil, activityExecution, log)
 		logAgentRunFinished(log, run, "cancelled", runStartedAt, func(event *zerolog.Event) {
 			event.Str("stop_reason", string(models.RuntimeStopReasonUserCancel))
 		})
@@ -4530,6 +4530,10 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		parentAgentSessionID = *session.AgentSessionID
 	}
 	threadScopedExecution := opts != nil && opts.AgentType != ""
+	var cancelScope *cancelledThreadScope
+	if threadScopedExecution && opts.ThreadID != nil && *opts.ThreadID != uuid.Nil {
+		cancelScope = &cancelledThreadScope{threadID: *opts.ThreadID, parentAgentSessionID: parentAgentSessionID}
+	}
 	if threadScopedExecution {
 		executionSession := *session
 		executionSession.AgentType = opts.AgentType
@@ -6226,7 +6230,8 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		if wasCancelled {
 			log.Info().Msg("session cancelled by user during continue")
 			deregisterSessionCancel()
-			o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, activityExecution, log)
+			reportThreadAgentSessionID(opts, result)
+			o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, cancelScope, activityExecution, log)
 			drainAfterRelease = true
 			return fmt.Errorf("%w: %w", ErrSessionCancelled, ctx.Err())
 		}
@@ -6291,7 +6296,8 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	if wasCancelled {
 		log.Info().Msg("agent exited after cancel during continue, returning to idle")
 		deregisterSessionCancel()
-		o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, activityExecution, log)
+		reportThreadAgentSessionID(opts, result)
+		o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, cancelScope, activityExecution, log)
 		drainAfterRelease = true
 		return nil
 	}
@@ -6371,13 +6377,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 			log.Warn().Err(err).Msg("failed to create assistant message")
 		}
 	}
-	if opts != nil && opts.ResultAgentSessionID != nil {
-		threadAgentSessionID := result.AgentSessionID
-		if threadAgentSessionID == "" && opts.ThreadAgentSessionID != nil {
-			threadAgentSessionID = *opts.ThreadAgentSessionID
-		}
-		*opts.ResultAgentSessionID = threadAgentSessionID
-	}
+	reportThreadAgentSessionID(opts, result)
 	// Fire the thread-scoped turn-complete hook before snapshotting so the
 	// caller's bookkeeping (file attribution, cost accumulation) lands in
 	// one logical transaction with the assistant message and turn-complete
@@ -7950,6 +7950,22 @@ func logFallbackRetryStopped(log zerolog.Logger, session *models.Session) {
 		Msg("not retrying on a fallback credential: the turn is being stopped")
 }
 
+// reportThreadAgentSessionID hands a thread-scoped turn's own conversation ID
+// back to the caller, which records it on the thread that ran.
+func reportThreadAgentSessionID(opts *ContinueSessionOptions, result *AgentResult) {
+	if opts == nil || opts.ResultAgentSessionID == nil {
+		return
+	}
+	threadAgentSessionID := ""
+	if result != nil {
+		threadAgentSessionID = result.AgentSessionID
+	}
+	if threadAgentSessionID == "" && opts.ThreadAgentSessionID != nil {
+		threadAgentSessionID = *opts.ThreadAgentSessionID
+	}
+	*opts.ResultAgentSessionID = threadAgentSessionID
+}
+
 func isCodeReviewThreadTurn(run *models.Session, threadID *uuid.UUID) bool {
 	return run != nil && run.Origin == models.SessionOriginCodeReview && threadID != nil && *threadID != uuid.Nil
 }
@@ -9288,7 +9304,16 @@ func (o *Orchestrator) CodeReviewMemoryContextConfigured() bool { return o.memor
 // both RunAgent and ContinueSession to avoid duplication.
 //
 // result may be nil (e.g. when the agent was force-killed and returned an error).
-func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *models.Session, sandbox *Sandbox, result *AgentResult, turnNumber int, activityExecution *activityPhaseExecution, log zerolog.Logger) {
+// cancelledThreadScope marks a cancelled turn that ran on a session thread
+// (tab) with its own conversation. As on success, session-level state keeps
+// the parent conversation, and the tab's own conversation is recorded only on
+// the thread that ran.
+type cancelledThreadScope struct {
+	threadID             uuid.UUID
+	parentAgentSessionID string
+}
+
+func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *models.Session, sandbox *Sandbox, result *AgentResult, turnNumber int, scope *cancelledThreadScope, activityExecution *activityPhaseExecution, log zerolog.Logger) {
 	// Detached from cancellation, but keeps the context's values (job lease,
 	// automation turn state).
 	bgCtx := context.WithoutCancel(ctx)
@@ -9309,6 +9334,10 @@ func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *mode
 	} else if session.AgentSessionID != nil {
 		agentSessionID = *session.AgentSessionID
 	}
+	sessionAgentSessionID := agentSessionID
+	if scope != nil {
+		sessionAgentSessionID = scope.parentAgentSessionID
+	}
 
 	// If we got a snapshot, return to idle via UpdateTurnComplete so the user
 	// can continue the conversation. Otherwise, mark as cancelled (terminal).
@@ -9316,20 +9345,20 @@ func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *mode
 		// Per-target turn: a cancelled attempt publishes its checkpoint with
 		// provenance (review incomplete) and ends with a cancelled marker in
 		// the same transaction as the status write.
-		o.endCancelledAutomationTurn(bgCtx, automationTurn, session, agentSessionID, snapshotKey, snapshotSize, turnNumber, activityExecution, log)
+		o.endCancelledAutomationTurn(bgCtx, automationTurn, session, sessionAgentSessionID, snapshotKey, snapshotSize, turnNumber, activityExecution, log)
 		return
 	}
 	if snapshotKey != "" {
 		checkpointedAt := time.Now().UTC()
-		if _, err := o.sessions.PublishCheckpoint(bgCtx, session.OrgID, session.ID, lockToken, agentSessionID, snapshotKey, models.CheckpointKindGracefulStop, checkpointCapabilityForAgent(session.AgentType), snapshotSize, checkpointedAt, nil, models.RuntimeStopReasonUserCancel); err != nil {
+		if _, err := o.sessions.PublishCheckpoint(bgCtx, session.OrgID, session.ID, lockToken, sessionAgentSessionID, snapshotKey, models.CheckpointKindGracefulStop, checkpointCapabilityForAgent(session.AgentType), snapshotSize, checkpointedAt, nil, models.RuntimeStopReasonUserCancel); err != nil {
 			log.Warn().Err(err).Msg("failed to publish cancelled-session checkpoint metadata")
 		}
 		o.warmMentionIndexFromSandboxAsync(bgCtx, session, sandbox, snapshotKey, log)
 		var updateErr error
 		if activityExecution != nil {
-			updateErr = activityExecution.persistTurnCompleteAndComplete(bgCtx, o.sessions, turnNumber, nil, agentSessionID, snapshotKey, models.ActivityPhaseStatusCancelled, models.ActivityPhaseBoundaryCancelled)
+			updateErr = activityExecution.persistTurnCompleteAndComplete(bgCtx, o.sessions, turnNumber, nil, sessionAgentSessionID, snapshotKey, models.ActivityPhaseStatusCancelled, models.ActivityPhaseBoundaryCancelled)
 		} else {
-			updateErr = o.sessions.UpdateTurnComplete(bgCtx, session.OrgID, session.ID, turnNumber, nil, agentSessionID, snapshotKey)
+			updateErr = o.sessions.UpdateTurnComplete(bgCtx, session.OrgID, session.ID, turnNumber, nil, sessionAgentSessionID, snapshotKey)
 		}
 		if updateErr != nil {
 			err := updateErr
@@ -9345,7 +9374,10 @@ func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *mode
 			o.updatePrimaryThreadTerminal(bgCtx, session, models.ThreadStatusCancelled, nil, log)
 		} else {
 			log.Info().Int("turn", turnNumber).Msg("cancelled session returned to idle")
-			if o.sessionThreads != nil && session.PrimaryThreadID != nil && *session.PrimaryThreadID != uuid.Nil {
+			// A secondary tab's conversation belongs on that tab, which its
+			// caller settles; the primary thread keeps its own.
+			executedOnPrimary := scope == nil || session.PrimaryThreadID == nil || scope.threadID == *session.PrimaryThreadID
+			if executedOnPrimary && o.sessionThreads != nil && session.PrimaryThreadID != nil && *session.PrimaryThreadID != uuid.Nil {
 				if threadErr := o.sessionThreads.CompleteTurn(bgCtx, session.OrgID, *session.PrimaryThreadID, turnNumber, agentSessionID); threadErr != nil {
 					log.Warn().Err(threadErr).Str("thread_id", session.PrimaryThreadID.String()).Msg("failed to return primary thread to idle after cancel")
 				}

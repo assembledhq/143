@@ -6165,7 +6165,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.ContinueSession",
-      "source_sha256": "70465490dda8a63d62c8d74141205548612704d118795cfa13e30cb229b40e11",
+      "source_sha256": "480d3d75e8a096feda98aa9050b08af833ad6bacd6f73e171929b186596e51d8",
       "operation": "ordinary/specialist continuation runtime projections and retry fallbacks",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "Selected continuation/input has several preflight checks; network/auth/wrong-node/reuse/start failures write generic idle/pending/fallbackStatus; fallback depends captured session state, not durable epoch. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6318,7 +6318,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.RunAgent",
-      "source_sha256": "e2aa0c279a8605cbf0b2c8dde8ca4401bda9d54ee035feb3edbca2ad72babc1e",
+      "source_sha256": "db551d8435e83432daedea9f77e8c7f4dfbee235c2590c017a0b50491b682c3a",
       "operation": "initial runtime running/success/failure projections",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "beginRuntimeControl writes running; primary thread generic running; sandbox-hold loser diagnoses preview/stale container then generic pending. Completion may generic thread result. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6882,10 +6882,10 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.handleCancelledSession",
-      "source_sha256": "f68ceda7f5d80f5983e2b975034436da28d48cd0a4fecc6201cbd2784780d05e",
+      "source_sha256": "37ea430c88aba5f841b073ae4d844ea7c0b75b0237064b5d7b1bf6677dfb8259",
       "operation": "cancelled runtime checkpoint and idle/cancelled projection",
       "owner": "Orchestrator in internal/services/agent",
-      "predicate": "Job token obtained; snapshot then fenced PublishCheckpoint; ordinary turn-complete/activity fallback may generic cancelled, primary mirrored. Automation has endCancelledAutomationTurn.",
+      "predicate": "Job token obtained; snapshot then fenced PublishCheckpoint; ordinary turn-complete/activity fallback may generic cancelled, primary mirrored only for a turn that ran on the primary thread. A thread-scoped (tab) turn keeps the parent conversation ID on session-level checkpoint/turn writes and leaves its own thread to the caller. Automation has endCancelledAutomationTurn.",
       "lock": "External snapshot precedes DB writes; checkpoint/session/thread/phase writes are not one ordinary fenced unit.",
       "stale_result": "Late ordinary cancelled completion can overwrite end/successor despite valid checkpoint token. Snapshot result is not permission for later shared projection.",
       "classification": "unfenced-needs-conversion",
@@ -6895,7 +6895,7 @@
       "fence_outcome": "AuthorizationRejected aborts. ProjectTurnInTx/SettleLostAttemptInTx may return StaleSharedState only after immutable own-attempt proof: append that attempt's terminal/transcript receipt, skip ALL shared current status/result/diff/checkpoint, input acknowledgement, owner release, new execution and publication. Do not treat a reclaimed live predecessor as current RuntimeAuthority.",
       "prerequisite_0a": "0a: exact runtime/allocation/epoch at checkpoint and terminal transaction; retain automation authority and detached cleanup. Historical stale attempt cannot change shared checkpoint/turn/status.",
       "evidence": [
-        "internal/services/agent/orchestrator.go:9075",
+        "internal/services/agent/orchestrator.go:9228",
         "Discovered: boundary-caller, indirect-caller",
         "Boundary/call candidate: activityExecution.persistSessionStatusAndComplete -> internal/services/agent/activity_phase_execution.go:activityPhaseExecution.persistSessionStatusAndComplete",
         "Boundary/call candidate: o.endCancelledAutomationTurn -> internal/services/agent/automation_turn.go:Orchestrator.endCancelledAutomationTurn",

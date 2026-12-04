@@ -7599,6 +7599,100 @@ func TestContinueSession_CancelReturnsPayloadThreadToIdle(t *testing.T) {
 	require.Equal(t, 2, completedTurns[0].turn, "cancelled continue_session should advance the triggering thread turn")
 }
 
+func TestContinueSession_CancelledTabKeepsParentConversation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		onPrimary       bool
+		wantPrimaryDone int
+	}{
+		{name: "secondary tab leaves the primary thread alone", onPrimary: false, wantPrimaryDone: 0},
+		{name: "primary tab still returns the primary thread to idle", onPrimary: true, wantPrimaryDone: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			orgID := testOrg()
+			primaryID, secondaryID := uuid.New(), uuid.New()
+			tabID := secondaryID
+			if tt.onPrimary {
+				tabID = primaryID
+			}
+			issue := testIssue(orgID)
+			issue.Source = models.IssueSourceManual
+			session := testRun(orgID, issue.ID)
+			session.Origin = models.SessionOriginManual
+			session.InteractionMode = models.SessionInteractionModeInteractive
+			session.ValidationPolicy = models.SessionValidationPolicyOnSessionEnd
+			session.Status = models.SessionStatusIdle
+			session.CurrentTurn = 1
+			session.SnapshotKey = strPtr("snapshots/test/session.tar")
+			session.PrimaryThreadID = &primaryID
+			session.AgentSessionID = strPtr("parent-conversation")
+
+			cancelReg := agent.NewCancelRegistry(zerolog.Nop())
+			d := defaultDeps()
+			d.cancels = cancelReg
+			d.sessionThreads = &mockSessionThreadStore{}
+			d.issues.issue = issue
+			d.messages.messages = []models.SessionMessage{{
+				ID: 1, SessionID: session.ID, OrgID: orgID, ThreadID: &tabID, TurnNumber: 2,
+				Role: models.MessageRoleUser, Content: "Please continue in this tab.",
+			}}
+			d.snapshots.data = map[string][]byte{*session.SnapshotKey: []byte("restored-snapshot")}
+			d.provider.RestoreFn = func(_ context.Context, _ *agent.Sandbox, reader io.Reader) error {
+				_, err := io.ReadAll(reader)
+				return err
+			}
+			d.provider.SnapshotFn = func(context.Context, *agent.Sandbox) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader([]byte("cancelled-tab-snapshot"))), nil
+			}
+			d.provider.ExecFn = func(_ context.Context, _ *agent.Sandbox, cmd string, _, _ io.Writer) (int, error) {
+				if strings.HasPrefix(cmd, "git ") {
+					return 0, nil
+				}
+				return 1, errors.New("exec not available in test")
+			}
+			adapterStarted := make(chan struct{})
+			d.adapter.executeFn = func(ctx context.Context, _ *agent.Sandbox, _ *agent.AgentPrompt, _ chan<- agent.LogEntry) (*agent.AgentResult, error) {
+				close(adapterStarted)
+				<-ctx.Done()
+				return &agent.AgentResult{ExitCode: 1, AgentSessionID: "tab-conversation"}, ctx.Err()
+			}
+
+			var reported string
+			done := make(chan error, 1)
+			go func() {
+				done <- buildOrchestrator(d).ContinueSession(context.Background(), session, &agent.ContinueSessionOptions{
+					AgentType:            session.AgentType,
+					ThreadID:             &tabID,
+					ThreadAgentSessionID: strPtr("tab-conversation-before"),
+					ResultAgentSessionID: &reported,
+				})
+			}()
+			<-adapterStarted
+			require.True(t, cancelReg.CancelSession(session.ID), "cancel should find the running tab")
+			require.ErrorContains(t, <-done, "cancelled", "the tab turn should settle as a user cancel")
+
+			turnUpdates := d.sessions.getTurnUpdates()
+			require.Len(t, turnUpdates, 1, "the cancelled turn should return the session to idle with a checkpoint")
+			require.NotEmpty(t, turnUpdates[0].snapshotKey, "the cancelled turn should keep its workspace snapshot")
+			require.Equal(t, "parent-conversation", turnUpdates[0].agentSessionID, "the session should keep the parent conversation, not the tab's")
+			require.Equal(t, "tab-conversation", reported, "the tab's own conversation should go back to the caller that settles the tab")
+			primaryDone := 0
+			for _, completed := range d.sessionThreads.completedTurns() {
+				require.NotEqual(t, secondaryID, completed.threadID, "the orchestrator should leave the secondary tab to its caller")
+				if completed.threadID == primaryID {
+					primaryDone++
+				}
+			}
+			require.Equal(t, tt.wantPrimaryDone, primaryDone, "only a turn that ran on the primary thread should complete it")
+		})
+	}
+}
+
 func TestContinueSession_ContextCanceledWithoutUserCancelIsInterruptedNotCancelled(t *testing.T) {
 	t.Parallel()
 
