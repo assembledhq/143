@@ -234,8 +234,13 @@ func (p *recheckApprovalRepairPublisher) ReconcileAssessmentPublication(ctx cont
 	return codereviewsvc.SubmitReviewResult{ID: request.ExistingReviewID}, false, err
 }
 
-func (p *recheckApprovalRepairPublisher) RepairIncompleteApprovalPublication(_ context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+func (p *recheckApprovalRepairPublisher) RepairIncompleteApprovalPublication(_ context.Context, req codereviewsvc.SubmitReviewRequest, beforeWrite func() error) (codereviewsvc.SubmitReviewResult, bool, error) {
 	p.repairs = append(p.repairs, req)
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return codereviewsvc.SubmitReviewResult{}, false, err
+		}
+	}
 	return codereviewsvc.SubmitReviewResult{SummaryRestored: p.repairErr == nil}, false, p.repairErr
 }
 
@@ -340,7 +345,7 @@ func TestRecheckPublicationPolicyChangesDuringCapturePostgres(t *testing.T) {
 				require.NoError(t, db.NewCodeReviewScheduleStore(pool).RepairMissingWakes(ctx), "run the scheduler sweep before the final repair")
 			}
 			if tt.outage {
-				publisher.repairErr = errors.New("review lookup unavailable")
+				publisher.repairErr = errors.New("repair PUT response unavailable")
 			}
 			sends := len(publisher.requests)
 			if tt.expired && !tt.outage && tt.liveChecks == "" {

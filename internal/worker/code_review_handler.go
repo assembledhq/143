@@ -921,6 +921,14 @@ func registerCodeReviewDeadLetterReconciliation(ctx context.Context, stores *Sto
 		reason := codeReviewDeadLetterReason(deadLetterErr)
 		if stores != nil && stores.CodeReviews != nil {
 			code, message, retryable := codeReviewTerminalFailureStatus(deadLetterErr)
+			held, err := stores.CodeReviews.HasUnresolvedLegacyRollingApproval(hookCtx, job.OrgID, job.PullRequestID, &job.SessionID, nil)
+			if err != nil {
+				logger.Warn().Err(err).Str("session_id", job.SessionID.String()).Msg("verify publication state for exhausted legacy review")
+			}
+			if held {
+				code, message, retryable = models.CodeReviewStatusCodeGitHubUnavailable,
+					"GitHub publication could not be verified. The original review must be reconciled before a replacement can publish.", false
+			}
 			if _, err := stores.CodeReviews.FailReviewWithStatus(hookCtx, job.OrgID, db.FailCodeReviewParams{
 				SessionID: job.SessionID,
 				Reason:    reason,
@@ -5288,6 +5296,9 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	var result codereviewsvc.SubmitReviewResult
 	var reconciled, historical bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
+		if err := checkOtherLegacyRollingApproval(lockCtx, tx, job.OrgID, job.PullRequestID, job.SessionID); err != nil {
+			return err
+		}
 		var submitErr error
 		result, reconciled, submitErr = publish(lockCtx, tx, submitRequest)
 		if errors.Is(submitErr, errLegacyHistoricalPublicationRecorded) {

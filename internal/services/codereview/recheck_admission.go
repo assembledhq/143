@@ -1074,7 +1074,7 @@ func (s *Service) FallbackAssessmentToFull(ctx context.Context, orgID, assessmen
 			return fmt.Errorf("load the source review authorization for assessment fallback: %w", err)
 		}
 		input.TriggerSource = source.TriggerSource
-		input.AutomaticRecovery, err = captureIdentityAutomaticSource(parent.RevisionContext, source.TriggerSource)
+		input.AutomaticRecovery, err = s.recoveryIsAutomatic(ctx, orgID, a.RepositoryID, a.PullRequestID, a.SessionID, parent.RevisionContext, source.TriggerSource)
 		if err != nil {
 			return fmt.Errorf("decode the source review authorization for assessment fallback: %w", err)
 		}

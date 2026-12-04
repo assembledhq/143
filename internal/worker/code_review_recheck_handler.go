@@ -535,6 +535,9 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		if current.PublicationState == models.CodeReviewPublicationConfirmed {
 			return complete()
 		}
+		if err := checkOtherLegacyRollingApproval(lockCtx, tx, a.OrgID, a.PullRequestID, a.SessionID); err != nil {
+			return err
+		}
 		request := codereviewsvc.SubmitReviewRequest{RequirePublicationReceipt: true, InstallationID: repo.InstallationID, Repository: repo.FullName, PullNumber: pr.GitHubPRNumber, HeadSHA: a.HeadSHA, OutputKey: a.PublicationKey, Decision: codeReviewSubmitDecision(decision), Body: body}
 		if a.PreviousPublishedAssessmentID != nil {
 			previous, err := assessments.GetByID(lockCtx, a.OrgID, *a.PreviousPublishedAssessmentID)

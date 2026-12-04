@@ -29,6 +29,7 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 	}{
 		{name: "confirmed original receipt after policy disables reviews", disablePolicy: true, observed: true},
 		{name: "confirmed original receipt with unchanged policy", observed: true},
+		{name: "confirmed rolling approval releases its publication hold", approval: true, observed: true},
 		{name: "missing receipt retries only the frozen non-approval"},
 		{name: "a lost approval requires live approval to retry", approval: true},
 		{name: "an expired controller cannot stage or send", expired: true},
@@ -93,6 +94,17 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 			provider.inlineRecoveryPublisher.submitErr = nil
 			provider.result = codereviewsvc.SubmitReviewResult{ID: 42, URL: "https://example.invalid/review/42"}
 			provider.found = tt.observed
+			if tt.approval {
+				held, err := f.stores.CodeReviews.HasUnresolvedLegacyRollingApproval(ctx, f.job.OrgID, f.job.PullRequestID, nil, nil)
+				require.NoError(t, err, "read the staged rolling approval hold")
+				require.True(t, held, "an attempted rolling approval requires a verified receipt")
+				if tt.observed {
+					_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='failed',retryable_failure=false
+						WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID)
+					require.NoError(t, err, "retain the exhausted review while reclaiming only the original controller")
+					provider.result.FormalApprovalID = new(int64(43))
+				}
+			}
 			if tt.expiredReceipt {
 				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
 				require.NoError(t, err, "expire original authority before accepting confirmed provider receipt")
@@ -104,7 +116,7 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 				require.Nil(t, after.GitHubReviewID, "an old worker must not bind the receipt")
 				return
 			}
-			if tt.approval {
+			if tt.approval && !tt.observed {
 				require.ErrorIs(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), reloaded), errLegacyPublicationRevalidate, "receipt lookup alone cannot authorize an approval")
 				live := completion
 				live.Decision = models.CodeReviewDecisionNeedsHumanReview
@@ -140,6 +152,9 @@ func TestLegacyPublicationFreezesOriginalOutcomePostgres(t *testing.T) {
 			require.NoError(t, err, "load the durable result")
 			require.Equal(t, models.CodeReviewSessionStatusCompleted, completed.Status, "confirmed original publication should complete")
 			require.Equal(t, completion.Decision, *completed.Decision, "retain the original verdict")
+			held, err := f.stores.CodeReviews.HasUnresolvedLegacyRollingApproval(ctx, f.job.OrgID, f.job.PullRequestID, nil, nil)
+			require.NoError(t, err, "read admission after receipt recovery")
+			require.False(t, held, "confirmed completion releases the original publication hold")
 			require.Equal(t, completion.FinalReviewBody, *completed.FinalReviewBody, "retain the original body")
 			var riskReasons []models.CodeReviewRiskReason
 			var riskRaw []byte

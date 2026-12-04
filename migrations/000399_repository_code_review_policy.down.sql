@@ -1,4 +1,6 @@
-BEGIN;
+-- History guards must see commits that finish while lock acquisition retries,
+-- including when the caller's connection defaults to repeatable read.
+BEGIN ISOLATION LEVEL READ COMMITTED;
 -- Live transactions reach these tables in different orders. Acquire the
 -- entire lock set without waiting, rolling back any partial set before retry.
 DO $acquire_review_policy_locks$
