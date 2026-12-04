@@ -71,6 +71,9 @@ export function CodeReviewPolicyHistory({ isAdmin, initiallyOpen = false, onClos
   const policyQuery = useQuery({
     queryKey: queryKeys.codeReviews.policy,
     queryFn: () => api.codeReviews.getPolicy(),
+    // The dashboard owns retrying failed policy reads. Mounting the read-only
+    // history must not restart that request and hide the history again.
+    retryOnMount: false,
     enabled: isAdmin,
   });
   const getVerifiedPolicyVersion = () => {

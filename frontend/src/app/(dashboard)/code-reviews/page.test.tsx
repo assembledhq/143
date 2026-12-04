@@ -864,7 +864,11 @@ it("restores confirmed guidance when the administrator discards a rejected promp
   expect(writes).toHaveLength(1);
 });
 
-it("retains a pending numeric policy edit when the save refresh fails", async () => {
+it.each([
+  { section: "Approval criteria", label: "Files changed", expectedPatch: { risk_policy: { max_files_changed: 17 } } },
+  { section: "Review scheduling", label: "Wait after changes value", expectedPatch: { scheduling_policy: { quiet_period_seconds: 1020 } } },
+  { section: "Review scheduling", label: "Minimum interval between automatic reviews value", expectedPatch: { scheduling_policy: { minimum_interval_seconds: 1020 } } },
+])("retains a pending numeric policy edit when the save refresh fails ($label)", async ({ section, label, expectedPatch }) => {
   mockCodeReviewBaseHandlers();
   const queryClient = createTestQueryClient();
   let readStatus = 200;
@@ -873,7 +877,7 @@ it("retains a pending numeric policy edit when the save refresh fails", async ()
   const writes: unknown[] = [];
   server.use(
     http.get("/api/v1/code-review-policies", () => readStatus === 200
-      ? HttpResponse.json({ data: { ...policy, policy: { version: writes.length ? 2 : 1 } } })
+      ? HttpResponse.json({ data: { ...policy, capabilities: { scheduling: true }, policy: { version: writes.length ? 2 : 1 } } })
       : HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Refresh failed" } }, { status: readStatus })),
     http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request, params }) => {
       writes.push({ org: params.orgID, body: await request.json() });
@@ -883,8 +887,8 @@ it("retains a pending numeric policy edit when the save refresh fails", async ()
   );
   renderWithProviders(<CodeReviewsPage />, { queryClient, searchParams: { tab: "policy" } });
   try {
-    await userEvent.click(await screen.findByRole("button", { name: /Approval criteria/i }));
-    const field = screen.getByRole("spinbutton", { name: "Files changed" });
+    await userEvent.click(await screen.findByRole("button", { name: new RegExp(section, "i") }));
+    const field = screen.getByRole("spinbutton", { name: label });
     const clear = screen.getByRole("button", { name: "Restore recommended policy" });
     await waitFor(() => expect(clear).toBeEnabled());
     await userEvent.click(clear);
@@ -902,7 +906,7 @@ it("retains a pending numeric policy edit when the save refresh fails", async ()
     await waitFor(() => expect(retry).toBeEnabled());
     await userEvent.click(retry);
     await waitFor(() => expect(writes.slice(1)).toEqual([{
-      org: "org-1", body: { config: { risk_policy: { max_files_changed: 17 } }, expected_version: 2, source: "manual" },
+      org: "org-1", body: { config: expectedPatch, expected_version: 2, source: "manual" },
     }]));
   } finally {
     releaseSave();
@@ -933,7 +937,7 @@ it.each(["retry", "discard"])("keeps an organization draft through a network fai
     await userEvent.click(await screen.findByRole("button", { name: "Retry draft" }));
     await waitFor(() => expect(writes).toHaveLength(2));
     expect(retryButton()).toBeDisabled();
-    if (outcome === "discard") await userEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    expect(screen.getByRole("button", { name: "Discard draft" })).toBeDisabled();
     const errorsBeforeFailure = vi.mocked(toast.error).mock.calls.length;
     releaseRetry();
     if (outcome === "retry") {
@@ -945,11 +949,73 @@ it.each(["retry", "discard"])("keeps an organization draft through a network fai
       await waitFor(() => expect(vi.mocked(toast.error).mock.calls.slice(errorsBeforeFailure)).toContainEqual([
         "Policy saving is temporarily unavailable. Retry your draft when it is available.",
       ]));
+      const discard = screen.getByRole("button", { name: "Discard draft" });
+      expect(discard).toBeEnabled();
+      await userEvent.click(discard);
       expect(writes).toHaveLength(2);
     }
     await waitFor(() => expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument());
   } finally {
     releaseRetry();
+  }
+});
+
+it("keeps a retried approval change pending across workspace navigation until the scoped PATCH commits", async () => {
+  mockCodeReviewBaseHandlers();
+  const clients = Array.from({ length: 3 }, createTestQueryClient);
+  const workspace = (index: number) => <DashboardDrafts><QueryClientProvider key={index} client={clients[index]}><CodeReviewsPage /></QueryClientProvider></DashboardDrafts>;
+  const writes: Array<{ org: string; header: string | null; expected_version: number; config: Partial<CodeReviewPolicyConfig> }> = [];
+  let version = 1;
+  let saved = { ...policy.config };
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.get("/api/v1/code-review-policies", ({ request }) => {
+      const org = request.headers.get("X-Active-Org-ID");
+      return HttpResponse.json({ data: { ...policy, org_id: org, config: org === "org-1" ? saved : policy.config, policy: { version } } });
+    }),
+    http.patch<{ orgID: string }>("/api/v1/organizations/:orgID/code-review-policy", async ({ params, request }) => {
+      const { expected_version, config } = await request.json() as typeof writes[number];
+      writes.push({ org: params.orgID, header: request.headers.get("X-Active-Org-ID"), expected_version, config });
+      if (writes.length === 1) {
+        version = 2;
+        return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Policy changed" } }, { status: 409 });
+      }
+      await pending;
+      saved = { ...saved, ...config };
+      return HttpResponse.json({ data: { ...saved, org_id: params.orgID, version: ++version } });
+    }),
+  );
+  const user = userEvent.setup();
+  const { rerender } = renderWithBaseProviders(workspace(0), { searchParams: { tab: "policy" } });
+  const approvals = () => screen.getByRole("radio", { name: /Approve acceptable PRs/i });
+  const retry = () => screen.getByRole("button", { name: "Retry draft" });
+  const discard = () => screen.getByRole("button", { name: "Discard draft" });
+  try {
+    await waitFor(() => expect(approvals()).toBeEnabled());
+    await user.click(approvals());
+    await waitFor(() => expect(retry()).toBeEnabled());
+    await user.click(retry());
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(discard()).toBeDisabled();
+    act(() => { setActiveOrgId("org-2"); rerender(workspace(1)); });
+    await waitFor(() => expect(approvals()).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Discard draft" })).not.toBeInTheDocument();
+    act(() => { setActiveOrgId("org-1"); rerender(workspace(2)); });
+    await waitFor(() => expect(approvals()).toBeEnabled());
+    expect(retry()).toBeDisabled();
+    expect(discard()).toBeDisabled();
+    await user.click(discard());
+    expect(retry()).toBeDisabled();
+    await act(async () => release());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument());
+    expect(writes).toEqual([1, 2].map((expected_version) => ({
+      org: "org-1", header: "org-1", expected_version, config: { approval_mode: "approve_acceptable" },
+    })));
+    expect(saved.approval_mode).toBe("approve_acceptable");
+    await waitFor(() => expect(approvals()).toBeChecked());
+  } finally {
+    release();
   }
 });
 
@@ -1032,6 +1098,50 @@ it.each([
     expect(screen.queryByRole("button", { name: /Last activity:/ })).not.toBeInTheDocument();
     expect(reads).not.toHaveBeenCalled();
   }
+});
+
+it("keeps organization history readable after an initial policy read failure", async () => {
+  mockCodeReviewBaseHandlers();
+  const version = { id: "policy-1", version: 1, active: true, summary: "Organization defaults saved",
+    changed_fields: [], created_at: "2026-06-25T09:00:00Z" };
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Policy unavailable" } }, { status: 503 })),
+    http.get("/api/v1/code-review-policies/versions", () => HttpResponse.json({ data: [version], meta: {} })),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  await screen.findByText("Review policy could not be loaded");
+  await userEvent.click(await screen.findByRole("button", { name: /Last activity:/ }));
+  const history = within(await screen.findByRole("dialog", { name: "Review policy history" }));
+  expect(history.getByText(/Latest change: Organization defaults saved/)).toBeInTheDocument();
+  expect(history.queryByRole("button", { name: /restore/i })).not.toBeInTheDocument();
+});
+
+it("offers a retry when the Queue cannot resolve its workspace", async () => {
+  mockCodeReviewBaseHandlers();
+  const memberships = vi.fn();
+  server.use(http.get("/api/v1/auth/memberships", () => {
+    memberships();
+    return HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Workspaces unavailable" } }, { status: 503 });
+  }));
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "queue" } });
+  act(() => setActiveOrgId(null));
+  await screen.findByText("The current workspace could not be loaded");
+  const completedReads = memberships.mock.calls.length;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(memberships.mock.calls.length).toBeGreaterThan(completedReads));
+});
+
+it("keeps the reviews list cached after an organization guidance save", async () => {
+  mockCodeReviewBaseHandlers();
+  const queryClient = createTestQueryClient();
+  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  renderWithProviders(<CodeReviewsPage />, { queryClient, searchParams: { tab: "policy" } });
+  const field = within(await screen.findByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+  await waitFor(() => expect(field).toBeEnabled());
+  invalidate.mockClear();
+  act(() => { field.focus(); fireEvent.change(field, { target: { value: "Updated guidance." } }); fireEvent.blur(field); });
+  await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.codeReviews.policyVersions }));
+  expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.codeReviews.lists() });
 });
 
 it("keeps the last workspace policy and history read-only after a transient refresh failure", async () => {

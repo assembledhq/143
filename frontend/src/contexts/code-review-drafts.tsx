@@ -30,17 +30,26 @@ function createCodeReviewDraftSession() {
   const organizationByConfig = new WeakMap<CodeReviewPolicyConfig, string>();
   const sourceByConfig = new WeakMap<CodeReviewPolicyConfig, CodeReviewPolicyEditSource>();
   const organization = createPolicyDraftStore<OrganizationPolicyDraft>();
+  const pendingRetries = createPolicyDraftStore<true>();
+  const retryOwners = new WeakMap<CodeReviewPolicyConfig, string>();
+  const finishRetry = (draft: CodeReviewPolicyConfig) => {
+    const owner = retryOwners.get(draft);
+    if (owner) pendingRetries.change(owner, undefined);
+  };
   type FieldResult = Pick<PolicyFieldEdit, "path" | "order"> & {
     failure?: { value: unknown; error: ApiError; source?: CodeReviewPolicyEditSource };
   };
   const resultsByOrg = new Map<string, Map<string, FieldResult>>();
   const discardOrganization = (org: string) => {
+    if (pendingRetries.read(org)) return;
     for (const result of resultsByOrg.get(org)?.values() ?? []) delete result.failure;
     organization.change(org, undefined);
   };
   const session = {
     repository: createPolicyDraftStore<RepositoryPolicyDraftState>(),
     organization,
+    pendingRetries,
+    finishRetry,
     settleOrganization: (org: string, draft: CodeReviewPolicyConfig, error?: ApiError, retainedOnly = false) => {
       // Requests started in different workspace QueryClients may finish out of order.
       const results = resultsByOrg.get(org) ?? new Map<string, FieldResult>();
@@ -76,7 +85,7 @@ function createCodeReviewDraftSession() {
     discardOrganization,
     retryOrganization: (org: string, saved: CodeReviewPolicyConfig) => {
       const pending = organization.read(org);
-      if (!pending) return;
+      if (!pending || pendingRetries.read(org)) return;
       const confirmed = savedPolicyFields(pending.draft, saved);
       if (confirmed.length) session.settleOrganization(org, policyDraftFromFields(pending.draft, confirmed));
       const remaining = organization.read(org);
@@ -84,14 +93,18 @@ function createCodeReviewDraftSession() {
       const retry = retryPolicyDraft(remaining.draft);
       organizationByConfig.set(retry, org);
       sourceByConfig.set(retry, sourceByConfig.get(remaining.draft) ?? "manual");
-      // Keep these fields pending at the retry's order until saved or discarded.
+      // Keep these fields pending at the retry's order until the retry settles.
       session.settleOrganization(org, retry, remaining.error);
+      retryOwners.set(retry, org);
+      pendingRetries.change(org, true);
       return retry;
     },
     organizationByConfig,
     sourceByConfig,
     coalesceOrganization: (queued: CodeReviewPolicyConfig, incoming: CodeReviewPolicyConfig) => {
       const merged = coalesceCodeReviewPolicy(queued, incoming);
+      const retryOwner = retryOwners.get(queued) ?? retryOwners.get(incoming);
+      if (retryOwner) retryOwners.set(merged, retryOwner);
       sourceByConfig.set(merged, sourceByConfig.get(incoming) ?? "manual");
       const organization = organizationByConfig.get(incoming);
       if (organization !== undefined) organizationByConfig.set(merged, organization);

@@ -552,13 +552,29 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     () => drafts.organization.read(policyDraftOrg),
     () => undefined,
   );
+  const retryPending = useSyncExternalStore(
+    drafts.pendingRetries.subscribe,
+    () => Boolean(drafts.pendingRetries.read(policyDraftOrg)),
+    () => false,
+  );
   const queryClient = useQueryClient();
   const { user, isUnauthorized, isTransientError } = useAuth();
+  // A retry started on a previous visit settles in that visit's QueryClient.
+  // Refresh the visible workspace too, reusing any read already in flight.
+  const retryWasPending = useRef(retryPending);
+  useEffect(() => {
+    if (retryWasPending.current && !retryPending && drafts.isActive() && getActiveOrgId() === policyDraftOrg) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }, { cancelRefetch: false });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions }, { cancelRefetch: false });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies }, { cancelRefetch: false });
+    }
+    retryWasPending.current = retryPending;
+  }, [drafts, policyDraftOrg, queryClient, retryPending]);
   // /auth/me is user-scoped and can resolve to a different workspace than this tab.
   const policyMemberships = useQuery({
     queryKey: queryKeys.auth.memberships,
     queryFn: () => api.auth.memberships(),
-    enabled: Boolean(user && policyDraftOrg && user.org_id !== policyDraftOrg),
+    enabled: Boolean(user && user.org_id !== policyDraftOrg),
   });
   const canManagePolicy = user?.role === "admin";
   const canFileDisputes = user?.role === "admin" || user?.role === "member";
@@ -1156,6 +1172,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     invalidateOnSettled: false,
     errorMessage: (error) => apiErrorMessage(error) ?? "Policy change could not be saved.",
     onError: (error, draft) => {
+      drafts.finishRetry(draft);
       const org = drafts.organizationByConfig.get(draft);
       if (!org) return;
       if (!(error instanceof ApiError)) return;
@@ -1172,6 +1189,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       }
     },
     onSuccess: (saved) => {
+      drafts.finishRetry(saved);
       const org = drafts.organizationByConfig.get(saved);
       if (!org) return;
       drafts.settleOrganization(org, saved);
@@ -1186,7 +1204,6 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
     },
   });
   const canWritePolicyWorkspace = () =>
@@ -1531,7 +1548,9 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
         </TabsList>
 
         <PageTabContent value="queue">
-          {policyQuery.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading review queue…</p> : policyQuery.isError ? (
+          {!policyDraftOrg && policyMemberships.isError ? (
+            <ErrorNotice title="The current workspace could not be loaded" action={{ label: "Retry", onClick: () => void policyMemberships.refetch() }} />
+          ) : policyQuery.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading review queue…</p> : policyQuery.isError ? (
             <ErrorNotice title="Review settings could not be loaded" action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} />
           ) : <ScheduledReviews
             canManage={canFileDisputes && verifiedPolicy}
@@ -1795,8 +1814,8 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                       onSelectRepository={(id) => void setPolicyRepositoryID(id)} />
                   : <ErrorNotice title={organizationDraftError.error.message} description="Your changes are available to retry on the latest version." />}
                 <div className="flex flex-wrap gap-2">
-                  <DisabledTooltip disabled={autosave.status === "saving"} content="Wait for the save to finish.">
-                    <Button type="button" size="sm" variant="outline" disabled={autosave.status === "saving" || !canEditPolicy} onClick={async () => {
+                  <DisabledTooltip disabled={retryPending || autosave.status === "saving"} content="Wait for the save to finish.">
+                    <Button type="button" size="sm" variant="outline" disabled={retryPending || autosave.status === "saving" || !canEditPolicy} onClick={async () => {
                       if (!readWritableOrganizationPolicy(policyDraftOrg)) return;
                       const latest = await policyQuery.refetch({ cancelRefetch: false });
                       if (!latest.isSuccess || !drafts.isActive() || !readWritableOrganizationPolicy(policyDraftOrg) ||
@@ -1805,7 +1824,8 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                       if (retry) autosave.save(retry);
                     }}>Retry draft</Button>
                   </DisabledTooltip>
-                  <Button type="button" size="sm" variant="outline" onClick={() => {
+                  <Button type="button" size="sm" variant="outline" disabled={retryPending} onClick={() => {
+                    if (drafts.pendingRetries.read(policyDraftOrg)) return;
                     const rejected = policyPatchFor(organizationDraftError.draft);
                     for (const field of ["review_instructions", "automated_approval_policy"] as const) {
                       const editor = promptDraftsRef.current[field];
@@ -1981,7 +2001,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                   ) : null}
                 </div>
               </SectionGroup>
-            {config ? <CodeReviewPolicyHistory
+            {(config || (policyDraftOrg && !policyQuery.data && transientReadError && canManageOrganizationPolicy)) ? <CodeReviewPolicyHistory
               isAdmin={canManageOrganizationPolicy}
               initiallyOpen={organizationHistoryOpen}
               onClose={() => setOrganizationHistoryOpen(false)}
@@ -2569,8 +2589,8 @@ function AdvancedPolicySettings({
     >
                       {schedulingEnabled ? <FineTuningSection title="Review scheduling" summary="Control when automatic reviews run after changes." forceOpen={invalidPolicyField?.startsWith("scheduling_policy") === true}><div className="space-y-3">
                         <PolicyToggle description="Monitor previously requested PRs when their code changes. Explicit reviews remain available." label="Automatically re-review changed PRs" checked={config?.scheduling_policy?.automatic_re_review ?? true} onCheckedChange={(checked) => commitPolicy((next) => { next.scheduling_policy = { ...next.scheduling_policy, automatic_re_review: checked }; })} />
-                        <DurationInput label="Wait after changes" valueSeconds={config?.scheduling_policy?.quiet_period_seconds ?? 60} minSeconds={0} maxSeconds={3600} defaultUnit="minutes" disabled={!config} onChangeSeconds={(seconds) => commitPolicy((next) => { next.scheduling_policy = { ...next.scheduling_policy, quiet_period_seconds: seconds }; })} />
-                        <DurationInput label="Minimum interval between automatic reviews" valueSeconds={config?.scheduling_policy?.minimum_interval_seconds ?? 0} minSeconds={0} maxSeconds={86400} defaultUnit="minutes" disabled={!config} onChangeSeconds={(seconds) => commitPolicy((next) => { next.scheduling_policy = { ...next.scheduling_policy, minimum_interval_seconds: seconds }; })} />
+                        <DurationInput label="Wait after changes" valueSeconds={config?.scheduling_policy?.quiet_period_seconds ?? 60} minSeconds={0} maxSeconds={3600} defaultUnit="minutes" disabled={!config} onChangeSeconds={(seconds) => autosave.save(buildConfig((next) => { next.scheduling_policy = { ...next.scheduling_policy, quiet_period_seconds: seconds }; }))} />
+                        <DurationInput label="Minimum interval between automatic reviews" valueSeconds={config?.scheduling_policy?.minimum_interval_seconds ?? 0} minSeconds={0} maxSeconds={86400} defaultUnit="minutes" disabled={!config} onChangeSeconds={(seconds) => autosave.save(buildConfig((next) => { next.scheduling_policy = { ...next.scheduling_policy, minimum_interval_seconds: seconds }; }))} />
                         <p className="text-xs text-muted-foreground">The latest revision waits for both timers. Request Full Re-Review Now bypasses these delays.</p>
                         <Button size="sm" variant="outline" onClick={() => commitPolicy((next) => { next.scheduling_policy = { ...next.scheduling_policy, quiet_period_seconds: 300, minimum_interval_seconds: 900 }; })}>Use 5-minute wait and 15-minute interval</Button>
                       </div></FineTuningSection> : null}
