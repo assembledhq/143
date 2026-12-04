@@ -103,11 +103,17 @@ describe("Providers", () => {
     expect(first.getQueryData(["sessions"])).toBeUndefined();
   });
 
-  it.each(["org-a", "org-b"])("refreshes a finished save only for its active workspace (%s)", async (activeOrg) => {
+  it.each([
+    { activeOrg: "org-a", caller: "autosave" },
+    { activeOrg: "org-b", caller: "autosave" },
+    { activeOrg: "org-a", caller: "direct" },
+    { activeOrg: "org-b", caller: "direct" },
+  ])("refreshes a $caller save only for its active workspace ($activeOrg)", async ({ activeOrg, caller }) => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     const reads: string[] = [];
     let patchStarted = false;
+    const directCompleted = vi.fn();
     let nameA = "Original A";
     server.use(
       http.get("/api/v1/settings", ({ request }) => {
@@ -131,7 +137,13 @@ describe("Providers", () => {
       return (
         <>
           <output aria-label="workspace name">{settings.data?.data.name}</output>
-          <Button onClick={() => save({ name: "Saved A" })}>Rename workspace</Button>
+          <Button onClick={() => {
+            if (caller === "autosave") {
+              save({ name: "Saved A" });
+            } else {
+              void api.settings.update({ name: "Saved A" }).then(directCompleted);
+            }
+          }}>Rename workspace</Button>
         </>
       );
     }
@@ -166,7 +178,11 @@ describe("Providers", () => {
       expect(clients.at(-1)).not.toBe(initialClient);
 
       await act(async () => release());
-      await waitFor(() => expect(initialClient.getQueryData(queryKeys.settings.all)).toMatchObject({ data: { name: "Saved A" } }));
+      if (caller === "autosave") {
+        await waitFor(() => expect(initialClient.getQueryData(queryKeys.settings.all)).toMatchObject({ data: { name: "Saved A" } }));
+      } else {
+        await waitFor(() => expect(directCompleted).toHaveBeenCalledTimes(1));
+      }
       await waitFor(() => expect(display()).toHaveTextContent(activeOrg === "org-a" ? "Saved A" : "Original B"));
       expect(reads).toEqual(activeOrg === "org-a" ? ["org-a", "org-b", "org-a", "org-a"] : ["org-a", "org-b"]);
     } finally {

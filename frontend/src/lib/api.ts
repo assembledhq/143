@@ -1,4 +1,4 @@
-import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, ORG_MEMBERSHIP_REVOKED_EVENT, WORKSPACE_CHANGED_MESSAGE } from './active-org';
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, ORG_MEMBERSHIP_REVOKED_EVENT, RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, WORKSPACE_CHANGED_MESSAGE } from './active-org';
 import { normalizeAPIResponse } from './api-normalize';
 import type { Organization, SingleResponse } from './types';
 
@@ -164,7 +164,11 @@ async function updateOrganizationSettings(data: Record<string, unknown>): Promis
   const write = previous ? previous.then(send, send) : send();
   settingsWrites.set(organization, write);
   try {
-    return await write;
+    const response = await write;
+    if (response.data.id === organization && getActiveOrgId() === organization && visit !== getActiveOrgSelectionVersion()) {
+      window.dispatchEvent(new CustomEvent<string>(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, { detail: organization }));
+    }
+    return response;
   } finally {
     if (settingsWrites.get(organization) === write) settingsWrites.delete(organization);
   }
