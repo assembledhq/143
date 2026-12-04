@@ -398,10 +398,15 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			result = ReviewRequestedResult{IgnoredReason: "review_not_previously_requested"}
 			return nil
 		}
+		// An automated handoff must not replace an already accepted human
+		// request with an automatic retry of the same pull request.
+		preservePendingManual := input.ChangeReason == captureIdentityChangeReason && input.AutomaticRecovery &&
+			state.PendingRequestID != nil && reviewAdmissionIsExplicit(pending.Input)
+		sourceSessionID := input.PriorSessionID
 		// Explicit request identity excludes mutable provider revisions. Redelivery
 		// remains idempotent after a push while genuinely different intent conflicts.
 		var requestID uuid.UUID
-		if input.ExplicitRequest {
+		if input.ExplicitRequest && !preservePendingManual {
 			identity := strings.TrimSpace(input.GitHubDeliveryID)
 			if identity == "" {
 				identity = strings.TrimSpace(input.ChangeKey)
@@ -537,8 +542,13 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			input.RequestContext = bindSizeLimitOverrideToComparison(input.RequestContext, snapshot)
 		}
 		// Automated updates move the target but preserve a pending explicit request.
-		if pending.Input.ExplicitRequest && !input.ExplicitRequest {
+		if pending.Input.ExplicitRequest && (!input.ExplicitRequest || preservePendingManual) {
 			input.ExplicitRequest = true
+			if preservePendingManual {
+				requesterID = pending.RequesterID
+				input.PriorSessionID = pending.Input.PriorSessionID
+				force = pending.Force
+			}
 			input.AutomaticRecovery = pending.Input.AutomaticRecovery
 			input.GitHubDeliveryID = pending.Input.GitHubDeliveryID
 			input.RequestContext = pending.Input.RequestContext
@@ -617,7 +627,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			return ErrReviewIneligible
 		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)
-		if policy.Config.Enabled && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
+		if policy.Config.Enabled && !preservePendingManual && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
 			activeFull && policy.Policy != nil && latest.PolicyID == policy.Policy.ID &&
 			(state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
 			latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged {
@@ -705,7 +715,11 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		applyScheduleWait(state, policy.Config, reviewAdmissionIsExplicit(input), approved, mode, now)
 		// Revoke obsolete target revisions in the same transaction as replacement
 		// intent. Actual thread cancellation follows commit.
-		if latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
+		if preservePendingManual {
+			if err := db.RevokeScheduledCodeReviews(ctx, tx, input.OrgID, input.PullRequestID, "", &sourceSessionID, state); err != nil {
+				return err
+			}
+		} else if latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
 			head := snapshot.HeadSHA
 			if latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force {
 				head = ""

@@ -210,7 +210,7 @@ func (h *CodeReviewHandler) editRepositoryPolicy(w http.ResponseWriter, r *http.
 	if req.Source == "" {
 		req.Source = models.CodeReviewPolicyEditSourceManual
 	}
-	if err := req.Source.Validate(); err != nil {
+	if err := req.Source.ValidateRepository(); err != nil {
 		writeErrorWithDetails(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", "invalid policy edit source", map[string]string{"field": "source"}, err)
 		return
 	}

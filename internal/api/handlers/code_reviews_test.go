@@ -348,16 +348,24 @@ func TestCodeReviewHandler_PutPolicyRejectsEmptyApprovalPolicyWithFieldDetails(t
 	require.NoError(t, mock.ExpectationsWereMet(), "invalid prompt should fail before database mutation")
 }
 
-func TestCodeReviewHandler_PutPolicyRejectsUnknownEditSource(t *testing.T) {
+func TestCodeReviewHandler_PutPolicyRejectsInvalidOrganizationEditSource(t *testing.T) {
 	t.Parallel()
-	body, err := json.Marshal(map[string]any{"config": models.DefaultCodeReviewPolicyConfig(), "source": "contains prompt text"})
-	require.NoError(t, err, "policy request should marshal")
-	handler := NewCodeReviewHandler(nil, nil)
-	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/api/v1/code-review-policies", bytes.NewReader(body))
-	handler.PutPolicy(rr, req)
-	require.Equal(t, http.StatusBadRequest, rr.Code, "policy writes should accept only bounded privacy-safe edit sources")
-	require.Contains(t, rr.Body.String(), "INVALID_SOURCE", "unknown edit source should use the structured source error")
+	for _, tt := range []struct{ name, source string }{
+		{name: "unbounded text", source: "contains prompt text"},
+		{name: "mixed repository provenance", source: "mixed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			body, err := json.Marshal(map[string]any{"config": models.DefaultCodeReviewPolicyConfig(), "source": tt.source})
+			require.NoError(t, err, "policy request should marshal")
+			handler := NewCodeReviewHandler(nil, nil)
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/code-review-policies", bytes.NewReader(body))
+			handler.PutPolicy(rr, req)
+			require.Equal(t, http.StatusBadRequest, rr.Code, "organization policies allow only their existing bounded sources")
+			require.Contains(t, rr.Body.String(), "INVALID_SOURCE", "unsupported edit source should use the structured source error")
+		})
+	}
 }
 
 func TestCodeReviewHandler_PutPolicyRetainsEachOmittedPromptIndependently(t *testing.T) {

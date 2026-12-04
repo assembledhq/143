@@ -108,10 +108,10 @@ func TestRepositoryPolicyPatchReturnsCurrentRevision(t *testing.T) {
 	mock.ExpectRollback()
 	h := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
 	h.SetRepositoryPolicyWritesCapability(true)
-	req := repositoryPolicyRequest(http.MethodPatch, orgID, repoID, `{"expected_revision":{"organization_version":7,"repository_version":8},"set":{"enabled":false}}`)
+	req := repositoryPolicyRequest(http.MethodPatch, orgID, repoID, `{"expected_revision":{"organization_version":7,"repository_version":8},"set":{"enabled":false},"source":"mixed"}`)
 	rr := httptest.NewRecorder()
 	h.PatchRepositoryPolicy(rr, req)
-	require.Equal(t, http.StatusConflict, rr.Code, "a pre-reset token should conflict")
+	require.Equal(t, http.StatusConflict, rr.Code, "mixed repository provenance should reach the optimistic conflict check")
 	require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_VERSION_CONFLICT","message":"Policy changed. Reload before saving your edits.","details":{"current_revision":{"organization_version":7,"repository_version":9}}}}`, rr.Body.String(), "the complete current revision should support draft reconciliation")
 	require.NoError(t, mock.ExpectationsWereMet(), "a stale write should not create or change rows")
 }
