@@ -351,3 +351,56 @@ func TestRollingSubmitDoesNotRewriteDismissedApproval(t *testing.T) {
 	require.ErrorContains(t, err, "existing formal approval was dismissed", "reject the active send and leave historical proof for recovery")
 	require.Nil(t, result.FormalApprovalID, "dismissal must not create an active approval receipt")
 }
+
+func TestVerifiedApprovalSurvivesInlineCommentLookupFailure(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		rolling bool
+	}{
+		{name: "standalone receipt"},
+		{name: "rolling receipt and formal approval", rolling: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := SubmitReviewRequest{
+				InstallationID: 1, Repository: "example/repo", PullNumber: 2, OutputKey: "output", HeadSHA: "head",
+				Decision: SubmitReviewDecisionApproved,
+				Comments: []SubmitReviewComment{{Path: "synthetic.go", Line: 4, Body: "Finding", DedupeKey: "finding"}},
+			}
+			reviews := []githubReviewListItem{
+				{ID: 9, CommitID: "head", State: "APPROVED", User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("Summary", "output")},
+			}
+			formalID := int64(9)
+			if tt.rolling {
+				req.ExistingReviewID = 9
+				reviews[0].State = "COMMENTED"
+				formal := reviews[0]
+				formalID = 11
+				formal.ID, formal.State, formal.Body = formalID, "APPROVED", withCodeReviewOutputMarker("", "output:formal-approval")
+				reviews = append(reviews, formal)
+			}
+			reviewJSON, err := json.Marshal(reviews)
+			require.NoError(t, err, "encode verified GitHub reviews")
+			var commentsReads int
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, r.Method, "receipt reconciliation never writes")
+				status, body := http.StatusOK, string(reviewJSON)
+				if strings.HasSuffix(r.URL.Path, "/comments") {
+					commentsReads++
+					status, body = http.StatusTooManyRequests, `{"message":"retry later"}`
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+			receipt, found, err := submitter.ReconcileAssessmentPublication(t.Context(), req)
+			require.NoError(t, err, "inline discovery cannot invalidate a verified review receipt")
+			require.True(t, found, "the provider confirmed the original publication")
+			require.Equal(t, int64(9), receipt.ID, "retain the verified summary review")
+			require.Equal(t, &formalID, receipt.FormalApprovalID, "retain its active formal approval receipt")
+			require.True(t, receipt.InlineCommentsPending, "report that inline links may need a bounded retry")
+			require.Empty(t, receipt.Comments, "no unverified inline IDs are returned")
+			require.Equal(t, 1, commentsReads, "only selected finding metadata is read after proof")
+		})
+	}
+}
