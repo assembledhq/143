@@ -1,5 +1,7 @@
+import { setActiveOrgId } from "@/lib/active-org";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { ApiError } from "@/lib/api";
 import type { CodeReviewPolicyComparison, CodeReviewPolicyVersionSummary } from "@/lib/types";
 import { CodeReviewPolicyHistory } from "./policy-history";
 
@@ -31,10 +33,6 @@ vi.mock("@/lib/api", async () => {
 
 vi.mock("@/lib/notify", () => ({
   notify: { success: mocks.success, error: mocks.error },
-}));
-
-vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: { id: "user-1", role: "admin" }, isLoading: false }),
 }));
 
 const versions: CodeReviewPolicyVersionSummary[] = [
@@ -91,7 +89,8 @@ const versions: CodeReviewPolicyVersionSummary[] = [
 describe("CodeReviewPolicyHistory", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.listPolicyVersions.mockResolvedValue({ data: versions, meta: {} });
+    setActiveOrgId("org-1");
+    mocks.listPolicyVersions.mockResolvedValue({ data: versions, meta: {}, requestOrganizationId: "org-1" });
     mocks.listMembers.mockResolvedValue({
       data: [
         { id: "user-1", name: "Alice Smith", role: "admin" },
@@ -99,7 +98,7 @@ describe("CodeReviewPolicyHistory", () => {
       ],
       meta: {},
     });
-    mocks.getPolicy.mockResolvedValue({ data: { policy: { id: "policy-3", version: 3 } } });
+    mocks.getPolicy.mockResolvedValue({ data: { org_id: "org-1", policy: { id: "policy-3", version: 3 } }, requestOrganizationId: "org-1" });
     mocks.comparePolicyVersions.mockImplementation((newerID: string, olderID: string) => {
       const comparison: CodeReviewPolicyComparison = newerID === "policy-2"
         ? {
@@ -119,7 +118,7 @@ describe("CodeReviewPolicyHistory", () => {
               },
             ],
           };
-      return Promise.resolve({ data: comparison });
+      return Promise.resolve({ data: comparison, requestOrganizationId: "org-1" });
     });
     mocks.restorePolicyVersion.mockImplementation(() => {
       mocks.listPolicyVersions.mockResolvedValue({
@@ -132,6 +131,7 @@ describe("CodeReviewPolicyHistory", () => {
           summary: "2 policy fields changed",
         }, ...versions.map((version) => ({ ...version, active: false }))],
         meta: {},
+        requestOrganizationId: "org-1",
       });
       return Promise.resolve({
         data: {
@@ -144,7 +144,7 @@ describe("CodeReviewPolicyHistory", () => {
 
   it("shows exact changes, Details, and restores history as a new version", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     const trigger = await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ });
     await user.click(trigger);
@@ -181,11 +181,49 @@ describe("CodeReviewPolicyHistory", () => {
     await waitFor(() => expect(mocks.comparePolicyVersions).toHaveBeenCalledWith("policy-4", "policy-3"));
   });
 
+  it("shows legacy history without allowing a restore", async () => {
+    mocks.getPolicy.mockResolvedValue({
+      data: { policy: { id: "policy-3", org_id: "org-1", version: 3 } },
+      requestOrganizationId: "org-1",
+    });
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin initiallyOpen />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /Initial organization policy created/ }));
+    expect(screen.getByText(/no earlier version to compare/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore as new version" })).not.toBeInTheDocument();
+    expect(mocks.restorePolicyVersion).not.toHaveBeenCalled();
+  });
+
+  it("links each affected repository when a restore invalidates inherited settings", async () => {
+    const user = userEvent.setup();
+    mocks.restorePolicyVersion.mockRejectedValueOnce(new ApiError("CODE_REVIEW_POLICY_INHERITANCE_CONFLICT", "Policy conflict", {
+      repositories: [
+        { repository_id: "repo-1", field: "automated_approval_policy" },
+        { repository_id: "repo-1", field: "agent_roster.require_reviewer_quorum" },
+        { repository_id: "repo-2", field: "agent_roster.require_reviewer_quorum" },
+      ],
+    }, 409));
+    const select = vi.fn();
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin initiallyOpen repositoryName={(id) => id === "repo-1" ? "acme/api" : "acme/worker"} onSelectRepository={select} />);
+    const history = await screen.findByRole("dialog", { name: "Review policy history" });
+    await user.click(await within(history).findByRole("button", { name: /Inline comment limit changed/ }));
+    await user.click(within(history).getByRole("button", { name: "Restore as new version" }));
+    const confirmation = await screen.findByRole("alertdialog", { name: "Restore version 2?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Restore as new version" }));
+    const notice = within(await within(history).findByRole("alert"));
+    expect(notice.getByText("(Auto-approval guidance, Reviewer quorum)")).toBeInTheDocument();
+    expect(notice.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/code-reviews?tab=policy&policy_repository_id=repo-1", "/code-reviews?tab=policy&policy_repository_id=repo-2",
+    ]);
+    await user.click(notice.getByRole("link", { name: "acme/worker" }));
+    expect(select).toHaveBeenCalledWith("repo-2");
+  });
+
   it("compares the page-boundary version before its predecessor is loaded", async () => {
     const user = userEvent.setup();
-    mocks.listPolicyVersions.mockResolvedValue({ data: versions.slice(0, 2), meta: { next_cursor: "2" } });
+    mocks.listPolicyVersions.mockResolvedValue({ data: versions.slice(0, 2), meta: { next_cursor: "2" }, requestOrganizationId: "org-1" });
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
@@ -200,7 +238,7 @@ describe("CodeReviewPolicyHistory", () => {
     const user = userEvent.setup();
     mocks.listPolicyVersions.mockRejectedValueOnce(new Error("history unavailable"));
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: "Policy history unavailable" }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });
@@ -215,6 +253,7 @@ describe("CodeReviewPolicyHistory", () => {
     mocks.comparePolicyVersions
       .mockRejectedValueOnce(new Error("comparison unavailable"))
       .mockResolvedValueOnce({
+        requestOrganizationId: "org-1",
         data: {
           newer: versions[0],
           older: versions[1],
@@ -228,7 +267,7 @@ describe("CodeReviewPolicyHistory", () => {
         },
       });
 
-    renderWithProviders(<CodeReviewPolicyHistory />);
+    renderWithProviders(<CodeReviewPolicyHistory isAdmin />);
 
     await user.click(await screen.findByRole("button", { name: /Last activity:.*Alice Smith/ }));
     const history = await screen.findByRole("dialog", { name: "Review policy history" });

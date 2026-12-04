@@ -9,14 +9,14 @@ tags:
   - code review
   - pull requests
   - policy
-llm_summary: One organization-wide code review policy separates optional reviewer instructions from automated approval policy and deterministic safeguards; comment-only is the safe default.
+llm_summary: Set organization defaults for reviewers, approvals, and safeguards. Connected repositories inherit each setting until an administrator customizes it.
 ---
 
 Start with comment-only reviews and no additional instructions. Each selected reviewer uses its native `/review` behavior, while the platform keeps the review read-only and records the policy version used for the run.
 
 ## Choose review behavior
 
-Open **Code reviews** and select **Policy**. The organization has one policy that applies to every repository. Keep **Leave comments** selected while evaluating review quality. **Leave comments and approve when acceptable** allows the orchestrator to recommend approval only after every hard safeguard passes.
+Open **Code reviews** and select **Policy**. Select **Organization defaults** to configure the settings your connected repositories inherit. Keep **Leave comments** selected while evaluating review quality. **Leave comments and approve when acceptable** allows the orchestrator to recommend approval only after every hard safeguard passes.
 
 Turning code reviews off pauses new reviewer-triggered runs without forgetting the selected outcome.
 
@@ -212,7 +212,7 @@ Use the report to tune policy deliberately:
 
 **Repository guidance (`REVIEW.md`)** is read from the repository's current default branch (`master` or `main`, as configured in GitHub) when review inputs are captured. All reviewers and synthesis use that same captured copy, even if the PR targets another branch or has not been rebased. Changes to the root `REVIEW.md` take effect on the next review or recheck; changed guidance requires a full review instead of reusing an earlier result. Updating the file does not itself trigger reviews of every open PR. A review already in progress keeps the guidance it captured before reviewers started.
 
-The PR checkout remains at the reviewed head commit. Reviewers do not substitute its `REVIEW.md` for the captured default-branch guidance. If the default branch has no root `REVIEW.md`, review continues without that guidance. If the file cannot be fetched or is not a regular UTF-8 text file of at most 64 KiB, review cannot proceed with a stale fallback. Invalid files fail without repeated retries: fix the file on the default branch and request a new review. Repository guidance cannot override organization policy or platform safeguards.
+The PR checkout remains at the reviewed head commit. Reviewers do not substitute its `REVIEW.md` for the captured default-branch guidance. If the default branch has no root `REVIEW.md`, review continues without that guidance. If the file cannot be fetched or is not a regular UTF-8 text file of at most 64 KiB, review cannot proceed with a stale fallback. Invalid files fail without repeated retries: fix the file on the default branch and request a new review. The effective administrator policy and platform safeguards take precedence over repository guidance.
 
 **Additional review instructions** are optional team guidance for priorities, domain risks, and comment style. They are appended after each agent's native `/review` command. Leave them empty to use built-in reviewer behavior.
 
@@ -234,19 +234,24 @@ Choose a reasoning level beside each model. The default is **High**, and the ava
 
 All reviewer attempts share the configured timeout. Unused fallbacks remain idle, and failed attempts remain in the review evidence. **Reviewer quorum** in **Approval criteria** remains a separate approval safeguard and cannot exceed the requested reviewer count. Lowering that count lowers quorum when needed. Existing policies keep their previous reviewer count until you change it.
 
-## Apply one policy everywhere
+## Customize a repository
 
-Policy changes apply to new reviews in every repository. There are no repository overrides or inheritance rules to reconcile.
+When repository settings are enabled, use the scope selector in **Code reviews → Policy** to choose a connected repository. Each setting shows whether it comes from the organization or was customized for this repository. You can inspect these values with read access. Administrators can edit them.
 
-- Configure approval behavior, prompts, safeguards, and reviewer agents once.
-- Review sessions capture the policy version they used, so historical review evidence remains auditable after the policy changes.
-- GitHub reviewer setup is still selected per repository because the reviewer team must be granted access to each repository separately. In **Policy → GitHub reviewer connections**, choose **Add repository** to connect an available GitHub App repository and set up its reviewer in one flow. A repository that connects successfully but fails reviewer setup remains connected and offers a retry.
+For example, select **Customize** beside **Auto-approval guidance** and enter the criteria for this repository. Its reviewer panel, approval mode and safeguards still follow the organization. A later organization edit updates every setting the repository inherits. A customized value stays pinned even when it happens to match the organization value.
 
-Policy history remains insert-only. Reviews already in progress continue using the policy version captured when they started.
+- Select **Use organization value** to release a single setting. Resetting the repository releases all its settings. Review the preview for changes to approval behavior before confirming.
+- Customizing a list replaces the whole list. The ordered reviewer panel is one setting. Its count and quorum can change independently. If reducing the count puts it below quorum, adjust both in the same save.
+- Each repository can enable reviews or choose a different review outcome. Approval also requires nonblank guidance and passing safeguards. An administrator can customize the guidance without turning on approval.
+- GitHub reviewer connections are specific to each repository. The reviewer team needs access to that repository regardless of the policy it inherits.
+
+New requests use the current effective settings for their repository. A completed decision keeps the policy snapshot that governed it. Open the review or assessment detail to inspect that snapshot. A change before publication can supersede an outstanding review.
 
 ## Inspect and restore policy changes
 
 Organization admins can open **Policy** and select the **Last activity** footer to inspect saved policy history. The history panel summarizes each change in policy language, identifies who made it and when, and expands to show exact before-and-after values. Text guidance uses a line diff, list settings show added and removed entries, and other settings show the previous and new values. Use the version selectors to compare any two loaded versions; load older history when the version you need is not yet listed.
+
+Repository history also identifies revisions caused by changes to organization defaults. Comparing two revisions shows when a setting became customized or inherited, even if the value stayed the same. Restoring a repository version previews its saved override choices against today's organization settings.
 
 The latest entry stays in the history so its change can be compared with the preceding version. Request, session, IP, user-agent, and tool metadata is available under **Details** when that information was captured.
 

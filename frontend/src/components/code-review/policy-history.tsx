@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Clock, History, RotateCcw } from "lucide-react";
 
-import { useAuth } from "@/hooks/use-auth";
+import { getActiveOrgId } from "@/lib/active-org";
 import { ApiError, api } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import { queryKeys } from "@/lib/query-keys";
@@ -33,6 +33,8 @@ import { ErrorNotice } from "@/components/ui/error-notice";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
+import { PolicyInheritanceConflict } from "./policy-inheritance-conflict";
+
 const HISTORY_PAGE_SIZE = 15;
 
 type PolicySelection = {
@@ -45,11 +47,16 @@ type LineDiffPart = {
   text: string;
 };
 
-export function CodeReviewPolicyHistory() {
-  const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
+export function CodeReviewPolicyHistory({ isAdmin, initiallyOpen = false, onClose, repositoryName = () => undefined, onSelectRepository }: {
+  isAdmin: boolean;
+  initiallyOpen?: boolean;
+  onClose?: () => void;
+  repositoryName?: (id: string) => string | undefined;
+  onSelectRepository?: (id: string) => void;
+}) {
+  const organizationId = getActiveOrgId();
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const [selectionOverride, setSelectionOverride] = useState<PolicySelection | null | undefined>(undefined);
   const [expandedVersionIDOverride, setExpandedVersionIDOverride] = useState<string | null | undefined>(undefined);
   const [restoreTarget, setRestoreTarget] = useState<CodeReviewPolicyVersionSummary | null>(null);
@@ -64,15 +71,25 @@ export function CodeReviewPolicyHistory() {
   const policyQuery = useQuery({
     queryKey: queryKeys.codeReviews.policy,
     queryFn: () => api.codeReviews.getPolicy(),
+    // The dashboard owns retrying failed policy reads. Mounting the read-only
+    // history must not restart that request and hide the history again.
+    retryOnMount: false,
     enabled: isAdmin,
   });
+  const getVerifiedPolicyVersion = () => {
+    const current = queryClient.getQueryState<Awaited<ReturnType<typeof api.codeReviews.getPolicy>>>(queryKeys.codeReviews.policy);
+    if (!organizationId || getActiveOrgId() !== organizationId || current?.status !== "success"
+      || current.data?.requestOrganizationId !== organizationId || current.data.data.org_id !== organizationId) return undefined;
+    return current.data.data.policy?.version;
+  };
+  const canRestore = policyQuery.isSuccess && Boolean(getVerifiedPolicyVersion());
   const versions = useMemo(() => {
     const byID = new Map<string, CodeReviewPolicyVersionSummary>();
-    for (const version of historyQuery.data?.pages.flatMap((page) => page.data ?? []) ?? []) {
+    for (const version of historyQuery.data?.pages.flatMap((page) => page.requestOrganizationId === organizationId ? page.data : []) ?? []) {
       byID.set(version.id, version);
     }
     return [...byID.values()].sort((left, right) => right.version - left.version);
-  }, [historyQuery.data]);
+  }, [historyQuery.data, organizationId]);
   const latestVersion = versions[0];
 
   const defaultSelection = useMemo<PolicySelection | null>(() => {
@@ -105,8 +122,10 @@ export function CodeReviewPolicyHistory() {
 
   const restoreMutation = useMutation({
     mutationFn: (target: CodeReviewPolicyVersionSummary) => {
-      const expectedVersion = policyQuery.data?.data.policy?.version;
-      if (!expectedVersion) throw new Error("The active policy version is not available.");
+      const expectedVersion = getVerifiedPolicyVersion();
+      if (!expectedVersion || !versions.some((version) => version.id === target.id)) {
+        throw new Error("The policy version is not verified for this workspace.");
+      }
       return api.codeReviews.restorePolicyVersion(target.id, expectedVersion);
     },
     onSuccess: (response) => {
@@ -118,12 +137,17 @@ export function CodeReviewPolicyHistory() {
       setExpandedVersionIDOverride(response.data.policy.id);
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
       void queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
       notify.success(`Version ${response.data.restored_from.version} restored as version ${response.data.policy.version}`);
     },
     onError: (error) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
+      if (error instanceof ApiError && error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT") return;
       const message = error instanceof ApiError && error.status === 409
         ? "The policy changed before the restore completed. Review the latest version and try again."
         : error instanceof Error ? error.message : "Try again.";
@@ -167,7 +191,7 @@ export function CodeReviewPolicyHistory() {
         </Button>
       </footer>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={(next) => { setOpen(next); if (!next) onClose?.(); }}>
         <SheetContent className="w-[calc(100vw-1rem)] p-0 sm:max-w-2xl">
           <SheetHeader className="border-b border-border px-5 py-5 pr-12">
             <div className="flex items-center gap-2">
@@ -178,6 +202,8 @@ export function CodeReviewPolicyHistory() {
           </SheetHeader>
 
           <div className="space-y-5 px-5 py-5">
+            {restoreMutation.error instanceof ApiError && restoreMutation.error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
+              ? <PolicyInheritanceConflict error={restoreMutation.error} organizationID={organizationId} repositoryName={repositoryName} onSelectRepository={onSelectRepository} /> : null}
             {historyQuery.isError ? (
               <ErrorNotice
                 title="Policy history could not be loaded"
@@ -235,20 +261,21 @@ export function CodeReviewPolicyHistory() {
                 {versions.map((version) => {
                   const expanded = expandedVersionID === version.id;
                   const canCompare = Boolean(version.previous_policy_id);
+                  const comparison = comparisonQuery.data?.requestOrganizationId === organizationId ? comparisonQuery.data?.data : undefined;
                   return (
                     <PolicyVersionCard
                       key={version.id}
                       version={version}
                       actorName={actorName(version)}
                       expanded={expanded}
-                      comparison={expanded && selectionIsValid ? comparisonQuery.data?.data : undefined}
+                      comparison={expanded && selectionIsValid ? comparison : undefined}
                       comparisonOlderVersion={expanded && selectionIsValid ? selectedOlderVersion : undefined}
                       comparisonNewerVersion={expanded && selectionIsValid ? selectedNewer?.version : undefined}
                       comparisonLoading={expanded && canCompare && comparisonQuery.isLoading}
                       comparisonError={expanded && canCompare && comparisonQuery.isError}
                       onRetryComparison={() => void comparisonQuery.refetch()}
                       onToggle={() => expanded ? setExpandedVersionIDOverride(null) : selectVersion(version)}
-                      onRestore={() => setRestoreTarget(version)}
+                      onRestore={canRestore ? () => setRestoreTarget(version) : undefined}
                       restorePending={restoreMutation.isPending && restoreMutation.variables?.id === version.id}
                     />
                   );
@@ -274,7 +301,7 @@ export function CodeReviewPolicyHistory() {
         </SheetContent>
       </Sheet>
 
-      <AlertDialog open={Boolean(restoreTarget)} onOpenChange={(nextOpen) => !nextOpen && setRestoreTarget(null)}>
+      <AlertDialog open={canRestore && Boolean(restoreTarget)} onOpenChange={(nextOpen) => !nextOpen && setRestoreTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Restore version {restoreTarget?.version}?</AlertDialogTitle>
@@ -353,7 +380,7 @@ function PolicyVersionCard({
   comparisonError: boolean;
   onRetryComparison: () => void;
   onToggle: () => void;
-  onRestore: () => void;
+  onRestore?: () => void;
   restorePending: boolean;
 }) {
   const eventTime = version.audit?.created_at ?? version.created_at;
@@ -407,7 +434,7 @@ function PolicyVersionCard({
 
           <div className="flex flex-wrap items-start justify-between gap-3 border-t border-border pt-3">
             <PolicyVersionDetails version={version} />
-            {!version.active ? (
+            {!version.active && onRestore ? (
               <DisabledTooltip disabled={restorePending} content="Restoring this policy version…">
                 <Button variant="outline" size="sm" disabled={restorePending} onClick={onRestore}>
                   <RotateCcw className="size-3.5" />
@@ -538,11 +565,12 @@ function policyReason(version: CodeReviewPolicyVersionSummary): string {
     case "reset": return "Reset to defaults";
     case "restore": return "Restored an earlier version";
     case "manual": return "Manual edit";
+    case "mixed": return "Edited settings from multiple sources";
     default: return version.version === 1 ? "Initial policy" : "Policy update";
   }
 }
 
-function formatPolicyValue(value: unknown): string {
+export function formatPolicyValue(value: unknown): string {
   if (value === null || value === undefined || value === "") return "Not set";
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "string" || typeof value === "number") return String(value);

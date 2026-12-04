@@ -47,6 +47,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { useAuth } from "@/hooks/use-auth";
+import { CodeReviewDraftsContext, useCodeReviewDraftSession } from "@/contexts/code-review-drafts";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { notify as toast } from "@/lib/notify";
@@ -597,6 +598,7 @@ export function AuthenticatedLayout({ children }: { children: React.ReactNode })
     refetchUser,
     logout,
   } = useAuth();
+  const codeReviewDrafts = useCodeReviewDraftSession(user?.id, isUnauthorized);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -879,7 +881,9 @@ export function AuthenticatedLayout({ children }: { children: React.ReactNode })
         ) : null}
         <main className="flex-1 overflow-auto overscroll-contain bg-background relative flex flex-col">
           <div className="relative max-w-none px-4 sm:px-6 lg:px-10 py-5 sm:py-6 flex-1 min-h-0">
-            {children}
+            <CodeReviewDraftsContext.Provider value={codeReviewDrafts}>
+              {children}
+            </CodeReviewDraftsContext.Provider>
           </div>
         </main>
       </div>

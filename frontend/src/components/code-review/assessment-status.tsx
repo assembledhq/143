@@ -20,6 +20,8 @@ import { DecisionFeedback } from "./decision-feedback";
 import { RecheckActions } from "./recheck-actions";
 import { codeReviewReasonDescription } from "@/lib/code-review-reasons";
 import { activeAssessmentState } from "@/lib/code-review-assessment-state";
+import { policyFieldGroups, policyValue, repositoryReviewPolicyHref } from "@/lib/repository-review-policy";
+import { PolicyValueSummary } from "./repository-policy-fields";
 import type { CodeReviewAssessmentSummary, CodeReviewDecision, CodeReviewEvidenceCitation, CodeReviewEvidence, CodeReviewListItem } from "@/lib/types";
 
 function assessmentLabel(assessment: CodeReviewAssessmentSummary): string {
@@ -162,10 +164,16 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
   const reviewQuery = useQuery({
     queryKey: queryKeys.codeReviews.detail(sessionID ?? ""),
     queryFn: () => api.codeReviews.get(sessionID!),
-    enabled: open && validID && Boolean(sessionID) && !review,
+    enabled: open && validID && Boolean(sessionID) && (!review || (!assessmentID && !review.policy_snapshot)),
+    // When the parent supplies the live row, this query only reads the immutable
+    // policy snapshot. A deep link may have already fetched the same detail.
+    refetchOnMount: !review,
     retry: false,
   });
   const sessionReview = review ?? reviewQuery.data?.data;
+  const snapshot = assessmentID ? detail.data?.data.policy_snapshot : review?.policy_snapshot ?? reviewQuery.data?.data.policy_snapshot;
+  const repositoryID = assessmentID ? detail.data?.data.repository_id : sessionReview?.repository_id;
+  const policyQuery = assessmentID ? detail : reviewQuery;
   // Assessment snapshots are authoritative. Session evidence is only the
   // fallback for legacy rows that have no assessment record.
   const evidenceDetail = assessmentID ? evidence.data?.data : legacyEvidence;
@@ -199,7 +207,7 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
         </DialogHeader>
         <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain px-6 pt-4 pb-2 text-sm [overflow-wrap:anywhere]">
           {!validID ? <p role="alert" className="text-destructive">This assessment link is invalid.</p> : null}
-          {detail.isError ? <p role="alert" className="mb-4 text-destructive">Assessment details could not be loaded.</p> : null}
+          {detail.isError ? <ErrorNotice title="Assessment details could not be loaded." action={{ label: "Retry assessment details", onClick: () => void detail.refetch() }} /> : null}
           {evidenceError ? <ErrorNotice title="Evidence could not be loaded" description="Retry to load the supporting review details." action={{ label: "Retry", onClick: () => { if (assessmentID) void evidence.refetch(); else onRetryEvidence?.(); } }} /> : null}
           {validID && ((Boolean(assessmentID) && detail.isPending) || loadingEvidence) ? <p role="status" className="mb-4 text-muted-foreground">Loading assessment…</p> : null}
           {value && verdict && validID ? (
@@ -341,6 +349,25 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
               {canManage && sessionReview?.status === "completed" && sessionReview.decision ? <AssessmentSection title="Decision feedback">
                 <DecisionFeedback review={sessionReview} reasonCodes={!assessmentID ? legacyEvidence?.risk_reason_codes ?? [] : value.risk_reason_details?.map(reason => reason.code) ?? []} canManagePolicy={user?.role === "admin"} />
               </AssessmentSection> : null}
+              <AssessmentSection title="Policy used for this decision">
+                {!snapshot && policyQuery.isFetching ? <p role="status" className="text-muted-foreground">Loading recorded policy…</p> : !snapshot && policyQuery.isError ? (
+                  assessmentID ? <p className="text-muted-foreground">Retry assessment details to load the recorded policy.</p> :
+                    <ErrorNotice title="Recorded policy could not be loaded." action={{ label: "Retry recorded policy", onClick: () => void reviewQuery.refetch() }} />
+                ) : snapshot?.available && snapshot.config ? <>
+                  <p>{snapshot.scope === "repository" ? "Repository" : "Organization"} policy · Version {snapshot.version}</p>
+                  <p className="break-all font-mono text-xs text-muted-foreground">{snapshot.policy_id}</p>
+                  {policyFieldGroups.map((group) => <AssessmentSection key={group.title} title={group.title}>
+                    <dl className="space-y-2">
+                      {group.fields.map((field) => <div key={field.key}><dt className="font-medium">{field.label}</dt>
+                        <dd className="text-muted-foreground"><PolicyValueSummary value={policyValue(snapshot.config!, field)} /></dd>
+                      </div>)}
+                    </dl>
+                  </AssessmentSection>)}
+                </> : <p className="text-muted-foreground">The recorded policy is unavailable.</p>}
+                {repositoryID ? <Button variant="link" size="sm" className="p-0" asChild>
+                  <Link href={repositoryReviewPolicyHref(repositoryID)} onClick={() => onOpenChange(false)}>View current repository policy</Link>
+                </Button> : null}
+              </AssessmentSection>
               <AssessmentSection title="Assessment details">
                 <div className="flex flex-wrap gap-2">
                   <Badge variant="outline">{value.review_scope === "evidence_only" ? "Evidence re-check" : "Full review"}</Badge>
@@ -360,7 +387,7 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
           ) : null}
         </div>
         {value && validID ? <div className="shrink-0 border-t border-border px-6 py-4">
-          <RecheckActions prID={prID ?? ""} canManage={canManage && Boolean(prID)} completed={value.status === "completed"} presentation="footer" sessionID={value.session_id ?? undefined} onViewAssessment={() => onOpenChange(false)} />
+          <RecheckActions prID={prID ?? ""} repositoryID={repositoryID} canManage={canManage && Boolean(prID)} completed={value.status === "completed"} presentation="footer" sessionID={value.session_id ?? undefined} onViewAssessment={() => onOpenChange(false)} />
         </div> : null}
       </DialogContent>
     </Dialog>

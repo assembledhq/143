@@ -7,12 +7,12 @@ import { RecheckFromComment } from "./recheck-from-comment";
 
 const sessionID = "90d8a47d-d87e-4780-90af-040f5144685a";
 const assessmentID = "4b3404e2-b58e-4ec7-b0b1-e0a684ba3308";
-const target = { pull_request_id: "pr-1", github_repo: "acme/app", github_pr_number: 17, pull_request_title: "Add tests", status: "completed" };
+const target = { repository_id: "repo-1", pull_request_id: "pr-1", github_repo: "acme/app", github_pr_number: 17, pull_request_title: "Add tests", status: "completed" };
 function mockContext({ capability = true, continuation = true, status = "completed" } = {}) {
   server.use(
     http.get(`*/api/v1/code-reviews/${sessionID}`, () => HttpResponse.json({ data: target })),
     http.get(`*/api/v1/code-review-assessments/${assessmentID}`, () => HttpResponse.json({ data: { ...target, status } })),
-    http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: { capabilities: { scheduling: capability, conditional_recheck: capability }, config: { continuation_policy: { enabled: continuation } } } })),
+    http.get("*/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: { capabilities: { scheduling: capability, conditional_recheck: capability }, config: { continuation_policy: { enabled: continuation } } } })),
   );
 }
 const modes = [
@@ -94,7 +94,7 @@ describe.each(modes)("$mode confirmation", ({ mode, title, queued, id, Component
   });
   it.each(["target", "policy"])("fails closed when %s loading fails", async (failure) => {
     mockContext();
-    const endpoint = failure === "policy" ? "*/api/v1/code-review-policies" : mode === "recheck" ? `*/api/v1/code-review-assessments/${assessmentID}` : `*/api/v1/code-reviews/${sessionID}`;
+    const endpoint = failure === "policy" ? "*/api/v1/repositories/repo-1/code-review-policy" : mode === "recheck" ? `*/api/v1/code-review-assessments/${assessmentID}` : `*/api/v1/code-reviews/${sessionID}`;
     server.use(http.get(endpoint, () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Unavailable" } }, { status: 503 })));
     open();
     expect(await screen.findByRole("alert")).toHaveTextContent(failure === "policy" ? "Review settings could not be loaded" : "correct organization");
