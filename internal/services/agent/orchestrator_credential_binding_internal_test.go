@@ -308,6 +308,58 @@ func TestCredentialFallbackSkipsStoppingTurn(t *testing.T) {
 	}
 }
 
+type fallbackStopThreadStore struct {
+	SessionThreadStore
+	thread models.SessionThread
+	err    error
+}
+
+func (s fallbackStopThreadStore) GetByID(context.Context, uuid.UUID, uuid.UUID) (models.SessionThread, error) {
+	return s.thread, s.err
+}
+
+func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
+	t.Parallel()
+
+	requested := time.Now()
+	tests := []struct {
+		name         string
+		noThread     bool
+		sessionStop  StopReason
+		registryStop bool
+		thread       models.SessionThread
+		readErr      error
+		want         bool
+	}{
+		{name: "running turn without a cancel", thread: models.SessionThread{Status: models.ThreadStatusRunning}},
+		{name: "session stop", sessionStop: StopReasonUserCancel, want: true},
+		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true},
+		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true},
+		{name: "thread already cancelled", thread: models.SessionThread{Status: models.ThreadStatusCancelled}, want: true},
+		{name: "cancellation state unreadable", readErr: errors.New("database unavailable"), want: true},
+		{name: "turn without a thread", noThread: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			threadID := uuid.New()
+			threads := NewThreadCancelRegistry(zerolog.Nop())
+			threads.RegisterTurnWithSpec(threadID, 2, func() {}, DefaultCancellationSpec)
+			if tt.registryStop {
+				require.True(t, threads.CancelThreadTurn(threadID, 2), "the tab cancel should reach the running turn")
+			}
+			o := &Orchestrator{threadCancels: threads, sessionThreads: fallbackStopThreadStore{thread: tt.thread, err: tt.readErr}}
+			var thread *uuid.UUID
+			if !tt.noThread {
+				thread = &threadID
+			}
+			stop := o.fallbackStopRequested(context.Background(), uuid.New(), thread, func() StopReason { return tt.sessionStop }, zerolog.Nop())
+			require.Equal(t, tt.want, stop(), "the fallback should see every way the turn can be stopping")
+		})
+	}
+}
+
 func TestTokenExpiredRetryReloadsExecutedCredential(t *testing.T) {
 	t.Parallel()
 

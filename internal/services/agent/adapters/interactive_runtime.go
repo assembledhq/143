@@ -257,6 +257,15 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveCommandHandle, spec agent.CancellationSpec, grace time.Duration, exited <-chan struct{}) (forceStopFailed bool, err error) {
 	signalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
 	defer cancel()
+	// The interrupt is moot once the command exits, so a slow signal helper
+	// must not hold up the caller after Wait returns.
+	go func() {
+		select {
+		case <-exited:
+			cancel()
+		case <-signalCtx.Done():
+		}
+	}()
 	interruptErr := handle.Interrupt(signalCtx, spec)
 	if errors.Is(interruptErr, agent.ErrUnsupportedInterruptMethod) && spec.Method != agent.CancellationMethodCtrlC {
 		interruptErr = handle.Interrupt(signalCtx, agent.DefaultCancellationSpec)

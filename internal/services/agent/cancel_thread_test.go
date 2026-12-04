@@ -182,3 +182,32 @@ func (h *threadCancelTestHandle) StdinBuffer() []byte {
 	copy(out, h.stdin.Bytes())
 	return out
 }
+
+func TestThreadCancelRegistry_StopRequested(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		request func(r *ThreadCancelRegistry, threadID uuid.UUID) bool
+		want    bool
+	}{
+		{name: "no cancel", request: func(*ThreadCancelRegistry, uuid.UUID) bool { return false }, want: false},
+		{name: "tab cancel", request: func(r *ThreadCancelRegistry, id uuid.UUID) bool { return r.CancelThread(id) }, want: true},
+		{name: "cancel for the running turn", request: func(r *ThreadCancelRegistry, id uuid.UUID) bool { return r.CancelThreadTurn(id, 3) }, want: true},
+		{name: "cancel for another turn", request: func(r *ThreadCancelRegistry, id uuid.UUID) bool { return r.CancelThreadTurn(id, 4) }, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := NewThreadCancelRegistry(zerolog.Nop())
+			threadID := uuid.New()
+			r.RegisterTurnWithSpec(threadID, 3, func() {}, DefaultCancellationSpec)
+			require.False(t, r.StopRequested(threadID), "a fresh registration should not report a stop")
+			require.Equal(t, tt.want, tt.request(r, threadID), "the cancel should reach only the matching turn")
+			require.Equal(t, tt.want, r.StopRequested(threadID), "the registry should report a stop once a cancel reaches the run")
+			r.RegisterTurnWithSpec(threadID, 4, func() {}, DefaultCancellationSpec)
+			require.False(t, r.StopRequested(threadID), "a new turn's registration should start without a stop")
+		})
+	}
+}

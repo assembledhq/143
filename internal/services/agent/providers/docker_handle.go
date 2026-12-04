@@ -412,7 +412,7 @@ func (h *dockerInteractiveHandle) signalTrackedChild(ctx context.Context, signal
 func (h *dockerInteractiveHandle) waitForPIDFile(ctx context.Context) error {
 	check := fmt.Sprintf("test -s '%s'", escapeSingleQuotes(h.pidFile))
 	for {
-		exitCode, err := h.provider.Exec(ctx, h.sandbox, check, io.Discard, io.Discard)
+		exitCode, err := h.signalHelperExec(ctx, check)
 		if err == nil && exitCode == 0 {
 			return nil
 		}
@@ -433,10 +433,18 @@ func (h *dockerInteractiveHandle) waitForPIDFile(ctx context.Context) error {
 // execSignal sends `kill -<signal>` to the recorded PID exactly once.
 // kill exiting non-zero (PID already gone) is treated as success — the
 // child is dead either way.
+// signalHelperExec runs a pidfile probe or signal command in its own exec.
+// The exec's output attachment is closed when ctx ends, so a connection that
+// stalls after attach cannot hold an interrupt or force-stop past its
+// deadline.
+func (h *dockerInteractiveHandle) signalHelperExec(ctx context.Context, cmd string) (int, error) {
+	return h.provider.exec(ctx, h.sandbox, cmd, io.Discard, io.Discard, true)
+}
+
 func (h *dockerInteractiveHandle) execSignal(ctx context.Context, signal string) error {
 	cmd := fmt.Sprintf("kill -%s \"$(cat '%s')\" 2>/dev/null || true",
 		signal, escapeSingleQuotes(h.pidFile))
-	if _, err := h.provider.Exec(ctx, h.sandbox, cmd, io.Discard, io.Discard); err != nil {
+	if _, err := h.signalHelperExec(ctx, cmd); err != nil {
 		return fmt.Errorf("send sig%s to tracked child: %w", strings.ToLower(signal), err)
 	}
 	return nil

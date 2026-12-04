@@ -3982,7 +3982,12 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 	// the (possibly retried) result indicates a credential-level failure.
 	// No-ops cleanly for agent types whose auth flows do not pass through
 	// the unified resolver (e.g. Codex subscription via codexauth.Service).
-	runStopRequested := func() bool { return o.cancels != nil && o.cancels.StopReason(run.ID) != StopReasonNone }
+	runStopRequested := o.fallbackStopRequested(ctx, run.OrgID, primaryThreadID, func() StopReason {
+		if o.cancels == nil {
+			return StopReasonNone
+		}
+		return o.cancels.StopReason(run.ID)
+	}, log)
 	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runStopRequested, runtimeTracker, log)
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
@@ -6182,7 +6187,9 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	// rate-limit or auth-rejected signals. Same semantics as the entry-turn
 	// path above; see shedOnRunResult.
 	if codeReviewTurn == nil {
-		continueStopRequested := func() bool { return o.continueStopReason(session, threadID) != StopReasonNone }
+		continueStopRequested := o.fallbackStopRequested(ctx, session.OrgID, threadID, func() StopReason {
+			return o.continueStopReason(session, threadID)
+		}, log)
 		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, continueStopRequested, runtimeTracker, log)
 	}
 	automationTurn.markAgentEnded()
@@ -7868,6 +7875,35 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 		return o.cancels.StopReasonScoped(session.ID, *threadID)
 	}
 	return o.cancels.StopReason(session.ID)
+}
+
+// fallbackStopRequested reports that a turn is being stopped: a stop recorded
+// in the session registry, a tab cancel delivered to the thread's run, or a tab
+// cancel already stored on the thread that this worker's executor heartbeat has
+// not observed yet. A start clears the stored mark, so a set mark belongs to
+// the current turn. A failed read counts as stopping: ending the turn rate
+// limited is safer than replaying a cancelled one.
+func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, log zerolog.Logger) func() bool {
+	return func() bool {
+		if sessionStop() != StopReasonNone {
+			return true
+		}
+		if threadID == nil || *threadID == uuid.Nil {
+			return false
+		}
+		if o.threadCancels.StopRequested(*threadID) {
+			return true
+		}
+		if o.sessionThreads == nil {
+			return false
+		}
+		thread, err := o.sessionThreads.GetByID(ctx, orgID, *threadID)
+		if err != nil {
+			log.Warn().Err(err).Str("thread_id", threadID.String()).Msg("could not read tab cancellation before rate-limit fallback; not retrying")
+			return true
+		}
+		return thread.CancelRequestedAt != nil || thread.Status == models.ThreadStatusCancelled
+	}
 }
 
 // fallbackRetryStopped reports that the turn is being stopped, so a rate-limit

@@ -2127,6 +2127,66 @@ func TestDockerHandle_Interrupt_NoTTY_DeliversSIGINT(t *testing.T) {
 	require.Contains(t, last, "/home/sandbox/.143-runtime-", "kill should target the per-handle pidfile written by the shim")
 }
 
+// TestDockerHandle_Interrupt_StalledSignalExecHonorsDeadline covers a signal
+// helper exec whose connection stalls after attach: Interrupt must still
+// return once its context ends.
+func TestDockerHandle_Interrupt_StalledSignalExecHonorsDeadline(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	helpers := 0
+	var stalled []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range stalled {
+			_ = conn.Close()
+		}
+	})
+	mock := &mockDockerClient{}
+	mock.containerExecCreateFn = func(_ context.Context, _ string, config container.ExecOptions) (container.ExecCreateResponse, error) {
+		cmd := config.Cmd[len(config.Cmd)-1]
+		if strings.Contains(cmd, "test -s") || strings.Contains(cmd, "kill -") {
+			mu.Lock()
+			defer mu.Unlock()
+			helpers++
+			return container.ExecCreateResponse{ID: fmt.Sprintf("helper-%d", helpers)}, nil
+		}
+		return container.ExecCreateResponse{ID: "agent"}, nil
+	}
+	mock.containerExecAttachFn = func(_ context.Context, execID string, _ container.ExecAttachOptions) (types.HijackedResponse, error) {
+		if !strings.HasPrefix(execID, "helper-") {
+			return newMockHijackedResponse(""), nil
+		}
+		// The daemon never sends output or closes this attachment.
+		local, remote := net.Pipe()
+		mu.Lock()
+		stalled = append(stalled, remote)
+		mu.Unlock()
+		return types.HijackedResponse{Conn: local, Reader: bufio.NewReader(local)}, nil
+	}
+
+	p := NewDockerProvider(mock, newTestLogger())
+	sb := &agent.Sandbox{ID: "c1", Provider: "docker", WorkDir: "/workspace", HomeDir: "/home/sandbox"}
+	handle, err := p.StartInteractiveCommand(context.Background(), sb, agent.InteractiveCommandSpec{
+		Cmd:              "agent",
+		CancellationSpec: agent.DefaultCancellationSpec,
+	})
+	require.NoError(t, err, "starting the interactive command should succeed")
+	defer handle.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- handle.Interrupt(ctx, agent.DefaultCancellationSpec) }()
+	select {
+	case err := <-done:
+		require.Error(t, err, "an interrupt whose signal helper never answers should report failure")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Interrupt should return once its context ends even if the signal helper's connection stalls")
+	}
+}
+
 // TestDockerHandle_StartInteractiveCommand_TTY_AllocatesTTY ensures that
 // adapters that declare RequiresTTY (e.g. Pi) get a real TTY and stdin path.
 func TestDockerHandle_StartInteractiveCommand_TTY_AllocatesTTY(t *testing.T) {
