@@ -80,19 +80,19 @@ type SandboxExecutor interface {
 // services as processes inside the existing agent sandbox.
 //
 // SECURITY — network isolation:
-// All preview infrastructure containers are attached to a single shared
-// Docker bridge network (default "143-sandbox"). Bridge networks in Docker
-// permit inter-container communication by default, which means a preview
-// running AI-generated code can probe sibling previews or any other
-// container on the same network. This is acceptable for the common case of
-// a single-user, self-hosted deployment where all previews belong to the
-// same trust domain. For multi-tenant deployments, operators MUST either:
-//   - run a dedicated 143 server per tenant,
-//   - supply a per-org network via WithPreviewNetwork, or
-//   - (preferred) run Docker with per-preview networks via an out-of-band
-//     orchestrator (e.g., Kubernetes NetworkPolicies).
+// Preview infrastructure containers join the sandbox's Docker bridge network
+// (default "143-sandbox"), which every sandbox on the worker shares. Docker
+// bridges allow inter-container traffic by default, so on production workers
+// deploy/scripts/sandbox-firewall.sh default-denies traffic between
+// containers on the bridge and deploy/scripts/sandbox-netpolicy.sh allows a
+// sandbox to reach only the infrastructure labelled with its own sandbox ID
+// (infrastructureSandboxLabel) or, for older infrastructure, its own session.
+// Worker and single-node hosts get those rules from
+// reconcile-worker-host.sh. Local development runs without them, keeps
+// Docker's open bridge, and must treat every preview on the host as one trust
+// domain.
 //
-// See docker-compose.yml for the bridge-level warning and docs/design/overall.md.
+// See docs/design/overall.md for the worker network model.
 type DockerPreviewProvider struct {
 	client   DockerPreviewClient
 	executor SandboxExecutor
@@ -1461,6 +1461,7 @@ func (d *DockerPreviewProvider) provisionInfra(
 	}
 	owner := d.infrastructureOwner(previewHandle, opts)
 	labels := infrastructureLabels(owner, infraName, time.Now())
+	labels[infrastructureSandboxLabel] = sb.ID
 	var mounts []mount.Mount
 	if imageConfig.Config != nil {
 		paths := make([]string, 0, len(imageConfig.Config.Volumes))
@@ -1493,6 +1494,10 @@ func (d *DockerPreviewProvider) provisionInfra(
 			},
 			NetworkMode: container.NetworkMode(networkName),
 			Mounts:      mounts,
+			// The worker bridge allow-list trusts source addresses. Without
+			// NET_RAW a process in this container (reachable by its session's
+			// sandbox) can't forge ARP or IP to impersonate the worker.
+			CapDrop: []string{"NET_RAW"},
 		},
 		&network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{
