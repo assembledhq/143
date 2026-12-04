@@ -182,16 +182,24 @@ and repository deletions can finish.
 
 #### Recovering a dirty ledger after a migration 399 refusal
 
-Use this procedure after migration 399 exhausts its lock attempts
-(`lock_not_available`, SQLSTATE `55P03`), after the down history guard exceeds its
-statement timeout (`query_canceled`, SQLSTATE `57014`), or when down reports
-`repository code review revisions are durable` or
-`verified historical code review approvals are durable`. Confirm that a
-`57014` error came from the guard's statement timeout before using this
-procedure. The migration rolls back its physical changes, and the migration
-runner leaves its attempted target marked dirty. Address lock contention before
-retrying an upgrade. Retain the compatible runtime after a timed-out downgrade
-guard until you can inspect the history.
+Use this procedure when migration 399 exhausts its lock attempts
+(`lock_not_available`, SQLSTATE `55P03`), when a shorter connection-level
+`statement_timeout` cancels the lock retry block during up or down
+(`query_canceled`, SQLSTATE `57014`), or when the down history guard times out or
+refuses to drop durable history.
+
+For `57014`, use PostgreSQL's error context to confirm where the statement timed
+out. A lock retry can report `pg_sleep(0.05)` in the
+`acquire_review_policy_locks` block. A downgrade history timeout identifies a
+query checking for retained repository revisions or verified approvals. Use the
+matching recovery case below after you verify the physical schema and dirty
+ledger. Investigate a cancellation whose source is unclear before changing the
+ledger.
+
+The migration rolls back its physical changes, and the migration runner leaves
+its attempted target marked dirty. Address lock contention before retrying an
+upgrade. Retain the compatible runtime after a timed-out downgrade guard until
+you can inspect the history.
 
 1. Pause migration and deployment jobs and wait for the failed migrator to exit.
    Confirm the failed command and initial clean schema version in the migration
@@ -208,11 +216,11 @@ guard until you can inspect the history.
    [migration 399](../../migrations/000399_repository_code_review_policy.up.sql)
    and its [down migration](../../migrations/000399_repository_code_review_policy.down.sql).
 
-   - **Up exhausted its lock attempts.** Expect dirty version 399 and physical
+   - **Up exhausted its lock attempts or timed out during lock acquisition.** Expect dirty version 399 and physical
      schema 398. The prior `chk_code_review_policies_active_org_scope` constraint
      must be present. Every column, index and constraint introduced by 399 must
      be absent on both tables.
-   - **Down exhausted its lock attempts, timed out during its history check, or refused to drop durable history.**
+   - **Down exhausted its lock attempts, timed out during lock acquisition or its history check, or refused to drop durable history.**
      Expect dirty version 398 and unchanged physical schema 399. Verify the three added
      policy columns, four validated policy constraints, and two valid indexes.
      Confirm `chk_code_review_policies_active_org_scope` is absent. On the
