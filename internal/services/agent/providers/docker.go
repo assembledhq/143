@@ -836,7 +836,9 @@ func sandboxContainerLabels(cfg agent.SandboxConfig, createdAt time.Time) map[st
 	if cfg.PreparationLeaseToken != "" {
 		labels[SandboxLabelPreparationLeaseToken] = cfg.PreparationLeaseToken
 	}
-	if hosts := SandboxEgressHosts(cfg.EgressHosts, cfg.Env); len(hosts) > 0 {
+	// Org-level hosts aren't stamped on the container: the proxy reads the
+	// org's current list (published by the worker) so revocations apply.
+	if hosts := SandboxEgressHosts(nil, cfg.Env); len(hosts) > 0 {
 		labels[SandboxLabelEgressHosts] = strings.Join(hosts, ",")
 	}
 	return labels

@@ -2923,6 +2923,21 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
       recreate_worker_other_services
+      # Host reconciliation deferred the static-egress probe because egress is
+      # enforced and sandbox-egress-proxy (a support service) wasn't up yet.
+      # It is now: reconcile again so the probe gates this deploy and
+      # publishes the static-egress capability before the new worker starts.
+      if [ -e /run/143/static-egress-probe-deferred ]; then
+        echo "Re-running worker host reconciliation for the deferred static-egress probe..."
+        # Same mode handoff as run_worker_host_reconcile: sudo drops the env.
+        printf '%s %s\n' "${DEPLOY_MODE:-maintenance}" "$(date +%s)" > /opt/143/.deploy-mode
+        if ! sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox; then
+          rm -f /opt/143/.deploy-mode
+          echo "ERROR: the deferred static-egress probe failed; not starting the new worker." >&2
+          exit 1
+        fi
+        rm -f /opt/143/.deploy-mode
+      fi
     fi
   fi
 

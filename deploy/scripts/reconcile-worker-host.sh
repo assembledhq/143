@@ -365,6 +365,14 @@ install -d -o root -g root -m 0755 "$HOST_SCRIPT_DIR"
 # allowlist live here (read by sandbox-firewall.sh and sandbox-egress-proxy).
 # Never written by deploys; a missing mode file means "log".
 install -d -o root -g root -m 0755 /etc/143/sandbox-egress
+# Runtime state for the egress proxy: the watcher's client table (root) and
+# the worker's org allowlist file (written by the worker as uid 1000).
+cat > /etc/tmpfiles.d/143-sandbox-egress.conf <<'TMPFILES'
+d /run/143 0755 root root -
+d /run/143/sandbox-egress 0755 root root -
+d /run/143/sandbox-egress/orgs 0755 1000 1000 -
+TMPFILES
+systemd-tmpfiles --create /etc/tmpfiles.d/143-sandbox-egress.conf
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$HOST_SCRIPT_DIR/sandbox-firewall.sh"
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" "$HOST_SCRIPT_DIR/sandbox-netpolicy.sh"
 

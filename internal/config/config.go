@@ -286,6 +286,10 @@ type Config struct {
 	// fallback. Production worker/all modes reject an empty value so sandbox
 	// credentials always use the repository-scoped socket flow.
 	SandboxAuthSocketDir string `env:"SANDBOX_AUTH_SOCKET_DIR" envDefault:"/var/run/143/sandbox-auth"`
+	// SandboxEgressOrgHostsFile is where the worker publishes each org's
+	// sandbox egress allowlist for the host's sandbox-egress-proxy
+	// (VIR-259). Empty disables publishing (local development).
+	SandboxEgressOrgHostsFile string `env:"SANDBOX_EGRESS_ORG_HOSTS_FILE"`
 	// Data retention
 	DataRetentionWebhookDays              int `env:"DATA_RETENTION_WEBHOOK_DAYS" envDefault:"30"`
 	DataRetentionLogsDays                 int `env:"DATA_RETENTION_LOGS_DAYS"    envDefault:"90"`

@@ -30,11 +30,10 @@ func TestSandboxEgressHosts(t *testing.T) {
 func TestSandboxContainerLabelsCarryEgressHosts(t *testing.T) {
 	t.Parallel()
 	labels := sandboxContainerLabels(agent.SandboxConfig{
-		OrgID:       "org-1",
-		EgressHosts: []string{"api.stripe.com"},
-		Env:         map[string]string{"OPENAI_BASE_URL": "https://proxy.example.net", "INTERNAL_API_URL": "https://143.example.com/api"},
+		OrgID: "org-1",
+		Env:   map[string]string{"OPENAI_BASE_URL": "https://proxy.example.net", "INTERNAL_API_URL": "https://143.example.com/api"},
 	}, time.Unix(0, 0))
-	assert.Equal(t, "143.example.com,api.stripe.com", labels[SandboxLabelEgressHosts])
+	assert.Equal(t, "143.example.com", labels[SandboxLabelEgressHosts], "only the platform API host; org hosts come from the worker-published file")
 
 	labels = sandboxContainerLabels(agent.SandboxConfig{OrgID: "org-1"}, time.Unix(0, 0))
 	_, ok := labels[SandboxLabelEgressHosts]

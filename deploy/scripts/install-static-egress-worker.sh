@@ -104,9 +104,11 @@ ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null
 # running yet (it is a support service that maintenance deploys recreate
 # after this script runs), the probe can't succeed. Skip it then rather than
 # fail host reconciliation, which would stop the deploy that starts the
-# proxy, and leave the previous capability file unchanged: the next deploy
-# probes again, and a stale or missing capability keeps static-egress
-# sandboxes off this worker.
+# proxy. The marker below tells deploy.sh to re-run host reconciliation once
+# the support services (the proxy) are up and before the new worker starts,
+# so the probe still gates the deploy and publishes the capability. Until
+# then a missing capability keeps static-egress sandboxes off this worker.
+PROBE_DEFERRED_MARKER="${STATIC_EGRESS_PROBE_DEFERRED_MARKER:-/run/143/static-egress-probe-deferred}"
 EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
 egress_proxy_down_in_enforce() {
   local mode gateway
@@ -117,8 +119,10 @@ egress_proxy_down_in_enforce() {
 }
 PROBE_DEFERRED=false
 if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && egress_proxy_down_in_enforce; then
-  echo "WARNING: sandbox egress is enforced but sandbox-egress-proxy isn't listening yet; skipping the static egress probe and leaving ${CAPABILITY_FILE} unchanged. The next deploy probes again." >&2
+  echo "WARNING: sandbox egress is enforced but sandbox-egress-proxy isn't listening yet; deferring the static egress probe until the proxy starts." >&2
   PROBE_DEFERRED=true
+  mkdir -p "$(dirname "$PROBE_DEFERRED_MARKER")"
+  touch "$PROBE_DEFERRED_MARKER"
 fi
 
 if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" != true ]; then
@@ -160,6 +164,7 @@ if [ "$PROBE_DEFERRED" = true ]; then
   exit 0
 fi
 
+rm -f "$PROBE_DEFERRED_MARKER"
 install -d -m 755 "$(dirname "$CAPABILITY_FILE")"
 tmp_capability="${CAPABILITY_FILE}.tmp"
 cat > "$tmp_capability" <<CAPABILITY

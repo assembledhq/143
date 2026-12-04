@@ -150,6 +150,7 @@ services:
       WORKER_PRIVATE_IP: ${WORKER_PRIVATE_IP:?missing stable physical worker identity}
       WORKER_PREVIEW_DRAIN_TIMEOUT: ${WORKER_PREVIEW_DRAIN_TIMEOUT:-2h}
       PREVIEW_INTERNAL_BASE_URL: ${PREVIEW_INTERNAL_BASE_URL:?missing in /opt/143/.env.local}
+      SANDBOX_EGRESS_ORG_HOSTS_FILE: /run/143/sandbox-egress/orgs/org-hosts.tsv
       PREVIEW_ORIGIN_TEMPLATE: ${PREVIEW_ORIGIN_TEMPLATE:-https://{id}.preview.143.dev}
       SESSION_EXECUTOR_IMAGE: ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}
       SESSION_EXECUTOR_DOCKER_NETWORK: ${SESSION_EXECUTOR_DOCKER_NETWORK:-143_default}
@@ -197,6 +198,9 @@ services:
       # path. The host directory is provisioned 0750 and owned 1000:1000
       # via systemd-tmpfiles in deploy/scripts/provision.sh.
       - /var/run/143/sandbox-auth:/var/run/143/sandbox-auth
+      # The worker publishes each org's sandbox egress allowlist here for
+      # sandbox-egress-proxy (VIR-259).
+      - /run/143/sandbox-egress/orgs:/run/143/sandbox-egress/orgs
       # Worker-local preview dependency cache L1. This must be host-backed so
       # DB cache-location hints remain useful after worker container recreates.
       - /var/cache/143/preview-dependency-cache:/var/cache/143/preview-dependency-cache

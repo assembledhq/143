@@ -225,11 +225,12 @@ func newTestEnv(t *testing.T, mode Mode, static bool, opts ...func(*Config)) *te
 	require.NoError(t, err)
 	d := fakeDialer{upstream: upstream.Addr().String(), dialed: make(chan netip.AddrPort, 4), static: make(chan bool, 4)}
 	cfg := Config{
-		Base:        base,
-		ModeFile:    filepath.Join(dir, "mode"),
-		ClientsFile: filepath.Join(dir, "clients.tsv"),
-		ARPFile:     filepath.Join(dir, "arp"),
-		Dialer:      d,
+		Base:         base,
+		ModeFile:     filepath.Join(dir, "mode"),
+		ClientsFile:  filepath.Join(dir, "clients.tsv"),
+		OrgHostsFile: filepath.Join(dir, "org-hosts.tsv"),
+		ARPFile:      filepath.Join(dir, "arp"),
+		Dialer:       d,
 		Resolver: fakeResolver{
 			"allowed.example.com":  {netip.MustParseAddr("93.184.215.14")},
 			"org.example.com":      {netip.MustParseAddr("93.184.215.15")},
@@ -300,7 +301,8 @@ func TestServerOrgHostsNeedMatchingMAC(t *testing.T) {
 	write := func(name, body string) {
 		require.NoError(t, os.WriteFile(filepath.Join(e.dir, name), []byte(body), 0o644))
 	}
-	write("clients.tsv", "127.0.0.1\taa:aa:aa:aa:aa:01\torg-1\tc1\torg.example.com\n")
+	write("clients.tsv", "127.0.0.1\taa:aa:aa:aa:aa:01\torg-1\tc1\t\n")
+	write("org-hosts.tsv", "org-1\torg.example.com\norg-2\tother.example.com\n")
 	arpHeader := "IP address HW type Flags HW address Mask Device\n"
 
 	// ARP says another endpoint holds the address now: base list only.
@@ -422,4 +424,92 @@ func TestServerClosesLogModeStreamsAtEnforceCutover(t *testing.T) {
 	_, werr := io.WriteString(c, "more\n")
 	_, rerr := br.ReadString('\n')
 	assert.True(t, werr != nil || rerr != nil, "the stream is closed after the switch to enforce")
+}
+
+func writeIdentity(t *testing.T, dir, orgHosts string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "clients.tsv"), []byte("127.0.0.1\taa:aa:aa:aa:aa:01\torg-1\tc1\tapi.143.example.com\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "arp"), []byte("IP address HW type Flags HW address Mask Device\n127.0.0.1 0x1 0x2 aa:aa:aa:aa:aa:01 * br\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "org-hosts.tsv"), []byte(orgHosts), 0o644))
+}
+
+func TestServerContainerHostsFromLabel(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+	writeIdentity(t, e.dir, "")
+	assert.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "api.143.example.com")
+		return d.Allowed && d.Reason == "container_allowlist"
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+// Removing a host from the org's settings (the worker re-publishes the
+// file) closes open streams to it, not only new connections.
+func TestServerClosesStreamsWhenOrgHostRevoked(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false, func(c *Config) { c.PolicyRecheck = 50 * time.Millisecond })
+	writeIdentity(t, e.dir, "org-1\torg.example.com\n")
+	require.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
+		return d.Allowed
+	}, 3*time.Second, 50*time.Millisecond)
+
+	c, err := net.Dial("tcp", e.ln.Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(6 * time.Second))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: org.example.com\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "upstream:GET / HTTP/1.1\r\n", line)
+
+	require.NoError(t, os.WriteFile(filepath.Join(e.dir, "org-hosts.tsv"), []byte(""), 0o644))
+	_, err = io.ReadAll(br)
+	require.NoError(t, err, "the stream ends once the org no longer allows the host")
+}
+
+type fixedOrigDst struct{ dst netip.AddrPort }
+
+func (f fixedOrigDst) get(net.Conn) (netip.AddrPort, error) { return f.dst, nil }
+
+// Log mode forwards to where the sandbox addressed the connection instead
+// of re-resolving the name.
+func TestServerLogModeUsesOriginalDestination(t *testing.T) {
+	t.Parallel()
+	orig := netip.MustParseAddrPort("93.184.215.99:443")
+	e := newTestEnv(t, ModeLog, false, func(c *Config) { c.OriginalDst = fixedOrigDst{orig}.get })
+	assert.NotEmpty(t, e.request(t, "allowed.example.com"))
+	assert.Equal(t, orig, <-e.dialer.dialed, "log mode dials the original destination, not the proxy's resolution")
+}
+
+func TestOrgHostsFileRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "org-hosts.tsv")
+	require.NoError(t, WriteOrgHostsFile(path, map[string][]string{
+		"org-b": {"b.example.com", "10.0.0.1", "*.B.example.org"},
+		"org-a": {"a.example.com"},
+		"org-c": {"not a host"},
+	}))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "org-a\ta.example.com\norg-b\t*.b.example.org,b.example.com\n", string(data), "sorted, validated; orgs with no valid hosts omitted")
+	assert.Equal(t, map[string][]string{"org-a": {"a.example.com"}, "org-b": {"*.b.example.org", "b.example.com"}}, ParseOrgHosts(strings.NewReader(string(data))))
+}
+
+func TestPublishOrgHostsKeepsFileOnLoadError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "org-hosts.tsv")
+	require.NoError(t, os.WriteFile(path, []byte("org-a\ta.example.com\n"), 0o644))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // publish once, then stop
+	PublishOrgHosts(ctx, path, time.Hour, func(context.Context) (map[string][]string, error) {
+		return nil, assert.AnError
+	}, zerolog.Nop())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "org-a\ta.example.com\n", string(data), "a failed load leaves the previous list")
 }

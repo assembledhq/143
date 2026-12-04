@@ -64,6 +64,38 @@ func (s *OrganizationStore) ListIDs(ctx context.Context) ([]uuid.UUID, error) {
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
+// ListSandboxEgressAllowedHosts returns, for every org that has any,
+// settings.sandbox_network.egress_allowed_hosts keyed by org ID. Each worker
+// publishes this for its local sandbox egress proxy (VIR-259).
+// lint:allow-no-orgid reason="organizations is the root tenant table; the worker publishes every org's egress allowlist to its local proxy"
+func (s *OrganizationStore) ListSandboxEgressAllowedHosts(ctx context.Context) (map[uuid.UUID][]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, settings->'sandbox_network'->'egress_allowed_hosts'
+		FROM organizations
+		WHERE jsonb_typeof(settings->'sandbox_network'->'egress_allowed_hosts') = 'array'
+		  AND jsonb_array_length(settings->'sandbox_network'->'egress_allowed_hosts') > 0`)
+	if err != nil {
+		return nil, fmt.Errorf("query sandbox egress allowed hosts: %w", err)
+	}
+	defer rows.Close()
+	out := map[uuid.UUID][]string{}
+	for rows.Next() {
+		var id uuid.UUID
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, fmt.Errorf("scan sandbox egress allowed hosts: %w", err)
+		}
+		var hosts []string
+		if err := json.Unmarshal(raw, &hosts); err != nil {
+			// Settings are validated on write; skip a row that isn't a
+			// string list rather than drop every org's hosts.
+			continue
+		}
+		out[id] = hosts
+	}
+	return out, rows.Err()
+}
+
 // Update mutates the organization identified by org.ID.
 // lint:allow-no-orgid reason="organizations is the root tenant table; org.ID IS the org"
 func (s *OrganizationStore) Update(ctx context.Context, org *models.Organization) error {

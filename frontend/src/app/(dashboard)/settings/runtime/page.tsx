@@ -597,8 +597,10 @@ function SandboxNetworkSection() {
               onCheckedChange={(checked) => {
                 autosave.save({
                   settings: {
+                    // Merge patch: send only this key. Spreading the cached
+                    // object would resend a stale egress_allowed_hosts list
+                    // and restore hosts removed elsewhere.
                     sandbox_network: {
-                      ...sandboxNetwork,
                       static_egress_enabled: checked,
                     },
                   },

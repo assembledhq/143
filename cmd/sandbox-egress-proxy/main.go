@@ -107,6 +107,7 @@ type proxyConfig struct {
 //	SANDBOX_EGRESS_MODE_FILE    default /etc/143/sandbox-egress/mode
 //	SANDBOX_EGRESS_ALLOWLIST_FILE  operator additions, default /etc/143/sandbox-egress/allowlist
 //	SANDBOX_EGRESS_CLIENTS_FILE default /run/143/sandbox-egress/clients.tsv
+//	SANDBOX_EGRESS_ORG_HOSTS_FILE default /run/143/sandbox-egress/orgs/org-hosts.tsv (written by the worker)
 //	SANDBOX_EGRESS_EXTRA_URLS   space/comma separated URLs whose hosts every
 //	                            sandbox may reach (e.g. the 143 API BASE_URL)
 //	STATIC_EGRESS_FWMARK        default 0x143
@@ -177,6 +178,7 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 	}
 	cfg.ModeFile = envOr2(getenv, "SANDBOX_EGRESS_MODE_FILE", "/etc/143/sandbox-egress/mode")
 	cfg.ClientsFile = envOr2(getenv, "SANDBOX_EGRESS_CLIENTS_FILE", "/run/143/sandbox-egress/clients.tsv")
+	cfg.OrgHostsFile = envOr2(getenv, "SANDBOX_EGRESS_ORG_HOSTS_FILE", "/run/143/sandbox-egress/orgs/org-hosts.tsv")
 
 	mark, err := strconv.ParseInt(envOr2(getenv, "STATIC_EGRESS_FWMARK", "0x143"), 0, 32)
 	if err != nil {

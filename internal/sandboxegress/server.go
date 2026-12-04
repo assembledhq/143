@@ -49,9 +49,12 @@ type Config struct {
 	Base        Allowlist
 	ModeFile    string
 	ClientsFile string
-	ARPFile     string // usually /proc/net/arp
-	Dialer      Dialer
-	Resolver    Resolver
+	// OrgHostsFile holds each org's current egress_allowed_hosts, written by
+	// the worker (see PublishOrgHosts).
+	OrgHostsFile string
+	ARPFile      string // usually /proc/net/arp
+	Dialer       Dialer
+	Resolver     Resolver
 	// OriginalDst returns the pre-redirect destination of conn. Used only in
 	// log mode, to pass through connections the proxy can't name.
 	OriginalDst func(net.Conn) (netip.AddrPort, error)
@@ -81,6 +84,7 @@ type Server struct {
 	mode    *fileCache[Mode]
 	clients *fileCache[map[netip.Addr]Client]
 	arp     *fileCache[map[netip.Addr]string]
+	orgs    *fileCache[map[string][]string]
 
 	limitMu      sync.Mutex
 	active       int
@@ -117,6 +121,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg:          cfg,
 		mode:         newFileCache(cfg.ModeFile, cfg.ModeReload, parseModeFile, DefaultMode),
 		clients:      newFileCache(cfg.ClientsFile, time.Second, ParseClients, map[netip.Addr]Client{}),
+		orgs:         newFileCache(cfg.OrgHostsFile, time.Second, ParseOrgHosts, map[string][]string{}),
 		// ARP is checked on every connection: it is the fresh view of which
 		// endpoint holds an address right now.
 		arp: newFileCache(cfg.ARPFile, 0, ParseARP, map[netip.Addr]string{}),
@@ -222,9 +227,20 @@ func (s *Server) Decide(clientIP netip.Addr, host string) (Decision, Client) {
 	if s.cfg.Base.Allows(host) {
 		return Decision{Allowed: true, Reason: "base_allowlist"}, client
 	}
+	if known && client.OrgID != "" {
+		// The org's current list, re-published by the worker, so a host
+		// removed from the settings stops working for running containers.
+		if rules := s.orgs.get(s.cfg.Now())[client.OrgID]; len(rules) > 0 {
+			if org, err := NewAllowlist(rules); err == nil && org.Allows(host) {
+				return Decision{Allowed: true, Reason: "org_allowlist"}, client
+			}
+		}
+	}
 	if known && len(client.ExtraHosts) > 0 {
+		// Platform-set per-container hosts: the 143 API, a package-setup
+		// helper's credential registries.
 		if extra, err := NewAllowlist(client.ExtraHosts); err == nil && extra.Allows(host) {
-			return Decision{Allowed: true, Reason: "org_allowlist"}, client
+			return Decision{Allowed: true, Reason: "container_allowlist"}, client
 		}
 	}
 	return Decision{Reason: "not_allowlisted"}, client
@@ -294,10 +310,26 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	}
 
 	var target netip.AddrPort
-	switch {
-	case decision.Allowed || (mode != ModeEnforce && host != ""):
+	// passthrough: a log-mode connection sent where the sandbox addressed
+	// it. Log mode must not change behaviour, so the proxy doesn't re-resolve
+	// the name there (the sandbox may use an address the proxy's resolver
+	// wouldn't return). Such streams are closed when the host switches to
+	// enforce, so clients reconnect under the enforced policy.
+	passthrough := false
+	if mode != ModeEnforce {
 		if !decision.Allowed {
 			ev.Warn().Str("decision", "would_block").Msg("sandbox egress to a host outside the allowlist")
+		}
+		if s.cfg.OriginalDst != nil {
+			if dst, err := s.cfg.OriginalDst(conn); err == nil && IsPublicAddr(dst.Addr()) {
+				target, passthrough = dst, true
+			}
+		}
+	}
+	if !passthrough {
+		if !decision.Allowed && (mode == ModeEnforce || host == "") {
+			ev.Warn().Str("decision", "blocked").Msg("sandbox egress blocked")
+			return
 		}
 		addr, err := s.resolvePublic(ctx, host)
 		if err != nil {
@@ -305,19 +337,6 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 			return
 		}
 		target = netip.AddrPortFrom(addr, port)
-	case mode != ModeEnforce && s.cfg.OriginalDst != nil:
-		// Log mode, no usable hostname: pass through to the original
-		// destination if it is public.
-		dst, err := s.cfg.OriginalDst(conn)
-		if err != nil || !IsPublicAddr(dst.Addr()) {
-			ev.Warn().Str("decision", "blocked").Msg("sandbox egress blocked: no hostname and no public original destination")
-			return
-		}
-		ev.Warn().Str("decision", "would_block").Str("original_dst", dst.String()).Msg("sandbox egress without a hostname")
-		target = dst
-	default:
-		ev.Warn().Str("decision", "blocked").Msg("sandbox egress blocked")
-		return
 	}
 
 	upstream, err := s.cfg.Dialer.DialUpstream(ctx, target, l.Static)
@@ -332,17 +351,19 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	if _, err := upstream.Write(prefix); err != nil {
 		return
 	}
-	if !decision.Allowed {
-		// Admitted only because the host is in log mode: cut the stream off
-		// as soon as the host switches to enforce.
+	if passthrough || decision.Reason != "base_allowlist" {
+		// Re-check streams whose grant can change: log-mode pass-throughs
+		// (closed at the switch to enforce) and org or container grants
+		// (closed when the host is no longer allowed). The platform list
+		// only changes with a proxy restart, which ends every stream anyway.
 		stop := make(chan struct{})
 		defer close(stop)
-		go s.closeOnEnforce(stop, ev, conn, upstream)
+		go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
 	}
 	splice(conn, upstream)
 }
 
-func (s *Server) closeOnEnforce(stop <-chan struct{}, ev zerolog.Logger, conns ...net.Conn) {
+func (s *Server) recheck(stop <-chan struct{}, ev zerolog.Logger, clientIP netip.Addr, host string, passthrough bool, conns ...net.Conn) {
 	t := time.NewTicker(s.cfg.PolicyRecheck)
 	defer t.Stop()
 	for {
@@ -350,13 +371,21 @@ func (s *Server) closeOnEnforce(stop <-chan struct{}, ev zerolog.Logger, conns .
 		case <-stop:
 			return
 		case <-t.C:
-			if s.mode.get(s.cfg.Now()) == ModeEnforce {
-				ev.Warn().Str("decision", "blocked").Msg("sandbox egress stream closed: the host switched to enforce mode")
-				for _, c := range conns {
-					_ = c.Close()
-				}
-				return
+			if s.mode.get(s.cfg.Now()) != ModeEnforce {
+				continue
 			}
+			reason := "the host switched to enforce mode"
+			if !passthrough {
+				if d, _ := s.Decide(clientIP, host); d.Allowed {
+					continue
+				}
+				reason = "the host is no longer allowed"
+			}
+			ev.Warn().Str("decision", "blocked").Msg("sandbox egress stream closed: " + reason)
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			return
 		}
 	}
 }

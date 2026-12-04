@@ -107,7 +107,6 @@ func ApplyOrgSandboxNetworkSettings(ctx context.Context, orgs OrgSettingsReader,
 	if err != nil {
 		return fmt.Errorf("parse org settings for sandbox network: %w", err)
 	}
-	cfg.EgressHosts = append([]string(nil), settings.SandboxNetwork.EgressAllowedHosts...)
 	if !settings.SandboxNetwork.StaticEgressEnabled {
 		cfg.EgressMode = SandboxEgressModeDirect
 		return nil

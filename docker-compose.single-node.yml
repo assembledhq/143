@@ -91,6 +91,7 @@ services:
       SANDBOX_HEALTH_CHECK_IMAGE: ${SANDBOX_HEALTH_CHECK_IMAGE:-busybox:1.36.1}
       SANDBOX_RESOLV_CONF: ${SANDBOX_RESOLV_CONF:-/etc/143/sandbox-resolv.conf}
       SANDBOX_AUTH_SOCKET_DIR: ${SANDBOX_AUTH_SOCKET_DIR:-/var/run/143/sandbox-auth}
+      SANDBOX_EGRESS_ORG_HOSTS_FILE: /run/143/sandbox-egress/orgs/org-hosts.tsv
       UPLOAD_STORAGE_DIR: ${SINGLE_NODE_DATA_DIR:-/var/lib/143}/uploads
       SNAPSHOT_STORAGE_DIR: ${SINGLE_NODE_DATA_DIR:-/var/lib/143}/snapshots
       SESSION_FILES_CACHE_DIR: ${SINGLE_NODE_DATA_DIR:-/var/lib/143}/session-files-cache
@@ -118,6 +119,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOST_143_DIR:-/etc/143}:/etc/143:ro
       - ${SANDBOX_AUTH_SOCKET_DIR:-/var/run/143/sandbox-auth}:${SANDBOX_AUTH_SOCKET_DIR:-/var/run/143/sandbox-auth}
+      # The worker publishes each org's sandbox egress allowlist here for
+      # sandbox-egress-proxy (VIR-259).
+      - /run/143/sandbox-egress/orgs:/run/143/sandbox-egress/orgs
       - ${PREVIEW_DEPENDENCY_CACHE_LOCAL_DIR:-/var/cache/143/preview-dependency-cache}:${PREVIEW_DEPENDENCY_CACHE_LOCAL_DIR:-/var/cache/143/preview-dependency-cache}
       - ${SINGLE_NODE_DATA_DIR:-/var/lib/143}:${SINGLE_NODE_DATA_DIR:-/var/lib/143}
     networks:

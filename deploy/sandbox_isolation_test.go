@@ -1402,4 +1402,22 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Positive(t, earlyExit)
 	require.Less(t, earlyExit, capabilityIdx, "a deferred probe exits before rewriting the capability file")
 	require.Contains(t, script, `EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"`, "same mode file as sandbox-firewall.sh")
+	require.Contains(t, script, `PROBE_DEFERRED_MARKER="${STATIC_EGRESS_PROBE_DEFERRED_MARKER:-/run/143/static-egress-probe-deferred}"`)
+	require.Less(t, strings.Index(script, `touch "$PROBE_DEFERRED_MARKER"`), probeIdx, "deferring leaves a marker")
+	require.Less(t, strings.Index(script, `rm -f "$PROBE_DEFERRED_MARKER"`), capabilityIdx, "a probe that ran clears the marker before publishing the capability")
+
+	// deploy.sh re-runs reconciliation once the proxy is up, before the new
+	// worker starts, so the probe still gates the deploy.
+	deploy, err := os.ReadFile("scripts/deploy.sh")
+	require.NoError(t, err)
+	d := string(deploy)
+	recreate := strings.Index(d, "      recreate_worker_other_services\n")
+	rerun := strings.Index(d, "if [ -e /run/143/static-egress-probe-deferred ]; then")
+	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
+	require.Positive(t, recreate)
+	require.Positive(t, rerun)
+	require.Less(t, recreate, rerun, "the deferred probe re-runs after support services (the proxy) are recreated")
+	require.Less(t, rerun, rolling, "and before the worker rollout")
+	require.Contains(t, d[rerun:rolling], "sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox")
+	require.Contains(t, d[rerun:rolling], "exit 1", "a failing deferred probe stops the deploy")
 }
