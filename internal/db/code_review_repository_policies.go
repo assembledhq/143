@@ -213,10 +213,17 @@ func beginCodeReviewPolicyWriter(ctx context.Context, conn DBTX) (pgx.Tx, error)
 	if err != nil {
 		return nil, err
 	}
-	// A writer can encounter both the organization lock and a publication
-	// fence. Give each PostgreSQL lock a short budget within the HTTP write
-	// timeout. The setting ends with this transaction and is never used by
-	// review admission or the shared publication fence.
+	// Releasing a savepoint would keep SET LOCAL in the caller's transaction.
+	// Nested writes use the lock budget chosen by that transaction's owner.
+	_, transaction := conn.(pgx.Tx)
+	_, canBeginTopLevel := conn.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	})
+	if transaction && !canBeginTopLevel {
+		return tx, nil
+	}
+	// Bound each organization lock or publication fence wait within the HTTP
+	// request timeout. The setting ends with the writer's transaction.
 	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		defer func() { _ = tx.Rollback(ctx) }()
 		return nil, fmt.Errorf("bound code review policy writer lock wait: %w", err)
@@ -632,7 +639,7 @@ func saveRepositoryPolicyUpdates(ctx context.Context, tx pgx.Tx, orgID, baseID u
 
 func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 	ctx context.Context, orgID, repoID uuid.UUID, beforeVersion *int, limit int,
-) ([]models.CodeReviewPolicyRecord, error) {
+) ([]models.CodeReviewPolicyRecord, bool, error) {
 	if limit <= 0 {
 		limit = 25
 	}
@@ -646,7 +653,7 @@ func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 		ORDER BY p.version DESC
 		LIMIT $4`, orgID, repoID, beforeVersion, limit+1)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	result := make([]models.CodeReviewPolicyRecord, 0, limit+1)
@@ -654,13 +661,13 @@ func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 		var baseVersion int
 		record, err := scanCodeReviewPolicy(rows, &baseVersion)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		record.BaseOrgPolicyVersion = baseVersion
 		result = append(result, record)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	pageSize := min(len(result), limit)
 	baseIDs := make([]uuid.UUID, 0, pageSize)
@@ -671,7 +678,7 @@ func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 	}
 	bases, err := s.loadRepositoryPolicyHistoryBases(ctx, orgID, baseIDs)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for i := range pageSize {
 		var older models.CodeReviewPolicyRecord
@@ -684,15 +691,15 @@ func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 			var ok bool
 			older, ok = bases[*result[i].BaseOrgPolicyID]
 			if !ok {
-				return nil, fmt.Errorf("organization base for repository policy is missing")
+				return nil, false, fmt.Errorf("organization base for repository policy is missing")
 			}
 		}
 		result[i].ChangedKeys, err = repositoryPolicyChangedKeys(older.Config(), result[i].Config(), older.RepositoryOverrides, result[i].RepositoryOverrides)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return result[:pageSize], nil
+	return result[:pageSize], len(result) > pageSize, nil
 }
 
 // loadRepositoryPolicyHistoryBases shares one lookup for all rows following

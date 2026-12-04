@@ -308,8 +308,8 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 						"previous-output-key", nil, previousReviewID, previousReviewURL, tt.previousFinalBody, nil, &now, now.Add(-time.Minute),
 					)
 				}
-				mock.ExpectQuery("(?s)FROM code_review_session_metadata.*status = 'completed'.*decision IS NOT NULL").
-					WithArgs(pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID}).
+				mock.ExpectQuery("(?s)FROM code_review_session_metadata.*status = 'completed'.*decision IS NOT NULL.*status_message").
+					WithArgs(pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID, "historical_message": models.CodeReviewHistoricalPublicationMessage}).
 					WillReturnRows(previousRows)
 			}
 			if tt.lockedStatus == models.CodeReviewSessionStatusStale && !tt.lockedReplacement {

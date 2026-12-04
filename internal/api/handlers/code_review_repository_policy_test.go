@@ -64,12 +64,16 @@ func TestRepositoryPolicyRollout(t *testing.T) {
 	}
 }
 
-func TestRepositoryPolicyPatchRejectsInvalidRevisionAndDuplicateSets(t *testing.T) {
+func TestRepositoryPolicyPatchRejectsInvalidRevisionAndDuplicateMembers(t *testing.T) {
 	t.Parallel()
 	tests := []struct{ name, body, field string }{
 		{name: "both revisions required", body: `{"expected_revision":{"organization_version":0}}`, field: "expected_revision"},
 		{name: "duplicate operations rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":true,"enabled":false}}`, field: "enabled"},
 		{name: "repeated set objects rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":true},"set":{"review_instructions":"Keep this edit"}}`, field: "set"},
+		{name: "repeated inherit arrays rejected even with other set values", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":true},"inherit":["enabled"],"inherit":["review_instructions"]}`, field: "inherit"},
+		{name: "case-insensitive top-level duplicates rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"inherit":[],"INHERIT":["enabled"]}`, field: "inherit"},
+		{name: "nested revision duplicate rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0,"repository_version":1},"inherit":["enabled"]}`, field: "repository_version"},
+		{name: "null set remains invalid", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":null}`, field: "set"},
 		{name: "path supplies unique scope", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"repository_id":"hidden"}`, field: "body"},
 	}
 	for _, tt := range tests {

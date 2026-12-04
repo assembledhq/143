@@ -116,6 +116,7 @@ type SubmitReviewComment struct {
 }
 
 type SubmitReviewResult struct {
+	Dismissed               bool    `json:"-"` // Historical receipt only; never an active approval.
 	ProviderBody            string  `json:"-"` // Exact body of an existing review read from GitHub.
 	SummaryRestored         bool    `json:"-"`
 	SubmittedCommitSHA      string  `json:"submitted_commit_sha,omitempty"`
@@ -375,14 +376,11 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	knownPostedComments := make([]SubmitReviewPostedComment, 0)
 	dedupeKeysByMarker := make(map[string]string, len(req.Comments))
 	if len(req.Comments) > 0 {
-		existingByMarker := make(map[string]githubReviewCommentItem)
-		if submitReviewHasCommentDedupeKeys(req.Comments) {
-			existingComments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
-			if err != nil {
-				return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
-			}
-			existingByMarker = codeReviewCommentsByMarker(existingComments)
+		existingComments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, req.OutputKey)
+		if err != nil {
+			return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 		}
+		existingByMarker := codeReviewCommentsByMarker(existingComments)
 		comments := make([]map[string]any, 0, len(req.Comments))
 		for _, comment := range req.Comments {
 			if strings.TrimSpace(comment.Path) == "" || comment.Line <= 0 || strings.TrimSpace(comment.Body) == "" {
@@ -473,14 +471,26 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 }
 
 func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, reviewBody string) (SubmitReviewResult, error) {
-	if _, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID); err != nil {
+	current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
+	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 	}
-	comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
+	if req.Decision == SubmitReviewDecisionApproved && hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.OutputKey)) {
+		// An existing terminal marker makes this a retry. Check for dismissal
+		// before touching any of the published material.
+		approval, found, err := s.findExistingReview(ctx, token, owner, repo, req, req.OutputKey+":formal-approval", 0)
+		if err != nil {
+			return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
+		}
+		if found && approval.ID != req.ExistingReviewID && strings.EqualFold(approval.SubmittedCommitSHA, req.HeadSHA) && strings.EqualFold(approval.ReviewState, "DISMISSED") {
+			return SubmitReviewResult{}, errors.New("the existing formal approval was dismissed")
+		}
+	}
+	existingComments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
 	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(reviewPublicationRejection(err))
 	}
-	existingByMarker := codeReviewCommentsByMarker(comments)
+	existingByMarker := codeReviewCommentsByMarker(existingComments)
 	posted := make([]SubmitReviewPostedComment, 0, len(req.Comments))
 	for _, comment := range req.Comments {
 		if strings.TrimSpace(comment.Path) == "" || comment.Line <= 0 || strings.TrimSpace(comment.Body) == "" {
@@ -494,7 +504,7 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 		body := withCodeReviewFindingMarker(comment.Body, markerKey)
 		var existing githubReviewCommentItem
 		found := false
-		for _, outputKey := range []string{req.OutputKey, req.PreviousOutputKey, ""} {
+		for _, outputKey := range []string{"", req.OutputKey, req.PreviousOutputKey} {
 			candidateKey := codeReviewFindingMarkerKey(outputKey, comment.DedupeKey)
 			if strings.TrimSpace(candidateKey) == "" {
 				continue
@@ -693,15 +703,6 @@ func annotatePostedCommentsWithDedupeKeys(comments []SubmitReviewPostedComment, 
 			comments[idx].DedupeKey = key
 		}
 	}
-}
-
-func submitReviewHasCommentDedupeKeys(comments []SubmitReviewComment) bool {
-	for _, comment := range comments {
-		if strings.TrimSpace(comment.DedupeKey) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *GitHubSubmitter) listReviewComments(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int, reviewID int64) ([]SubmitReviewPostedComment, error) {
@@ -971,19 +972,87 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 	return SubmitReviewResult{}, false, nil
 }
 
-func (s *GitHubSubmitter) listPullRequestReviewComments(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int) ([]githubReviewCommentItem, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), pullNumber)
-	comments := make([]githubReviewCommentItem, 0)
-	for path != "" {
+func (s *GitHubSubmitter) findReviewCommentsByMarker(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, preferredOutput string, aliasOutputs ...string) ([]githubReviewCommentItem, error) {
+	wanted := make(map[string]string)
+	unresolved := make(map[string]bool)
+	aliases := make(map[string][]string)
+	var findingOrder []string
+	for _, comment := range req.Comments {
+		if strings.TrimSpace(comment.Path) == "" || comment.Line <= 0 || strings.TrimSpace(comment.Body) == "" {
+			continue
+		}
+		key := codeReviewFindingMarkerKey(preferredOutput, comment.DedupeKey)
+		if key == "" {
+			continue
+		}
+		preferred := codeReviewMarkerDigest(key)
+		if unresolved[preferred] {
+			continue
+		}
+		findingOrder = append(findingOrder, preferred)
+		unresolved[preferred], wanted[preferred] = true, preferred
+		for _, outputKey := range aliasOutputs {
+			alias := codeReviewMarkerDigest(codeReviewFindingMarkerKey(outputKey, comment.DedupeKey))
+			if _, duplicate := wanted[alias]; !duplicate {
+				wanted[alias] = preferred
+				aliases[preferred] = append(aliases[preferred], alias)
+			}
+		}
+	}
+	if len(unresolved) == 0 {
+		return nil, nil
+	}
+
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), req.PullNumber)
+	matches := make([]githubReviewCommentItem, 0, len(unresolved))
+	fallback := make(map[string][]githubReviewCommentItem)
+	for path != "" && len(unresolved) > 0 {
 		var page []githubReviewCommentItem
 		nextPath, err := s.getGitHubJSONPage(ctx, token, path, &page)
 		if err != nil {
 			return nil, fmt.Errorf("list GitHub pull request review comments: %w", err)
 		}
-		comments = append(comments, page...)
+		for _, comment := range page {
+			marker := extractCodeReviewFindingMarker(comment.Body)
+			preferred, requested := wanted[marker]
+			if !requested || !unresolved[preferred] || comment.ID <= 0 {
+				continue
+			}
+			if marker != preferred {
+				fallback[marker] = append(fallback[marker], comment)
+				continue
+			}
+			owned, err := s.ownsReviewAuthor(ctx, req.InstallationID, comment.User, comment.App)
+			if err != nil {
+				return nil, err
+			}
+			if owned {
+				matches = append(matches, comment)
+				delete(unresolved, preferred)
+			}
+		}
 		path = nextPath
 	}
-	return s.ownedReviewComments(ctx, installationID, comments)
+	// Only findings without their preferred marker can use a legacy alias.
+nextFinding:
+	for _, preferred := range findingOrder {
+		if !unresolved[preferred] {
+			continue
+		}
+		for _, alias := range aliases[preferred] {
+			for _, comment := range fallback[alias] {
+				owned, err := s.ownsReviewAuthor(ctx, req.InstallationID, comment.User, comment.App)
+				if err != nil {
+					return nil, err
+				}
+				if owned {
+					matches = append(matches, comment)
+					continue nextFinding
+				}
+			}
+		}
+	}
+	return matches, nil
 }
 
 func (s *GitHubSubmitter) updateReviewComment(ctx context.Context, token, owner, repo string, commentID int64, body string) error {
@@ -1695,15 +1764,9 @@ func codeReviewMarkerDigest(value string) string {
 }
 
 func codeReviewCommentsByMarker(comments []githubReviewCommentItem) map[string]githubReviewCommentItem {
-	out := make(map[string]githubReviewCommentItem)
+	out := make(map[string]githubReviewCommentItem, len(comments))
 	for _, comment := range comments {
-		marker := extractCodeReviewFindingMarker(comment.Body)
-		if marker == "" {
-			continue
-		}
-		if _, exists := out[marker]; !exists {
-			out[marker] = comment
-		}
+		out[extractCodeReviewFindingMarker(comment.Body)] = comment
 	}
 	return out
 }

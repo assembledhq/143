@@ -22,6 +22,8 @@ var errLegacySendUnstarted = errors.New("legacy review stopped before the provid
 var errLegacyPublicationRestored = errors.New("unconfirmed legacy approval summary restored")
 var errLegacyHistoricalPublicationRecorded = errors.New("historical legacy review receipt recorded")
 
+const legacyApprovalWithdrawnReason = "live review withdrew the staged approval"
+
 type legacyCodeReviewPublication struct {
 	Request                    codereviewsvc.SubmitReviewRequest
 	Completion                 db.CompleteCodeReviewParams
@@ -53,13 +55,17 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 	}
 	if staged := job.LegacyPublication; staged != nil {
 		if !staged.NoWriteAttempted {
-			result, found, err := reader.ReconcileAssessmentPublication(ctx, staged.Request)
+			result, found, err := reconcileLegacyPublicationReceipt(ctx, reader, staged.Request)
 			if err != nil {
 				return result, false, err
 			}
 			if found {
-				if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+				locked := db.NewCodeReviewStore(tx)
+				if err := locked.LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
 					return codereviewsvc.SubmitReviewResult{}, false, err
+				}
+				if result.Dismissed {
+					return result, false, finishDismissedLegacyPublication(ctx, locked, job, result)
 				}
 				return result, true, nil
 			}
@@ -73,6 +79,9 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 				return result, false, err
 			}
 			repaired, found, err := repairLegacyApprovalSummary(ctx, services, staged.Request)
+			if err == nil && found && repaired.Dismissed {
+				return repaired, false, finishDismissedLegacyPublication(ctx, db.NewCodeReviewStore(tx), job, repaired)
+			}
 			if err != nil || found {
 				return repaired, found, err
 			}
@@ -121,7 +130,7 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 	probe := request
 	probe.Decision = codereviewsvc.SubmitReviewDecisionCommentOnly
 	probe.HistoricalOutcome = true
-	probed, found, err := reader.ReconcileAssessmentPublication(ctx, probe)
+	probed, found, err := reconcileLegacyPublicationReceipt(ctx, reader, probe)
 	if errors.Is(err, codereviewsvc.ErrHistoricalRollingApprovalUnverified) {
 		return result, false, pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
 	}
@@ -246,7 +255,7 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		if !staged.NoWriteAttempted || metadata.GitHubReviewID != nil {
 			lookup := request
 			lookup.ExpectedReviewID = int64PtrValue(metadata.GitHubReviewID)
-			result, found, err = reader.ReconcileAssessmentPublication(lockCtx, lookup)
+			result, found, err = reconcileLegacyPublicationReceipt(lockCtx, reader, lookup)
 			if err != nil {
 				return err
 			}
@@ -278,6 +287,9 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		}
 		if result.ID <= 0 {
 			return pendingLegacyCodeReviewReceipt("legacy publication has no GitHub receipt identity")
+		}
+		if result.Dismissed {
+			return locked.CompleteHistoricalCodeReview(lockCtx, job.OrgID, job.SessionID, job.OutputKey, result.ID, result.URL, result.ProviderBody, "")
 		}
 		setCodeReviewCompletionReceipt(&completion, codeReviewSubmission{GitHubReviewID: &result.ID, GitHubReviewURL: &result.URL, FinalReviewBody: result.Body})
 		if _, err := locked.CompleteReview(lockCtx, job.OrgID, completion); err != nil {
@@ -316,6 +328,22 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 	reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
 	enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 	return nil
+}
+
+func reconcileLegacyPublicationReceipt(ctx context.Context, reader legacyCodeReviewReceiptReader, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	if historical, ok := reader.(interface {
+		ReconcileLegacyPublicationReceipt(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	}); ok {
+		return historical.ReconcileLegacyPublicationReceipt(ctx, request)
+	}
+	return reader.ReconcileAssessmentPublication(ctx, request)
+}
+
+func finishDismissedLegacyPublication(ctx context.Context, locked *db.CodeReviewStore, job runCodeReviewPayload, result codereviewsvc.SubmitReviewResult) error {
+	if err := locked.CompleteHistoricalCodeReview(ctx, job.OrgID, job.SessionID, job.OutputKey, result.ID, result.URL, result.ProviderBody, ""); err != nil {
+		return err
+	}
+	return errLegacyHistoricalPublicationRecorded
 }
 
 func repairLegacyApprovalSummary(ctx context.Context, services *Services, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
@@ -372,7 +400,7 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 		if err := locked.LockLegacyCodeReviewPublicationJob(lockCtx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
 			return err
 		}
-		receipt, found, err := reader.ReconcileAssessmentPublication(lockCtx, request)
+		receipt, found, err := reconcileLegacyPublicationReceipt(lockCtx, reader, request)
 		if errors.Is(err, codereviewsvc.ErrHistoricalRollingApprovalUnverified) {
 			return pendingLegacyCodeReviewReceipt("waiting for the formal approval of a historical rolling review")
 		}
@@ -395,14 +423,14 @@ func recoverHistoricalCodeReviewReceipt(ctx context.Context, stores *Stores, ser
 }
 
 func historicalRollingReceiptNeedsFormalProof(request codereviewsvc.SubmitReviewRequest, receipt codereviewsvc.SubmitReviewResult) bool {
-	return request.ExistingReviewID != 0 && codereviewsvc.HistoricalRollingReviewRequiresFormalApproval(receipt.ProviderBody) &&
+	return !receipt.Dismissed && request.ExistingReviewID != 0 && codereviewsvc.HistoricalRollingReviewRequiresFormalApproval(receipt.ProviderBody) &&
 		verifiedHistoricalApprovalCommit(request, receipt) == ""
 }
 
 // Rolling review state and commit can belong to the original summary. Only a
 // separate, verified formal receipt can prove approval on the requested head.
 func verifiedHistoricalApprovalCommit(request codereviewsvc.SubmitReviewRequest, receipt codereviewsvc.SubmitReviewResult) string {
-	if receipt.ID <= 0 || request.HeadSHA == "" || (request.ExpectedReviewID != 0 && receipt.ID != request.ExpectedReviewID) {
+	if receipt.Dismissed || receipt.ID <= 0 || request.HeadSHA == "" || (request.ExpectedReviewID != 0 && receipt.ID != request.ExpectedReviewID) {
 		return ""
 	}
 	if request.ExistingReviewID != 0 {

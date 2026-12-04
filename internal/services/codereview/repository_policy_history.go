@@ -17,7 +17,7 @@ import (
 
 type RepositoryPolicyStore interface {
 	GetRepositoryReviewPolicy(ctx context.Context, orgID, repoID uuid.UUID) (models.CodeReviewRepositoryPolicy, error)
-	ListRepositoryReviewPolicyVersions(ctx context.Context, orgID, repoID uuid.UUID, beforeVersion *int, limit int) ([]models.CodeReviewPolicyRecord, error)
+	ListRepositoryReviewPolicyVersions(ctx context.Context, orgID, repoID uuid.UUID, beforeVersion *int, limit int) ([]models.CodeReviewPolicyRecord, bool, error)
 	GetPolicyByID(ctx context.Context, orgID, policyID uuid.UUID) (models.CodeReviewPolicyRecord, error)
 }
 
@@ -126,13 +126,12 @@ func PreviewRepositoryPolicyRestore(ctx context.Context, store RepositoryPolicyS
 }
 
 func ListRepositoryPolicyHistory(ctx context.Context, store RepositoryPolicyStore, orgID, repoID uuid.UUID, beforeVersion *int, limit int) (models.ListResponse[models.CodeReviewPolicyRecord], error) {
-	records, err := store.ListRepositoryReviewPolicyVersions(ctx, orgID, repoID, beforeVersion, limit+1)
+	records, hasMore, err := store.ListRepositoryReviewPolicyVersions(ctx, orgID, repoID, beforeVersion, limit)
 	if err != nil {
 		return models.ListResponse[models.CodeReviewPolicyRecord]{}, err
 	}
 	cursor := ""
-	if len(records) > limit {
-		records = records[:limit]
+	if hasMore {
 		cursor = strconv.Itoa(records[len(records)-1].Version)
 	}
 	if len(records) == 0 {

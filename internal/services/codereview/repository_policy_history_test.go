@@ -3,6 +3,7 @@ package codereview
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/assembledhq/143/internal/db"
@@ -29,8 +30,8 @@ func (f repositoryPolicyHistoryFixture) GetPolicyByID(_ context.Context, _ uuid.
 	return record, nil
 }
 
-func (f repositoryPolicyHistoryFixture) ListRepositoryReviewPolicyVersions(context.Context, uuid.UUID, uuid.UUID, *int, int) ([]models.CodeReviewPolicyRecord, error) {
-	return nil, nil
+func (f repositoryPolicyHistoryFixture) ListRepositoryReviewPolicyVersions(context.Context, uuid.UUID, uuid.UUID, *int, int) ([]models.CodeReviewPolicyRecord, bool, error) {
+	return nil, false, nil
 }
 
 func TestRepositoryPolicyRestorePreviewReappliesChoicesToCurrentParent(t *testing.T) {
@@ -187,4 +188,48 @@ func TestRepositoryPolicySchedulingCapability(t *testing.T) {
 			require.NoError(t, err, "the scheduling change should remain valid under the current capability")
 		})
 	}
+}
+
+func TestRepositoryPolicyHistoryPostgresMaximumPage(t *testing.T) {
+	t.Parallel()
+	pool := newScheduledSessionPostgresPool(t)
+	ctx := t.Context()
+	org, integration, repo := uuid.New(), uuid.New(), uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO organizations(id,name) VALUES($1,'Policy history fixture')`, org)
+	require.NoError(t, err, "create an isolated organization")
+	_, err = pool.Exec(ctx, `INSERT INTO integrations(id,org_id,provider) VALUES($1,$2,'github')`, integration, org)
+	require.NoError(t, err, "create a synthetic integration")
+	_, err = pool.Exec(ctx, `INSERT INTO repositories(id,org_id,integration_id,github_id,full_name,clone_url,installation_id)
+		VALUES($1,$2,$3,123,'example/history','https://example.invalid/history.git',1)`, repo, org, integration)
+	require.NoError(t, err, "create a repository for history pagination")
+
+	store := db.NewCodeReviewStore(pool)
+	var revision models.CodeReviewRepositoryPolicyRevision
+	for version := 1; version <= 51; version++ {
+		state, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+			ExpectedRevision: revision,
+			Set:              map[string]json.RawMessage{"review_instructions": json.RawMessage(strconv.Quote(strconv.Itoa(version)))},
+		}, nil, nil)
+		require.NoError(t, err, "commit synthetic revision %d", version)
+		revision = state.Revision
+	}
+	first, err := ListRepositoryPolicyHistory(ctx, store, org, repo, nil, 50)
+	require.NoError(t, err, "load the largest permitted history page")
+	versions := make([]int, 0, 50)
+	expected := make([]int, 0, 50)
+	for i, record := range first.Data {
+		versions = append(versions, record.Version)
+		expected = append(expected, 51-i)
+	}
+	require.Len(t, first.Data, 50, "the first page must contain exactly fifty records")
+	require.Equal(t, expected, versions, "the first page should contain all newer records in descending order")
+	require.Equal(t, "2", first.Meta.NextCursor, "the cursor must reference the oldest returned revision")
+	require.Equal(t, []string{"review_instructions"}, first.Data[49].ChangedKeys, "the lookahead record must still provide the oldest returned revision's comparison baseline")
+	cursor, err := strconv.Atoi(first.Meta.NextCursor)
+	require.NoError(t, err, "parse the returned cursor")
+	second, err := ListRepositoryPolicyHistory(ctx, store, org, repo, &cursor, 50)
+	require.NoError(t, err, "load the remaining history past the cursor")
+	require.Len(t, second.Data, 1, "the last revision should appear on the second page")
+	require.Equal(t, 1, second.Data[0].Version, "continue exactly once into the remaining revision")
+	require.Empty(t, second.Meta.NextCursor, "the last page must omit the cursor")
 }

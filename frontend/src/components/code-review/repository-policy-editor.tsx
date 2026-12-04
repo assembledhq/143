@@ -180,7 +180,8 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   const blocked = dependencies.reduceCount || dependencies.reduceQuorum || dependencies.missingGuidance || invalidNumber || invalidReviewerCount || unavailableActivations.length > 0;
   const count = policy.overridden_keys?.length ?? 0;
   const change = (field: PolicyField, operation: Parameters<typeof updatePolicyDraft>[3]) => {
-    onDraftChange({ patch: updatePolicyDraft(policy, patch, field.key, operation) });
+    const next = updatePolicyDraft(policy, patch, field.key, operation);
+    onDraftChange(next ? { patch: next } : undefined);
   };
   const submit = (request: { patch: RepositoryPolicyDraft } | PreviewSelection) => {
     onDraftChange({ patch, pending: true });

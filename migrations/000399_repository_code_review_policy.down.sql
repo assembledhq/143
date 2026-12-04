@@ -1,6 +1,25 @@
 BEGIN;
-LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE;
-LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE;
+-- Live transactions reach these tables in different orders. Acquire the
+-- entire lock set without waiting, rolling back any partial set before retry.
+DO $acquire_review_policy_locks$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    LOOP
+        BEGIN
+            -- Dropping the foreign key needs ACCESS EXCLUSIVE on its parent.
+            LOCK TABLE repositories IN ACCESS EXCLUSIVE MODE NOWAIT;
+            LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE NOWAIT;
+            RETURN;
+        EXCEPTION WHEN lock_not_available THEN
+            IF clock_timestamp() >= deadline THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END
+$acquire_review_policy_locks$;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM code_review_policies WHERE repository_overrides IS NOT NULL) THEN
         RAISE EXCEPTION 'repository code review revisions are durable; roll back the application with the expanded schema';

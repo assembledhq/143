@@ -3,6 +3,10 @@ import { renderHook, act, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { notify as toast } from "@/lib/notify";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
+import { server } from "@/test/mocks/server";
+import { http, HttpResponse } from "msw";
+import { useOrgSettingsAutosave } from "./use-org-settings-autosave";
 import { useAutosave, __resetAutosaveQueuesForTests } from "./useAutosave";
 
 vi.mock("@/lib/notify", () => ({
@@ -102,6 +106,68 @@ describe("useAutosave", () => {
     await waitFor(() => expect(firstSave).toHaveBeenCalledTimes(2));
     expect(firstSave).toHaveBeenLastCalledWith({ settings: { value: "queued" } });
     otherClient.clear();
+  });
+
+  it("keeps a queued Runtime Settings change out of the new workspace after switching", async () => {
+    const writes: Array<{ org: string | null; data: unknown }> = [];
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    const otherClient = new QueryClient();
+    server.use(http.patch("/api/v1/settings", async ({ request }) => {
+      const org = request.headers.get("X-Active-Org-ID");
+      const data = await request.json();
+      writes.push({ org, data });
+      if (writes.length === 1) await delayed;
+      return HttpResponse.json({ data: { id: org, ...(data as object) } });
+    }));
+    const previous = getActiveOrgId();
+    setActiveOrgId("org-a");
+    try {
+      queryClient.setQueryData(["settings"], { data: { id: "org-a", settings: {} } });
+      otherClient.setQueryData(["settings"], { data: { id: "org-b", settings: {} } });
+      const first = renderHook(useOrgSettingsAutosave, { wrapper: makeWrapper(queryClient) });
+      const disable = { settings: { opencode_routing: { require_openrouter: false } } };
+      const enable = { settings: { opencode_routing: { require_openrouter: true } } };
+      const initial = { settings: { max_session_duration_seconds: 3600 } };
+      act(() => first.result.current.save(initial));
+      await waitFor(() => expect(writes).toEqual([{ org: "org-a", data: initial }]));
+      act(() => first.result.current.save(disable));
+      act(() => setActiveOrgId("org-b"));
+      first.unmount();
+      const second = renderHook(useOrgSettingsAutosave, { wrapper: makeWrapper(otherClient) });
+      act(() => second.result.current.save(enable));
+      await waitFor(() => expect(writes).toEqual([{ org: "org-a", data: initial }, { org: "org-b", data: enable }]));
+      await act(async () => release());
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Return to the original workspace")));
+      expect(writes).toEqual([{ org: "org-a", data: initial }, { org: "org-b", data: enable }]);
+    } finally {
+      release();
+      act(() => setActiveOrgId(previous));
+      otherClient.clear();
+    }
+  });
+
+  it.each(["debounce", "preparation"])("rechecks the original workspace after %s", async (delay) => {
+    const previous = getActiveOrgId();
+    setActiveOrgId("org-a");
+    let release!: () => void;
+    const preparation = new Promise<void>((resolve) => { release = resolve; });
+    if (delay === "preparation") vi.spyOn(queryClient, "cancelQueries").mockReturnValueOnce(preparation);
+    const send = vi.fn();
+    const failed = vi.fn();
+    try {
+      const editor = renderHook(() => useAutosave({ queryKey: ["settings", delay], mutationFn: send,
+        applyOptimistic, onError: failed, debounceMs: delay === "debounce" ? 200 : 0 }), { wrapper: makeWrapper(queryClient) });
+      const change = { settings: { value: "old workspace only" } };
+      act(() => editor.result.current.save(change));
+      act(() => setActiveOrgId("org-b"));
+      await act(async () => release());
+      await waitFor(() => expect(failed).toHaveBeenCalledWith(expect.objectContaining({ code: "AUTOSAVE_WORKSPACE_CHANGED" }), change));
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      release();
+      act(() => setActiveOrgId(previous));
+    }
   });
 
   it("debounces successive calls when debounceMs > 0", async () => {

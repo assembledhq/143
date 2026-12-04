@@ -97,6 +97,13 @@ func TestLegacyPartialApprovalRetiresAfterLiveDowngradePostgres(t *testing.T) {
 			metadata, err = f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "read the retired review")
 			require.Equal(t, models.CodeReviewSessionStatusStale, metadata.Status, "retire the attempt after restoring the previous summary")
+			if !tt.policyRevoked {
+				require.Equal(t, legacyApprovalWithdrawnReason, stringPtrValue(metadata.FailureReason), "persist a live approval downgrade distinctly from policy disablement")
+				status := codeReviewStatusCommentBody(metadata, nil, "", "", false)
+				require.Contains(t, status, "withdrew its approval summary after rechecking the pull request", "explain why the status changed")
+				require.Contains(t, status, "restored the previous GitHub review summary", "describe the corrective operation")
+				require.NotContains(t, status, "A replacement review was queued.", "do not imply another review will run")
+			}
 			require.Nil(t, metadata.GitHubReviewID, "a summary-only approval cannot become a publication receipt")
 			state, err := db.NewCodeReviewScheduleStore(pool).Get(ctx, f.job.OrgID, f.job.PullRequestID)
 			require.NoError(t, err, "read scheduler state after the correction")
