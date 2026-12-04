@@ -376,7 +376,7 @@ The repo never contains secret values. Agents never see them — the platform in
 
 `preview.network.mode` controls sandbox egress.
 
-- `"managed"` (default) — Only platform-approved destinations are reachable.
+- `"managed"` (default) — Only platform-approved destinations are reachable: the platform egress allowlist (model APIs, GitHub, package registries, integration APIs) plus hosts your org adds in sandbox network settings (`egress_allowed_hosts`). On workers in enforce mode, any other host is blocked; a preview app that calls a third-party API needs that API's hostname in the org list.
 - `""` — Same as `"managed"`.
 
 `preview.network.destinations` lists named managed destinations the preview may reach (e.g., a staging Postgres or a partner API). Admins configure what each name resolves to.

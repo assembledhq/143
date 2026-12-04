@@ -802,6 +802,9 @@ func (e *AgentEnv) ResolveForModelWithCredential(ctx context.Context, orgID uuid
 		} else if block, ok := e.lookupCredentialBlock(orgID, userID, models.ProviderAnthropic); ok {
 			setAuthBlockedEnv(merged, block)
 		}
+		// No telemetry, error reporting, auto-update or release-note fetches
+		// from sandboxes; their hosts aren't on the egress allowlist (VIR-259).
+		merged["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 	case models.AgentTypeCodex:
 		// Codex CLI authenticates via ~/.codex/auth.json (injected by
 		// InjectCodexAuth), NOT via the CODEX_API_KEY env var. The env var
@@ -842,6 +845,8 @@ func (e *AgentEnv) ResolveForModelWithCredential(ctx context.Context, orgID uuid
 		} else if block, ok := e.lookupCredentialBlock(orgID, userID, models.ProviderAmp); ok {
 			setAuthBlockedEnv(merged, block)
 		}
+		// Update downloads aren't on the egress allowlist (VIR-259).
+		merged["AMP_SKIP_UPDATE_CHECK"] = "1"
 	case models.AgentTypePi:
 		cfg, credential, authoritative, lookupErr := e.resolveProviderConfigWithCredential(ctx, orgID, userID, models.ProviderPi)
 		picked = credential
@@ -852,6 +857,9 @@ func (e *AgentEnv) ResolveForModelWithCredential(ctx context.Context, orgID uuid
 		} else if block, ok := e.lookupCredentialBlock(orgID, userID, models.ProviderPi); ok {
 			setAuthBlockedEnv(merged, block)
 		}
+		// No startup version checks or model catalog refreshes from pi.dev,
+		// which isn't on the egress allowlist (VIR-259).
+		merged["PI_OFFLINE"] = "1"
 	case models.AgentTypeOpenCode:
 		cfg, credential, authoritative, lookupErr := e.resolveOpenCodeProviderConfigWithCredential(ctx, orgID, userID, modelOverride)
 		picked = credential

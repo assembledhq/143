@@ -1,0 +1,352 @@
+package sandboxegress
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBaseAllowlistParses(t *testing.T) {
+	t.Parallel()
+	rules := BaseRules()
+	require.NotEmpty(t, rules)
+	a, err := NewAllowlist(rules)
+	require.NoError(t, err)
+	for _, host := range []string{"api.anthropic.com", "github.com", "registry.npmjs.org", "o123.ingest.sentry.io"} {
+		assert.True(t, a.Allows(host), host)
+	}
+	for _, host := range []string{"example.com", "evil.github.com.attacker.net", "pastebin.com"} {
+		assert.False(t, a.Allows(host), host)
+	}
+}
+
+func TestAllowlistMatching(t *testing.T) {
+	t.Parallel()
+	a, err := NewAllowlist([]string{"API.Example.com.", "*.cdn.example.net"})
+	require.NoError(t, err)
+	assert.True(t, a.Allows("api.example.com"))
+	assert.True(t, a.Allows("API.EXAMPLE.COM."))
+	assert.False(t, a.Allows("example.com"))
+	assert.False(t, a.Allows("xapi.example.com"))
+	assert.True(t, a.Allows("a.cdn.example.net"))
+	assert.True(t, a.Allows("a.b.cdn.example.net"))
+	assert.False(t, a.Allows("cdn.example.net"), "a wildcard doesn't match the apex")
+	assert.False(t, a.Allows("xcdn.example.net"))
+	assert.False(t, a.Allows(""))
+
+	b, err := a.With([]string{"other.org"})
+	require.NoError(t, err)
+	assert.True(t, b.Allows("other.org"))
+	assert.False(t, a.Allows("other.org"), "With must not change the receiver")
+}
+
+func TestNormalizeHostRuleRejects(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{
+		"", "*", "*.com", "10.0.0.1", "[::1]", "https://example.com", "example.com:443",
+		"example.com/path", "-bad.example.com", "a..b", "exa mple.com", strings.Repeat("a", 64) + ".com",
+	} {
+		_, err := NormalizeHostRule(bad)
+		assert.Error(t, err, bad)
+	}
+	got, err := NormalizeHostRule(" *.Example.COM ")
+	require.NoError(t, err)
+	assert.Equal(t, "*.example.com", got)
+}
+
+func TestIsPublicAddr(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"1.1.1.1", "140.82.112.3", "2606:4700::1111", "::ffff:8.8.8.8"} {
+		assert.True(t, IsPublicAddr(netip.MustParseAddr(s)), s)
+	}
+	for _, s := range []string{
+		"10.1.2.3", "172.30.0.5", "192.168.1.1", "169.254.169.254", "100.100.1.1", "127.0.0.1",
+		"0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1",
+		"64:ff9b::a00:1", "2002:a00:1::1", "198.18.0.1",
+	} {
+		assert.False(t, IsPublicAddr(netip.MustParseAddr(s)), s)
+	}
+	assert.False(t, IsPublicAddr(netip.Addr{}))
+}
+
+func TestReadTLSServerName(t *testing.T) {
+	t.Parallel()
+	client, server := net.Pipe()
+	defer server.Close()
+	go func() {
+		c := tls.Client(client, &tls.Config{ServerName: "api.github.com", InsecureSkipVerify: true}) //nolint:gosec // test client never completes a handshake
+		_ = c.Handshake()
+		_ = client.Close()
+	}()
+	name, prefix, err := ReadTLSServerName(server)
+	require.NoError(t, err)
+	assert.Equal(t, "api.github.com", name)
+	require.Greater(t, len(prefix), 5)
+	assert.Equal(t, byte(0x16), prefix[0], "the recorded bytes start with the TLS handshake record")
+}
+
+func TestReadTLSServerNameRejectsGarbage(t *testing.T) {
+	t.Parallel()
+	_, _, err := ReadTLSServerName(strings.NewReader("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+	assert.Error(t, err)
+}
+
+func TestReadHTTPHost(t *testing.T) {
+	t.Parallel()
+	raw := "GET /simple/ HTTP/1.1\r\nHost: pypi.org:80\r\nUser-Agent: t\r\n\r\nBODY"
+	host, prefix, err := ReadHTTPHost(strings.NewReader(raw))
+	require.NoError(t, err)
+	assert.Equal(t, "pypi.org", host)
+	assert.True(t, strings.HasPrefix(raw, string(prefix)), "recorded bytes are a prefix of the stream")
+	assert.Contains(t, string(prefix), "User-Agent: t\r\n\r\n")
+}
+
+func TestParseClientsAndARP(t *testing.T) {
+	t.Parallel()
+	clients := ParseClients(strings.NewReader(strings.Join([]string{
+		"172.30.0.10\tAA:BB:CC:DD:EE:01\torg-1\tabc123\tapi.stripe.com,*.example.org,not a host",
+		"bad line",
+		"172.30.0.11\taa:bb:cc:dd:ee:02\torg-2\tdef456\t",
+	}, "\n")))
+	require.Len(t, clients, 2)
+	c := clients[netip.MustParseAddr("172.30.0.10")]
+	assert.Equal(t, "aa:bb:cc:dd:ee:01", c.MAC)
+	assert.Equal(t, []string{"api.stripe.com", "*.example.org"}, c.ExtraHosts)
+	assert.Empty(t, clients[netip.MustParseAddr("172.30.0.11")].ExtraHosts)
+
+	arp := ParseARP(strings.NewReader(`IP address       HW type     Flags       HW address            Mask     Device
+172.30.0.10      0x1         0x2         aa:bb:cc:dd:ee:01     *        br-1
+172.30.0.12      0x1         0x0         00:00:00:00:00:00     *        br-1
+`))
+	assert.Equal(t, map[netip.Addr]string{netip.MustParseAddr("172.30.0.10"): "aa:bb:cc:dd:ee:01"}, arp)
+}
+
+func TestParseModeAndAllowlistFile(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, ModeEnforce, parseModeFile(strings.NewReader("# comment\n enforce \n")))
+	assert.Equal(t, DefaultMode, parseModeFile(strings.NewReader("bogus\n")))
+	assert.Equal(t, DefaultMode, parseModeFile(strings.NewReader("")))
+	_, err := ParseMode("block")
+	assert.Error(t, err)
+
+	rules, err := ParseAllowlistFile(strings.NewReader("a.example.com # why\n\n# c\n*.b.example.com\n"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a.example.com", "*.b.example.com"}, rules)
+	_, err = ParseAllowlistFile(strings.NewReader("10.0.0.1\n"))
+	assert.ErrorContains(t, err, "line 1")
+}
+
+func TestHostFromURL(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "api.example.com", HostFromURL("https://api.example.com:8443/v1"))
+	assert.Equal(t, "143.example.com", HostFromURL("143.example.com"))
+	assert.Equal(t, "", HostFromURL("http://10.0.0.1/"))
+	assert.Equal(t, "", HostFromURL(""))
+}
+
+// --- end-to-end through Server.handle ---
+
+type fakeResolver map[string][]netip.Addr
+
+func (f fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if a, ok := f[host]; ok {
+		return a, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+// fakeDialer records the requested address and connects to a local echo
+// upstream instead.
+type fakeDialer struct {
+	upstream string
+	dialed   chan netip.AddrPort
+	static   chan bool
+}
+
+func (d fakeDialer) DialUpstream(ctx context.Context, addr netip.AddrPort, static bool) (net.Conn, error) {
+	d.dialed <- addr
+	d.static <- static
+	var nd net.Dialer
+	return nd.DialContext(ctx, "tcp", d.upstream)
+}
+
+type testEnv struct {
+	srv      *Server
+	ln       net.Listener
+	listener Listener
+	dialer   fakeDialer
+	dir      string
+}
+
+func newTestEnv(t *testing.T, mode Mode, static bool) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(string(mode)+"\n"), 0o644))
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = upstream.Close() })
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				// Echo the first line back with a marker, then close.
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				_, _ = io.WriteString(c, "upstream:"+line)
+			}()
+		}
+	}()
+
+	base, err := NewAllowlist([]string{"allowed.example.com"})
+	require.NoError(t, err)
+	d := fakeDialer{upstream: upstream.Addr().String(), dialed: make(chan netip.AddrPort, 4), static: make(chan bool, 4)}
+	srv, err := NewServer(Config{
+		Base:        base,
+		ModeFile:    filepath.Join(dir, "mode"),
+		ClientsFile: filepath.Join(dir, "clients.tsv"),
+		ARPFile:     filepath.Join(dir, "arp"),
+		Dialer:      d,
+		Resolver: fakeResolver{
+			"allowed.example.com":  {netip.MustParseAddr("93.184.215.14")},
+			"org.example.com":      {netip.MustParseAddr("93.184.215.15")},
+			"other.example.com":    {netip.MustParseAddr("93.184.215.16")},
+			"internal.example.com": {netip.MustParseAddr("10.0.0.5")},
+		},
+		Logger: zerolog.Nop(),
+	})
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	l := Listener{
+		Addr:     netip.MustParseAddrPort(ln.Addr().String()),
+		Protocol: ProtocolHTTP,
+		Bridge:   "test",
+		Subnet:   netip.MustParsePrefix("127.0.0.0/8"),
+		Static:   static,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Serve(ctx, ln, l) }()
+	return &testEnv{srv: srv, ln: ln, listener: l, dialer: d, dir: dir}
+}
+
+// request sends an HTTP request for host and returns what came back.
+func (e *testEnv) request(t *testing.T, host string) string {
+	t.Helper()
+	c, err := net.Dial("tcp", e.ln.Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
+	require.NoError(t, err)
+	out, _ := io.ReadAll(c)
+	return string(out)
+}
+
+func TestServerEnforceAllowsOnlyAllowlistedHosts(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+
+	assert.Equal(t, "upstream:GET / HTTP/1.1\r\n", e.request(t, "allowed.example.com"))
+	assert.Equal(t, netip.MustParseAddrPort("93.184.215.14:80"), <-e.dialer.dialed, "dials the resolved public address on the HTTP port")
+	assert.False(t, <-e.dialer.static)
+
+	assert.Empty(t, e.request(t, "other.example.com"), "enforce mode closes disallowed connections")
+	assert.Empty(t, e.request(t, "internal.example.com"), "never dials non-public addresses")
+	assert.Len(t, e.dialer.dialed, 0)
+}
+
+func TestServerLogModePassesButStillRefusesPrivate(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeLog, true)
+	assert.NotEmpty(t, e.request(t, "other.example.com"), "log mode lets disallowed hosts through")
+	assert.Equal(t, netip.MustParseAddrPort("93.184.215.16:80"), <-e.dialer.dialed)
+	assert.True(t, <-e.dialer.static, "static-bridge clients dial through the tunnel")
+	assert.Empty(t, e.request(t, "internal.example.com"), "private destinations are refused in every mode")
+}
+
+func TestServerOrgHostsNeedMatchingMAC(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+	write := func(name, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(e.dir, name), []byte(body), 0o644))
+	}
+	write("clients.tsv", "127.0.0.1\taa:aa:aa:aa:aa:01\torg-1\tc1\torg.example.com\n")
+	arpHeader := "IP address HW type Flags HW address Mask Device\n"
+
+	// ARP says another endpoint holds the address now: base list only.
+	write("arp", arpHeader+"127.0.0.1 0x1 0x2 aa:aa:aa:aa:aa:99 * br\n")
+	decision, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
+	assert.False(t, decision.Allowed)
+
+	write("arp", arpHeader+"127.0.0.1 0x1 0x2 aa:aa:aa:aa:aa:01 * br\n")
+	// The clients cache re-reads at most once a second.
+	assert.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
+		return d.Allowed && d.Reason == "org_allowlist"
+	}, 3*time.Second, 100*time.Millisecond)
+	assert.Equal(t, "upstream:GET / HTTP/1.1\r\n", e.request(t, "org.example.com"))
+}
+
+func TestServerIgnoresClientsOutsideSubnet(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeLog, false)
+	e.listener.Subnet = netip.MustParsePrefix("172.30.0.0/24")
+	srv := e.srv
+	server, client := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		srv.handle(context.Background(), &addrConn{Conn: server, remote: "203.0.113.9:5555"}, e.listener)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection from outside the bridge subnet was not closed")
+	}
+}
+
+type addrConn struct {
+	net.Conn
+	remote string
+}
+
+func (a *addrConn) RemoteAddr() net.Addr {
+	ap := netip.MustParseAddrPort(a.remote)
+	return net.TCPAddrFromAddrPort(ap)
+}
+
+func TestParseKernelDrop(t *testing.T) {
+	t.Parallel()
+	rec := "4,1234,5678,-;143-sandbox-egress: IN=br-0f342824354d OUT=eth0 MAC=aa SRC=172.30.0.10 DST=8.8.4.4 LEN=60 TOS=0x00 PROTO=TCP SPT=40000 DPT=22 WINDOW=64240 SYN \n"
+	d, ok := ParseKernelDrop(KmsgMessage(rec))
+	require.True(t, ok)
+	assert.Equal(t, KernelDrop{In: "br-0f342824354d", Out: "eth0", Src: netip.MustParseAddr("172.30.0.10"), Dst: netip.MustParseAddr("8.8.4.4"), Proto: "TCP", DstPort: "22"}, d)
+
+	_, ok = ParseKernelDrop("6,1,2,-;some other kernel message SRC=1.2.3.4")
+	assert.False(t, ok)
+}
+
+func TestKernelLogPrefixMatchesFirewall(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../../deploy/scripts/sandbox-firewall.sh")
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `EGRESS_LOG_PREFIX="`+KernelLogPrefix+`"`)
+}

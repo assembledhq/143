@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -50,10 +51,14 @@ if [ "$1" = "inspect" ]; then
   if [ "${FAKE_DOCKER_INSPECT_FAIL:-}" = "1" ]; then exit 1; fi
   shift
   [ "$1" = "-f" ] || exit 2
-  shift 2
+  shift
   rc=0
+  fmt="$1"
+  shift
   for id in "$@"; do
-    if [ -f "$FAKE_DOCKER/containers/$id" ]; then
+    if [[ "$fmt" == *egress_hosts* ]] && [ -f "$FAKE_DOCKER/containers/$id" ]; then
+      cat "$FAKE_DOCKER/containers/$id.egress"
+    elif [ -f "$FAKE_DOCKER/containers/$id" ]; then
       cat "$FAKE_DOCKER/containers/$id"
     else
       echo "error: no such object: $id" >&2
@@ -87,8 +92,13 @@ set -euo pipefail
 ` + fakeNetfilterLib + `
 echo "iptables $*" >> "$FAKE_LOG"
 chains="$FAKE_NF/v4"
+if [ "$1" = "-t" ]; then
+  [ "$2" = filter ] || chains="$FAKE_NF/v4-$2"
+  shift 2
+fi
 mkdir -p "$chains"
-touch "$chains/FORWARD"
+# Built-in chains always exist.
+touch "$chains/FORWARD" "$chains/INPUT" "$chains/PREROUTING"
 case "$1" in
   -N) if [ -e "$chains/$2" ]; then exit 1; fi; : > "$chains/$2" ;;
   -F) [ -e "$chains/$2" ] || exit 1; : > "$chains/$2" ;;
@@ -153,7 +163,9 @@ while IFS= read -r line; do
       ;;
   esac
   case "$line" in
-    '*filter'|COMMIT|'') ;;
+    '*filter') chains="$FAKE_NF/v4"; mkdir -p "$chains" ;;
+    '*nat') chains="$FAKE_NF/v4-nat"; mkdir -p "$chains" ;;
+    COMMIT|'') ;;
     :*) chain="${line#:}"; chain="${chain%% *}"; : > "$chains/$chain" ;;
     "-A "*) rest="${line#-A }"; chain="${rest%% *}"; echo "${rest#* }" >> "$chains/$chain" ;;
     "-D "*) rest="${line#-D }"; chain="${rest%% *}"; nf_delete "$chains/$chain" "${rest#* }" ;;
@@ -179,6 +191,12 @@ for arg in "$@"; do
 done
 `
 
+// fakeSSScript prints listening sockets from FAKE_SS_LISTEN ("addr:port ...")
+// in the column layout of ss -Hltn.
+const fakeSSScript = `#!/usr/bin/env bash
+for a in ${FAKE_SS_LISTEN:-}; do echo "LISTEN 0 4096 $a 0.0.0.0:*"; done
+`
+
 const fakeLogOnlyScript = `#!/usr/bin/env bash
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
 `
@@ -197,6 +215,8 @@ type fakeContainer struct {
 	// the sandbox purpose; previewID is the infrastructure's preview id.
 	org, purpose, previewID       string
 	sandbox, legacySandbox, infra bool
+	// egressHosts is the com.assembledhq.143.egress_hosts label.
+	egressHosts string
 }
 
 func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
@@ -215,6 +235,7 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 			`echo "iptables-restore #$n"`, `echo "ip6tables-restore #$n"`,
 		).Replace(fakeIptablesRestoreScript),
 		"sysctl":               fakeSysctlScript,
+		"ss":                   fakeSSScript,
 		"modprobe":             fakeLogOnlyScript,
 		"netfilter-persistent": fakeLogOnlyScript,
 	} {
@@ -235,6 +256,8 @@ func newSandboxNetFixture(t *testing.T) *sandboxNetFixture {
 		"FIREWALL_LOCK_FILE="+filepath.Join(root, "sandbox-firewall.lock"),
 		"NETPOLICY_LOCK_FILE="+filepath.Join(root, "sandbox-netpolicy.lock"),
 		"SAVED_RULES_V4="+filepath.Join(root, "etc", "iptables", "rules.v4"),
+		"EGRESS_MODE_FILE="+filepath.Join(root, "etc", "143", "sandbox-egress", "mode"),
+		"EGRESS_CLIENTS_FILE="+filepath.Join(root, "run", "sandbox-egress", "clients.tsv"),
 	)
 	return f
 }
@@ -298,6 +321,8 @@ func (f *sandboxNetFixture) addContainer(c fakeContainer) {
 		label(sandboxOrg), label(sandboxOrgLegacy), label(c.purpose), label(""), label(infraOrg), label(c.previewID),
 	)
 	f.write(filepath.Join("docker", "containers", c.id), strings.Join(fields, "|")+"\n")
+	// What render_clients' docker inspect format prints.
+	f.write(filepath.Join("docker", "containers", c.id+".egress"), strings.Join([]string{c.id, label(sandboxOrg), label(sandboxOrgLegacy), label(c.egressHosts)}, "|")+"\n")
 }
 
 func (f *sandboxNetFixture) setChain(family, chain string, rules ...string) {
@@ -372,6 +397,7 @@ func expectedDockerUserRules(network, subnet, bridge, chain string) []string {
 	for _, dest := range []string{"169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		rules = append(rules, "-s "+subnet+" -d "+dest+" -m comment --comment "+tag+" -j DROP")
 	}
+	rules = append(rules, "-s "+subnet+" ! -o "+bridge+" -m comment --comment "+tag+" -j "+chain+"-E")
 	return rules
 }
 
@@ -878,8 +904,11 @@ func TestSandboxFirewallVerifyDetectsDrift(t *testing.T) {
 		}
 		restores, err := os.ReadDir(filepath.Join(f.root, "nf", "restores"))
 		require.NoError(t, err, "test should list restore payloads")
-		last, err := os.ReadFile(filepath.Join(f.root, "nf", "restores", fmt.Sprint(len(restores))))
-		require.NoError(t, err, "test should read the last restore payload")
+		// The filter transaction is the one before the final nat (proxy
+		// redirect) transaction.
+		last, err := os.ReadFile(filepath.Join(f.root, "nf", "restores", fmt.Sprint(len(restores)-1)))
+		require.NoError(t, err, "test should read the filter restore payload")
+		require.True(t, strings.HasPrefix(string(last), "*filter\n"), "payload %d should be the filter transaction", len(restores)-1)
 		require.Contains(t, string(last), "-D FORWARD -j DOCKER-USER\n-I FORWARD 1 -j DOCKER-USER\n", "the hook move should be part of the isolation transaction")
 		require.Equal(t, []string{"-j DOCKER-USER", "-j ts-forward"}, f.chain("v4", "FORWARD"), "DOCKER-USER should run first; other chains keep their relative order after it")
 		out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
@@ -1051,6 +1080,7 @@ func TestSandboxNetpolicyLabelKeysMatchGo(t *testing.T) {
 		{"LABEL_INFRA_PREVIEW", "docker_preview_cleanup.go", `infrastructurePreviewLabel = "com.143.preview.preview-id"`, previewCleanup},
 		{"LABEL_SANDBOX_ORG", "docker.go", `SandboxLabelOrgID = "com.assembledhq.143.org_id"`, sandboxProvider},
 		{"LABEL_SANDBOX_ORG_LEGACY", "docker.go", `sandboxLabelLegacyOrgID = "143.org_id"`, sandboxProvider},
+		{"LABEL_EGRESS_HOSTS", "docker.go", `SandboxLabelEgressHosts = "com.assembledhq.143.egress_hosts"`, sandboxProvider},
 		{"LABEL_SANDBOX_PURPOSE", "docker.go", `SandboxLabelPurpose = "com.assembledhq.143.purpose"`, sandboxProvider},
 		{"LABEL_SANDBOX_PURPOSE_LEGACY", "docker.go", `sandboxLabelLegacyPurpose = "143.purpose"`, sandboxProvider},
 	} {
@@ -1130,4 +1160,226 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 	info, err := os.Stat("scripts/sandbox-netpolicy.sh")
 	require.NoError(t, err, "sandbox-netpolicy.sh should exist")
 	require.NotZero(t, info.Mode()&0o111, "sandbox-netpolicy.sh should be executable in git")
+}
+
+// expectedEgressChains returns the egress (-E), host input (-I) and redirect
+// (-N) chains sandbox-firewall.sh installs for a /24 bridge in mode, with the
+// proxy redirect on or off.
+func expectedEgressChains(network, subnetPrefix, mode string, redirect bool) (egress, input, nat []string) {
+	tag := "143-sandbox-egress-" + network
+	dns, gw := subnetPrefix+".2", subnetPrefix+".1"
+	logRule := "-m limit --limit 6/min --limit-burst 20 -m comment --comment " + tag + ` -j LOG --log-prefix "143-sandbox-egress: "`
+	if mode != "off" {
+		egress = []string{
+			"-s " + dns + "/32 -p udp -m udp --dport 53 -m comment --comment " + tag + " -j RETURN",
+			"-s " + dns + "/32 -p tcp -m tcp --dport 53 -m comment --comment " + tag + " -j RETURN",
+			logRule,
+		}
+		input = []string{
+			"-d " + gw + "/32 -p tcp -m tcp --dport 3130 -m comment --comment " + tag + " -j ACCEPT",
+			"-d " + gw + "/32 -p tcp -m tcp --dport 3129 -m comment --comment " + tag + " -j ACCEPT",
+			"-p icmp -m comment --comment " + tag + " -j ACCEPT",
+			"-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
+			logRule,
+		}
+		if mode == "enforce" {
+			egress = append(egress, "-m comment --comment "+tag+" -j DROP")
+			input = append(input, "-m comment --comment "+tag+" -j DROP")
+		}
+	}
+	if redirect {
+		nat = []string{"-s " + dns + "/32 -m comment --comment " + tag + " -j RETURN"}
+		for _, dest := range []string{"169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+			nat = append(nat, "-d "+dest+" -m comment --comment "+tag+" -j RETURN")
+		}
+		nat = append(nat,
+			"-p tcp -m tcp --dport 443 -m comment --comment "+tag+" -j REDIRECT --to-ports 3130",
+			"-p tcp -m tcp --dport 80 -m comment --comment "+tag+" -j REDIRECT --to-ports 3129",
+		)
+	}
+	return egress, input, nat
+}
+
+// TestSandboxFirewallEgressModes checks the internet egress policy (VIR-259)
+// in each host mode: the chains, their hooks, when the proxy redirect is
+// installed, and what --verify accepts.
+func TestSandboxFirewallEgressModes(t *testing.T) {
+	t.Parallel()
+	const proxyUp = "172.30.0.1:3130 172.30.0.1:3129"
+	for _, tc := range []struct {
+		name, mode   string
+		modeFile     bool
+		listen       string
+		wantRedirect bool
+	}{
+		{name: "missing mode file defaults to log, proxy down", modeFile: false, mode: "log", wantRedirect: false},
+		{name: "log with proxy listening", modeFile: true, mode: "log", listen: proxyUp, wantRedirect: true},
+		{name: "log with proxy on all addresses", modeFile: true, mode: "log", listen: "0.0.0.0:3130 *:3129", wantRedirect: true},
+		{name: "enforce redirects even without the proxy", modeFile: true, mode: "enforce", wantRedirect: true},
+		{name: "enforce with proxy", modeFile: true, mode: "enforce", listen: proxyUp, wantRedirect: true},
+		{name: "off", modeFile: true, mode: "off", listen: proxyUp, wantRedirect: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newSandboxNetFixture(t)
+			f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"dns": "172.30.0.2"})
+			f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+			if tc.modeFile {
+				f.write(filepath.Join("etc", "143", "sandbox-egress", "mode"), "# managed by hand\n"+tc.mode+"\n")
+			}
+			env := []string{"FAKE_SS_LISTEN=" + tc.listen}
+			out, err := f.run("sandbox-firewall.sh", env, sandboxNet)
+			require.NoError(t, err, "firewall should apply: %s", out)
+			out, err = f.run("sandbox-firewall.sh", env, sandboxNet)
+			require.NoError(t, err, "a rerun should be idempotent: %s", out)
+
+			chain := sandboxChainBase(t, sandboxNet)
+			tag := "143-sandbox-egress-" + sandboxNet
+			egress, input, nat := expectedEgressChains(sandboxNet, "172.30.0", tc.mode, tc.wantRedirect)
+			require.Equal(t, egress, f.chain("v4", chain+"-E"), "egress chain")
+			require.Equal(t, input, f.chain("v4", chain+"-I"), "host input chain")
+			require.Equal(t, nat, f.chain("v4-nat", chain+"-N"), "proxy redirect chain")
+			require.Equal(t, []string{"-i br-aaaaaaaaaaaa -m comment --comment " + tag + " -j " + chain + "-I"}, f.chain("v4", "INPUT"), "INPUT hook, once")
+			require.Equal(t, []string{"-i br-aaaaaaaaaaaa -m comment --comment " + tag + " -j " + chain + "-N"}, f.chain("v4-nat", "PREROUTING"), "nat PREROUTING hook, once")
+			require.Equal(t, expectedDockerUserRules(sandboxNet, "172.30.0.0/24", "br-aaaaaaaaaaaa", chain), f.chain("v4", "DOCKER-USER"), "DOCKER-USER ends with the egress chain jump")
+
+			out, err = f.run("sandbox-firewall.sh", env, "--verify", sandboxNet)
+			if tc.mode == "enforce" && tc.listen == "" {
+				require.Error(t, err, "enforce mode without a listening proxy must not verify")
+				require.Contains(t, out, "egress proxy is not listening")
+			} else {
+				require.NoError(t, err, "applied rules should verify: %s", out)
+			}
+		})
+	}
+}
+
+// TestSandboxFirewallEgressRedirectFollowsProxy covers the first rollout: the
+// firewall runs (log mode) before the proxy container exists, so no redirect
+// is installed; once the proxy listens, --verify reports the missing redirect
+// and a re-apply (what the watcher's repair does) installs it. If the proxy
+// goes away again, log mode drops the redirect rather than breaking egress.
+func TestSandboxFirewallEgressRedirectFollowsProxy(t *testing.T) {
+	t.Parallel()
+	f := newSandboxNetFixture(t)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"dns": "172.30.0.2"})
+	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+	chain := sandboxChainBase(t, sandboxNet)
+	up := []string{"FAKE_SS_LISTEN=172.30.0.1:3130 172.30.0.1:3129"}
+
+	out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+	require.NoError(t, err, out)
+	require.Empty(t, f.chain("v4-nat", chain+"-N"), "no redirect while the proxy is down")
+
+	out, err = f.run("sandbox-firewall.sh", up, "--verify", sandboxNet)
+	require.Error(t, err, "a listening proxy without the redirect must not verify")
+	require.Contains(t, out, "proxy redirect chain")
+
+	out, err = f.run("sandbox-firewall.sh", up, sandboxNet)
+	require.NoError(t, err, out)
+	_, _, nat := expectedEgressChains(sandboxNet, "172.30.0", "log", true)
+	require.Equal(t, nat, f.chain("v4-nat", chain+"-N"))
+	out, err = f.run("sandbox-firewall.sh", up, "--verify", sandboxNet)
+	require.NoError(t, err, out)
+
+	out, err = f.run("sandbox-firewall.sh", nil, "--verify", sandboxNet)
+	require.Error(t, err, "a redirect to a stopped proxy must not verify in log mode: %s", out)
+	out, err = f.run("sandbox-firewall.sh", nil, sandboxNet)
+	require.NoError(t, err, out)
+	require.Empty(t, f.chain("v4-nat", chain+"-N"), "log mode removes the redirect when the proxy stops")
+}
+
+// TestSandboxFirewallBootModeKeepsEgressPolicy: at boot, before Docker (and
+// so the proxy container) runs, enforce mode still redirects (fail closed)
+// and log mode doesn't.
+func TestSandboxFirewallBootModeKeepsEgressPolicy(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"log", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			f := newSandboxNetFixture(t)
+			f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"dns": "172.30.0.2"})
+			f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+			f.write(filepath.Join("etc", "143", "sandbox-egress", "mode"), mode+"\n")
+			out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+			require.NoError(t, err, out)
+			require.NoError(t, os.RemoveAll(filepath.Join(f.root, "nf")), "simulate a reboot that restored nothing")
+			out, err = f.run("sandbox-firewall.sh", []string{"FAKE_DOCKER=/nonexistent"}, "--boot", sandboxNet)
+			require.NoError(t, err, "boot mode should apply: %s", out)
+			chain := sandboxChainBase(t, sandboxNet)
+			egress, input, nat := expectedEgressChains(sandboxNet, "172.30.0", mode, mode == "enforce")
+			require.Equal(t, egress, f.chain("v4", chain+"-E"))
+			require.Equal(t, input, f.chain("v4", chain+"-I"))
+			require.Equal(t, nat, f.chain("v4-nat", chain+"-N"))
+		})
+	}
+}
+
+// TestSandboxEgressProxyPortsAgree keeps the firewall's redirect ports and the
+// proxy's listen ports the same.
+func TestSandboxEgressProxyPortsAgree(t *testing.T) {
+	t.Parallel()
+	firewall, err := os.ReadFile("scripts/sandbox-firewall.sh")
+	require.NoError(t, err)
+	proxy, err := os.ReadFile("../cmd/sandbox-egress-proxy/main.go")
+	require.NoError(t, err)
+	require.Contains(t, string(firewall), "EGRESS_PROXY_TLS_PORT=3130\n")
+	require.Contains(t, string(firewall), "EGRESS_PROXY_HTTP_PORT=3129\n")
+	require.Contains(t, string(proxy), "defaultTLSPort  = 3130")
+	require.Contains(t, string(proxy), "defaultHTTPPort = 3129")
+	compose, err := os.ReadFile("../docker-compose.worker.yml")
+	require.NoError(t, err)
+	require.Contains(t, string(compose), `SANDBOX_EGRESS_BRIDGES: "143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static"`, "the proxy serves both pinned bridges; the static one dials through the tunnel")
+}
+
+// TestSandboxNetpolicyWritesEgressClients checks the proxy's client table:
+// every container on the bridges with its MAC, org and extra hosts, written
+// on each check.
+func TestSandboxNetpolicyWritesEgressClients(t *testing.T) {
+	t.Parallel()
+	f := newSandboxNetFixture(t)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{
+		"dns": "172.30.0.2", "sbxA": "172.30.0.10", "sbxB": "172.30.0.12",
+	})
+	f.addNetwork(staticEgressNet, "172.31.0.0/24", staticNetID, map[string]string{"sbxS": "172.31.0.10"})
+	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+	f.addContainer(fakeContainer{id: "sbxA", name: "sbx-a", sandbox: true, sandboxSession: "s-a", org: "org-1", egressHosts: "api.stripe.com,*.example.org"})
+	f.addContainer(fakeContainer{id: "sbxB", name: "sbx-b", legacySandbox: true, sandboxSession: "s-b", org: "org-2", egressHosts: "bad host;rm -rf"})
+	f.addContainer(fakeContainer{id: "sbxS", name: "sbx-s", sandbox: true, sandboxSession: "s-s", org: "org-3"})
+
+	out, err := f.run("sandbox-netpolicy.sh", nil, "clients")
+	require.NoError(t, err, out)
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	sort.Strings(lines)
+	require.Equal(t, []string{
+		"172.30.0.10\t" + macFor("172.30.0.10") + "\torg-1\tsbxA\tapi.stripe.com,*.example.org",
+		"172.30.0.12\t" + macFor("172.30.0.12") + "\torg-2\tsbxB\tbadhostrm-rf",
+		"172.30.0.2\t" + macFor("172.30.0.2") + "\t\tdns\t",
+		"172.31.0.10\t" + macFor("172.31.0.10") + "\torg-3\tsbxS\t",
+	}, lines, "one line per container; label text is reduced to hostname characters (the proxy validates each host)")
+
+	for _, n := range []string{sandboxNet, staticEgressNet} {
+		out, err = f.run("sandbox-firewall.sh", nil, n)
+		require.NoError(t, err, out)
+	}
+	out, err = f.run("sandbox-netpolicy.sh", []string{"FIREWALL_SCRIPT=" + mustAbs(t, "scripts/sandbox-firewall.sh")}, "check")
+	require.NoError(t, err, out)
+	written, err := os.ReadFile(filepath.Join(f.root, "run", "sandbox-egress", "clients.tsv"))
+	require.NoError(t, err, "check should write the client table")
+	require.Contains(t, string(written), "\torg-1\tsbxA\tapi.stripe.com,*.example.org\n")
+
+	// Docker unreadable: keep the previous table.
+	// The check itself fails (the allow-list can't be read either); only the
+	// table matters here.
+	_, _ = f.run("sandbox-netpolicy.sh", []string{"FAKE_DOCKER_INSPECT_FAIL=1", "FIREWALL_SCRIPT=" + mustAbs(t, "scripts/sandbox-firewall.sh")}, "check")
+	again, err := os.ReadFile(filepath.Join(f.root, "run", "sandbox-egress", "clients.tsv"))
+	require.NoError(t, err)
+	require.Equal(t, string(written), string(again), "an unreadable Docker leaves the client table unchanged")
+}
+
+func mustAbs(t *testing.T, rel string) string {
+	t.Helper()
+	abs, err := filepath.Abs(rel)
+	require.NoError(t, err)
+	return abs
 }

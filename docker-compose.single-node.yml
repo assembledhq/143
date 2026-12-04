@@ -274,6 +274,40 @@ services:
           memory: 64M
           cpus: "0.2"
 
+  # Sandbox egress proxy (VIR-259). sandbox-firewall.sh redirects sandbox TCP
+  # 443 and 80 to it; it lets through only hostnames on the allowlist
+  # (internal/sandboxegress) and logs the rest. Host network: it listens on
+  # the bridge gateways, sees each sandbox's own address, and marks
+  # static-egress connections so they leave through the static IP. Changing
+  # this block is a support-service change (maintenance deploy); a new image
+  # is picked up only when the service is recreated.
+  sandbox-egress-proxy:
+    image: ${IMAGE_REGISTRY:-ghcr.io/assembledhq}/143-server:${IMAGE_TAG:-latest}
+    entrypoint: ["/bin/sandbox-egress-proxy"]
+    network_mode: host
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      # SO_MARK on static-egress upstream sockets.
+      - NET_ADMIN
+      # Read firewall drop lines from /dev/kmsg (dmesg_restrict).
+      - SYSLOG
+    devices:
+      - /dev/kmsg:/dev/kmsg:r
+    read_only: true
+    environment:
+      SANDBOX_EGRESS_BRIDGES: "143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static"
+    volumes:
+      - /etc/143/sandbox-egress:/etc/143/sandbox-egress:ro
+      - /run/143/sandbox-egress:/run/143/sandbox-egress:ro
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
+
 volumes:
   caddy_data:
   pgdata:

@@ -1016,7 +1016,8 @@ func TestAgentEnvResolveAppliesAgentModelDefaults(t *testing.T) {
 			name:      "claude code",
 			agentType: models.AgentTypeClaudeCode,
 			expected: map[string]string{
-				"ANTHROPIC_MODEL": models.DefaultClaudeCodeModel,
+				"ANTHROPIC_MODEL":                          models.DefaultClaudeCodeModel,
+				"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 			},
 		},
 	}

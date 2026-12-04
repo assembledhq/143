@@ -493,6 +493,7 @@ type SandboxConfig struct {
 	NetworkName    string            // optional Docker network override for this sandbox
 	ResolvConfPath string            // optional host resolv.conf override for this sandbox
 	EgressMode     string            // "direct" or "static"; persisted in sandbox metadata
+	EgressHosts    []string          // org-allowed egress hosts beyond the platform allowlist (VIR-259)
 	WorkDir        string            // path to the repo checkout inside the sandbox (e.g. /home/sandbox/<repo>)
 	HomeDir        string            // sandbox user's home dir (e.g. /home/sandbox); HOME env var points here
 	Env            map[string]string // environment variables injected into the container (e.g. API keys)

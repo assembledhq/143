@@ -1,0 +1,209 @@
+// Command sandbox-egress-proxy enforces the hostname allowlist for agent
+// sandbox egress (VIR-259). It runs on each worker in the host network
+// namespace; sandbox-firewall.sh redirects sandbox TCP 443 and 80 to it.
+// See internal/sandboxegress for the policy.
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/assembledhq/143/internal/sandboxegress"
+	"github.com/rs/zerolog"
+)
+
+// Ports the firewall redirects to. Keep in sync with
+// deploy/scripts/sandbox-firewall.sh (EGRESS_PROXY_TLS_PORT /
+// EGRESS_PROXY_HTTP_PORT); TestSandboxEgressProxyPortsAgree enforces it.
+const (
+	defaultTLSPort  = 3130
+	defaultHTTPPort = 3129
+)
+
+func main() {
+	logger := zerolog.New(os.Stdout).With().Timestamp().Logger()
+	if lvl, err := zerolog.ParseLevel(envOr("SANDBOX_EGRESS_LOG_LEVEL", "info")); err == nil {
+		logger = logger.Level(lvl)
+	}
+	if err := run(logger); err != nil {
+		logger.Error().Err(err).Msg("sandbox egress proxy stopped")
+		os.Exit(1)
+	}
+}
+
+func run(logger zerolog.Logger) error {
+	cfg, err := configFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	cfg.Logger = logger
+	cfg.Dialer = sandboxegress.HostDialer{
+		StaticMark:      cfg.staticMark,
+		StaticInterface: cfg.staticInterface,
+	}
+	cfg.Resolver = net.DefaultResolver
+	cfg.OriginalDst = sandboxegress.OriginalDst
+	srv, err := sandboxegress.NewServer(cfg.Config)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(cfg.Listeners))
+	for _, l := range cfg.Listeners {
+		ln, err := sandboxegress.ListenFreebind(ctx, l.Addr)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", l.Addr, err)
+		}
+		logger.Info().Str("addr", l.Addr.String()).Str("bridge", l.Bridge).Str("protocol", string(l.Protocol)).Bool("static", l.Static).Msg("sandbox egress proxy listening")
+		wg.Go(func() {
+			if err := srv.Serve(ctx, ln, l); err != nil {
+				errs <- fmt.Errorf("serve %s: %w", l.Addr, err)
+				stop()
+			}
+		})
+	}
+	// Firewall drops of non-HTTP(S) traffic are only in the kernel log, which
+	// Vector doesn't ship; re-log them here with the sandbox's identity. If
+	// the kernel log isn't readable (no CAP_SYSLOG or /dev/kmsg), the proxy
+	// keeps running and says so.
+	kmsg := envOr("SANDBOX_EGRESS_KMSG", "/dev/kmsg")
+	wg.Go(func() {
+		if err := sandboxegress.FollowKernelDrops(ctx, kmsg, srv.LogKernelDrop); err != nil {
+			logger.Warn().Err(err).Str("path", kmsg).Msg("sandbox egress proxy can't read firewall drops from the kernel log; they won't be logged")
+		}
+	})
+	logger.Info().Int("base_rules", cfg.Base.Len()).Msg("sandbox egress proxy started")
+	wg.Wait()
+	select {
+	case err := <-errs:
+		return err
+	default:
+		return nil
+	}
+}
+
+type proxyConfig struct {
+	sandboxegress.Config
+	staticMark      int
+	staticInterface string
+}
+
+// configFromEnv builds the proxy configuration.
+//
+//	SANDBOX_EGRESS_BRIDGES      name=subnet[:static],... (required), e.g.
+//	                            143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static
+//	SANDBOX_EGRESS_MODE_FILE    default /etc/143/sandbox-egress/mode
+//	SANDBOX_EGRESS_ALLOWLIST_FILE  operator additions, default /etc/143/sandbox-egress/allowlist
+//	SANDBOX_EGRESS_CLIENTS_FILE default /run/143/sandbox-egress/clients.tsv
+//	SANDBOX_EGRESS_EXTRA_URLS   space/comma separated URLs whose hosts every
+//	                            sandbox may reach (e.g. the 143 API BASE_URL)
+//	STATIC_EGRESS_FWMARK        default 0x143
+//	STATIC_EGRESS_WG_INTERFACE  default wg-egress
+func configFromEnv(getenv func(string) string) (proxyConfig, error) {
+	var cfg proxyConfig
+	bridges := strings.TrimSpace(getenv("SANDBOX_EGRESS_BRIDGES"))
+	if bridges == "" {
+		return cfg, fmt.Errorf("SANDBOX_EGRESS_BRIDGES is required")
+	}
+	tlsPort, err := portEnv(getenv, "SANDBOX_EGRESS_TLS_PORT", defaultTLSPort)
+	if err != nil {
+		return cfg, err
+	}
+	httpPort, err := portEnv(getenv, "SANDBOX_EGRESS_HTTP_PORT", defaultHTTPPort)
+	if err != nil {
+		return cfg, err
+	}
+	for entry := range strings.SplitSeq(bridges, ",") {
+		name, spec, ok := strings.Cut(strings.TrimSpace(entry), "=")
+		if !ok || name == "" {
+			return cfg, fmt.Errorf("SANDBOX_EGRESS_BRIDGES entry %q: want name=subnet[:static]", entry)
+		}
+		subnetText, flag, _ := strings.Cut(spec, ":")
+		subnet, err := netip.ParsePrefix(subnetText)
+		if err != nil || !subnet.Addr().Is4() || subnet.Bits() > 30 {
+			return cfg, fmt.Errorf("SANDBOX_EGRESS_BRIDGES entry %q: invalid IPv4 subnet", entry)
+		}
+		subnet = subnet.Masked()
+		if flag != "" && flag != "static" {
+			return cfg, fmt.Errorf("SANDBOX_EGRESS_BRIDGES entry %q: unknown flag %q", entry, flag)
+		}
+		gateway := subnet.Addr().Next() // Docker gives the bridge the first host address
+		for _, p := range []struct {
+			port  int
+			proto sandboxegress.Protocol
+		}{{tlsPort, sandboxegress.ProtocolTLS}, {httpPort, sandboxegress.ProtocolHTTP}} {
+			cfg.Listeners = append(cfg.Listeners, sandboxegress.Listener{
+				Addr:     netip.AddrPortFrom(gateway, uint16(p.port)),
+				Protocol: p.proto,
+				Bridge:   name,
+				Subnet:   subnet,
+				Static:   flag == "static",
+			})
+		}
+	}
+
+	rules := sandboxegress.BaseRules()
+	allowlistFile := envOr2(getenv, "SANDBOX_EGRESS_ALLOWLIST_FILE", "/etc/143/sandbox-egress/allowlist")
+	if f, err := os.Open(allowlistFile); err == nil {
+		extra, parseErr := sandboxegress.ParseAllowlistFile(f)
+		_ = f.Close()
+		if parseErr != nil {
+			return cfg, fmt.Errorf("%s: %w", allowlistFile, parseErr)
+		}
+		rules = append(rules, extra...)
+	} else if !os.IsNotExist(err) {
+		return cfg, fmt.Errorf("%s: %w", allowlistFile, err)
+	}
+	for _, u := range strings.FieldsFunc(getenv("SANDBOX_EGRESS_EXTRA_URLS"), func(r rune) bool { return r == ',' || r == ' ' }) {
+		if h := sandboxegress.HostFromURL(u); h != "" {
+			rules = append(rules, h)
+		}
+	}
+	cfg.Base, err = sandboxegress.NewAllowlist(rules)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ModeFile = envOr2(getenv, "SANDBOX_EGRESS_MODE_FILE", "/etc/143/sandbox-egress/mode")
+	cfg.ClientsFile = envOr2(getenv, "SANDBOX_EGRESS_CLIENTS_FILE", "/run/143/sandbox-egress/clients.tsv")
+
+	mark, err := strconv.ParseInt(envOr2(getenv, "STATIC_EGRESS_FWMARK", "0x143"), 0, 32)
+	if err != nil {
+		return cfg, fmt.Errorf("STATIC_EGRESS_FWMARK: %w", err)
+	}
+	cfg.staticMark = int(mark)
+	cfg.staticInterface = envOr2(getenv, "STATIC_EGRESS_WG_INTERFACE", "wg-egress")
+	return cfg, nil
+}
+
+func portEnv(getenv func(string) string, key string, def int) (int, error) {
+	v := strings.TrimSpace(getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	p, err := strconv.Atoi(v)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("%s: invalid port %q", key, v)
+	}
+	return p, nil
+}
+
+func envOr(key, def string) string { return envOr2(os.Getenv, key, def) }
+
+func envOr2(getenv func(string) string, key, def string) string {
+	if v := strings.TrimSpace(getenv(key)); v != "" {
+		return v
+	}
+	return def
+}

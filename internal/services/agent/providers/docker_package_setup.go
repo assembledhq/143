@@ -191,6 +191,27 @@ func (d *DockerProvider) npmSetupProbe(ctx context.Context, sb *agent.Sandbox, c
 	return result, nil
 }
 
+// npmSetupLabels labels the package-setup helper. Org private registries
+// become extra egress hosts for this container only, so the egress proxy
+// lets the helper reach them (VIR-259).
+func npmSetupLabels(sb *agent.Sandbox, credentials []npmSetupCredential) map[string]string {
+	labels := map[string]string{
+		SandboxLabelManaged:   "true",
+		SandboxLabelType:      "package_setup",
+		SandboxLabelOrgID:     sb.OrgID,
+		SandboxLabelSessionID: sb.SessionID,
+		SandboxLabelCreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	registries := make(map[string]string, len(credentials))
+	for i, c := range credentials {
+		registries[fmt.Sprintf("NPM_REGISTRY_%d_BASE_URL", i)] = c.Registry
+	}
+	if hosts := SandboxEgressHosts(nil, registries); len(hosts) > 0 {
+		labels[SandboxLabelEgressHosts] = strings.Join(hosts, ",")
+	}
+	return labels
+}
+
 func (d *DockerProvider) runIsolatedNPMSetup(ctx context.Context, sb *agent.Sandbox, image string, targets []repoconfig.NPMSetup, files map[string]string, credentials []npmSetupCredential, profiles ...npmSetupNetworkProfile) (result *os.File, returnErr error) {
 	toolchain, err := selectNPMToolchain(files, targets)
 	if err != nil {
@@ -201,7 +222,7 @@ func (d *DockerProvider) runIsolatedNPMSetup(ctx context.Context, sb *agent.Sand
 	if len(profiles) > 0 {
 		profile = profiles[0]
 	}
-	cfg := &container.Config{Image: image, User: "0:0", WorkingDir: "/", Entrypoint: []string{"/bin/sleep"}, Cmd: []string{"600"}, Env: []string{"PATH=/usr/bin:/bin", "HOME=/private/home", "TMPDIR=/private/tmp"}, Labels: map[string]string{SandboxLabelManaged: "true", SandboxLabelType: "package_setup", SandboxLabelOrgID: sb.OrgID, SandboxLabelSessionID: sb.SessionID, SandboxLabelCreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}, Healthcheck: &container.HealthConfig{Test: []string{"NONE"}}}
+	cfg := &container.Config{Image: image, User: "0:0", WorkingDir: "/", Entrypoint: []string{"/bin/sleep"}, Cmd: []string{"600"}, Env: []string{"PATH=/usr/bin:/bin", "HOME=/private/home", "TMPDIR=/private/tmp"}, Labels: npmSetupLabels(sb, credentials), Healthcheck: &container.HealthConfig{Test: []string{"NONE"}}}
 	host := &container.HostConfig{Runtime: d.runtime, NetworkMode: container.NetworkMode(profile.Network), AutoRemove: true, ReadonlyRootfs: true, CapDrop: []string{"ALL"}, SecurityOpt: []string{"no-new-privileges:true"}, Resources: container.Resources{Memory: 4 * 1024 * 1024 * 1024, NanoCPUs: 2e9, PidsLimit: &pids}, Tmpfs: map[string]string{"/private": "rw,noexec,nosuid,nodev,size=1073741824,mode=0700", "/setup": "rw,noexec,nosuid,nodev,size=3221225472,mode=0700"}, LogConfig: container.LogConfig{Type: "none"}}
 	if profile.ResolvConf != "" {
 		host.Mounts = []mount.Mount{{Type: mount.TypeBind, Source: profile.ResolvConf, Target: "/etc/resolv.conf", ReadOnly: true}}

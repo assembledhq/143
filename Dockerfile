@@ -14,7 +14,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/session-executor ./cmd/server && \
     CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/migrate ./cmd/migrate && \
     CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/deploy-guardrail ./cmd/deploy-guardrail && \
-    CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/worker-deployctl ./cmd/worker-deployctl
+    CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/worker-deployctl ./cmd/worker-deployctl && \
+    CGO_ENABLED=0 go build -ldflags "-X github.com/assembledhq/143/internal/version.BuildSHA=${BUILD_SHA}" -o /bin/sandbox-egress-proxy ./cmd/sandbox-egress-proxy
 
 # Cross-compile the 143-tools CLI for laptop installs (darwin/linux ×
 # amd64/arm64) and generate the checksums.txt the installer verifies. Served
@@ -52,6 +53,7 @@ COPY --from=go-builder /bin/session-executor /bin/session-executor
 COPY --from=go-builder /bin/migrate /bin/migrate
 COPY --from=go-builder /bin/deploy-guardrail /bin/deploy-guardrail
 COPY --from=go-builder /bin/worker-deployctl /bin/worker-deployctl
+COPY --from=go-builder /bin/sandbox-egress-proxy /bin/sandbox-egress-proxy
 COPY --from=go-builder /app/migrations /migrations
 COPY --from=go-builder /opt/143/cli /opt/143/cli
 

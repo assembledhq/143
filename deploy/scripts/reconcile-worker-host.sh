@@ -361,6 +361,10 @@ else
 fi
 
 install -d -o root -g root -m 0755 "$HOST_SCRIPT_DIR"
+# Sandbox internet egress (VIR-259): the operator-owned mode file and extra
+# allowlist live here (read by sandbox-firewall.sh and sandbox-egress-proxy).
+# Never written by deploys; a missing mode file means "log".
+install -d -o root -g root -m 0755 /etc/143/sandbox-egress
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$HOST_SCRIPT_DIR/sandbox-firewall.sh"
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" "$HOST_SCRIPT_DIR/sandbox-netpolicy.sh"
 

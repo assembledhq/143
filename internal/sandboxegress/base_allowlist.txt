@@ -1,0 +1,75 @@
+# Base allowlist for agent sandbox egress (VIR-259).
+#
+# Every sandbox may reach these hosts on TCP 443 (TLS, matched by SNI) and
+# TCP 80 (HTTP, matched by Host). Everything else is blocked when the host's
+# mode is "enforce". Orgs add hosts in sandbox network settings
+# (egress_allowed_hosts); hosts from org-configured *_BASE_URL / *_API_URL
+# settings are added per sandbox automatically. Operators can add hosts on
+# one worker in /etc/143/sandbox-egress/allowlist.
+#
+# "*.example.com" matches subdomains of example.com, not example.com itself.
+# Keep each entry tied to a flow and say where it is evidenced.
+
+# --- Model APIs and agent CLI backends ---
+# Default hosts of internal/services/agent/env.go providers; the DNS probe
+# (docker-compose.dns-probe.yml) watches the first four. Vendor hosts are
+# from each CLI's network documentation or source.
+api.anthropic.com
+api.openai.com
+chatgpt.com
+generativelanguage.googleapis.com
+openrouter.ai
+# Claude subscription token refresh (~/.claude/.credentials.json).
+platform.claude.com
+# Codex ChatGPT-auth token refresh.
+auth.openai.com
+# Amp service (inference is proxied by Amp) and its auth.
+ampcode.com
+auth.ampcode.com
+# OpenCode Zen backend.
+opencode.ai
+
+# --- GitHub: clone/fetch/push over HTTPS, gh, release assets ---
+# internal/services/agent/providers/docker.go (clone), gh_runner.go (gh),
+# sandboxdeps/golangci_lint.go (release download).
+github.com
+api.github.com
+codeload.github.com
+uploads.github.com
+objects.githubusercontent.com
+raw.githubusercontent.com
+release-assets.githubusercontent.com
+github-releases.githubusercontent.com
+media.githubusercontent.com
+# Git LFS object storage.
+github-cloud.githubusercontent.com
+github-cloud.s3.amazonaws.com
+
+# --- Package registries (repo bootstrap, preview installs, npm setup) ---
+registry.npmjs.org
+registry.yarnpkg.com
+pypi.org
+files.pythonhosted.org
+proxy.golang.org
+sum.golang.org
+crates.io
+index.crates.io
+static.crates.io
+rubygems.org
+index.rubygems.org
+
+# --- Integration APIs called by 143-tools inside the sandbox ---
+# internal/services/mcp/registry_builder.go and internal/integration/*.
+sentry.io
+*.sentry.io
+api.linear.app
+api.pagerduty.com
+api.eu.pagerduty.com
+api.notion.com
+circleci.com
+api.mezmo.com
+
+# --- Static egress install probe ---
+# deploy/scripts/install-static-egress-worker.sh checks the observed source
+# IP from the static-egress bridge.
+api.ipify.org
