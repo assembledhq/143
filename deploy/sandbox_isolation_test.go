@@ -1521,6 +1521,16 @@ func TestStaticEgressInstallTellsTheProxy(t *testing.T) {
 	require.Contains(t, script, "STATIC_EGRESS_FWMARK=${FWMARK}")
 	require.NotContains(t, script, "--connect-to", "the probe takes the sandboxes' route, not a forced one")
 	require.Contains(t, script, "sandbox-egress-proxy must be running for the probe to get out", "an enforce-mode failure names the proxy")
+
+	// Routine deploys run the installer too. Replacing a healthy tunnel would
+	// strand the proxy's live static-egress streams (bound to the interface).
+	keep := strings.Index(script, "if tunnel_current; then")
+	teardown := strings.Index(script, `    ip link delete dev "$WG_INTERFACE"`)
+	require.Positive(t, keep)
+	require.Greater(t, teardown, keep, "the interface is deleted only when the running tunnel isn't current")
+	require.Contains(t, script, `cmp -s "$WG_CONF.new" "$WG_CONF" || return 1`, "a changed config replaces the tunnel")
+	require.Contains(t, script, `wg show "$WG_INTERFACE" latest-handshakes`, "a stale tunnel is replaced")
+	require.NotContains(t, script, `cat > "/etc/wireguard/${WG_INTERFACE}.conf"`, "the live config is only replaced together with the tunnel")
 }
 
 // TestSandboxEgressDeployOrdering: maintenance deploys replace the proxy only

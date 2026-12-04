@@ -41,7 +41,8 @@ rm -f "$CAPABILITY_FILE"
 
 install -d -m 700 /etc/wireguard
 umask 077
-cat > "/etc/wireguard/${WG_INTERFACE}.conf" <<WGCONF
+WG_CONF="/etc/wireguard/${WG_INTERFACE}.conf"
+cat > "$WG_CONF.new" <<WGCONF
 [Interface]
 PrivateKey = ${WG_PRIVATE_KEY}
 Address = ${WG_ADDRESS}
@@ -63,14 +64,36 @@ for legacy_interface in $LEGACY_WG_INTERFACES; do
   fi
 done
 
-systemctl stop "wg-quick@${WG_INTERFACE}" >/dev/null 2>&1 || true
-ip rule del fwmark "$FWMARK" table "$TABLE_ID" 2>/dev/null || true
-ip route flush table "$TABLE_ID" 2>/dev/null || true
-if ip link show "$WG_INTERFACE" >/dev/null 2>&1; then
-  ip link delete dev "$WG_INTERFACE"
+# tunnel_current: the running tunnel already uses this config, its routing is
+# in place, and it has completed a handshake recently (PersistentKeepalive
+# rekeys about every two minutes). Every worker deploy runs this script, and
+# replacing the interface strands sandbox-egress-proxy's live static-egress
+# connections: their sockets are bound to the old interface (SO_BINDTODEVICE).
+tunnel_current() {
+  local handshake
+  cmp -s "$WG_CONF.new" "$WG_CONF" || return 1
+  systemctl is-active --quiet "wg-quick@${WG_INTERFACE}" || return 1
+  ip link show "$WG_INTERFACE" >/dev/null 2>&1 || return 1
+  ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null || return 1
+  ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null || return 1
+  handshake="$(wg show "$WG_INTERFACE" latest-handshakes 2>/dev/null | awk 'NR == 1 { print $2 }')"
+  [ -n "$handshake" ] && [ "$handshake" -gt 0 ] && [ $(( $(date +%s) - handshake )) -lt 180 ]
+}
+
+if tunnel_current; then
+  rm -f "$WG_CONF.new"
+  echo "Static egress tunnel $WG_INTERFACE is up with this config; leaving it running."
+else
+  mv -f "$WG_CONF.new" "$WG_CONF"
+  systemctl stop "wg-quick@${WG_INTERFACE}" >/dev/null 2>&1 || true
+  ip rule del fwmark "$FWMARK" table "$TABLE_ID" 2>/dev/null || true
+  ip route flush table "$TABLE_ID" 2>/dev/null || true
+  if ip link show "$WG_INTERFACE" >/dev/null 2>&1; then
+    ip link delete dev "$WG_INTERFACE"
+  fi
+  systemctl start "wg-quick@${WG_INTERFACE}"
 fi
 systemctl enable "wg-quick@${WG_INTERFACE}" >/dev/null
-systemctl start "wg-quick@${WG_INTERFACE}"
 
 iptables -t mangle -N STATIC_EGRESS_MARK 2>/dev/null || true
 iptables -t mangle -F STATIC_EGRESS_MARK
