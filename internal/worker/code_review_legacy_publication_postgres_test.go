@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/google/uuid"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -498,4 +501,178 @@ func (p *legacyOnlyDismissedPublisher) ReconcileAssessmentPublication(context.Co
 
 func (p *legacyOnlyDismissedPublisher) ReconcileLegacyPublicationReceipt(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
 	return p.legacyReceiptPublisher.ReconcileAssessmentPublication(ctx, request)
+}
+
+func TestLegacyRetirementRetryFinishesCleanupPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+	f := seedStrandedReview(t, pool, "idle")
+	_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+	require.NoError(t, err, "model a legacy attempt without an assessment")
+	completion := db.CompleteCodeReviewParams{
+		SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, FinalReviewBody: "Unsent legacy approval",
+	}
+	f.job.LegacyPublication = &legacyCodeReviewPublication{
+		Request:    codereviewsvc.SubmitReviewRequest{Decision: codereviewsvc.SubmitReviewDecisionApproved, OutputKey: f.job.OutputKey, HeadSHA: f.job.HeadSHA, Body: completion.FinalReviewBody},
+		Completion: completion, NoWriteAttempted: true,
+	}
+	var threadID uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, `INSERT INTO session_threads(org_id, session_id, agent_type, label, status)
+		VALUES($1,$2,'codex','Code review: pending cleanup','running') RETURNING id`, f.job.OrgID, f.job.SessionID).Scan(&threadID),
+		"seed a thread that still needs cancellation")
+	_, err = pool.Exec(ctx, `CREATE FUNCTION fail_retirement_cancellation() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'cancel was interrupted'; END $$;
+		CREATE TRIGGER fail_retirement_cancellation BEFORE UPDATE OF cancel_requested_at ON session_threads
+		FOR EACH ROW EXECUTE FUNCTION fail_retirement_cancellation()`)
+	require.NoError(t, err, "inject failure after retirement commits")
+	provider := &statusCommentSubmitterStub{}
+	services := &Services{CodeReviews: provider}
+	err = retireIneligibleFullReview(f.ctx(), f.stores, services, f.job, nil, fullAssessmentPolicyDisabledReason)
+	require.ErrorContains(t, err, "cancel was interrupted", "leave the stale metadata committed despite interrupted cleanup")
+	stale, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "read the committed retirement before retry")
+	require.Equal(t, models.CodeReviewSessionStatusStale, stale.Status, "the next worker must replay cleanup from terminal metadata")
+	_, err = pool.Exec(ctx, `DROP TRIGGER fail_retirement_cancellation ON session_threads`)
+	require.NoError(t, err, "allow cleanup to resume")
+
+	for range 2 {
+		require.NoError(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), f.job),
+			"finish and safely replay terminal legacy cleanup without touching GitHub")
+	}
+	var cancelRequested bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT cancel_requested_at IS NOT NULL FROM session_threads WHERE org_id=$1 AND id=$2`, f.job.OrgID, threadID).Scan(&cancelRequested),
+		"read the durable cancellation request")
+	require.True(t, cancelRequested, "retry cancels the stranded reviewer thread")
+	parent, err := f.stores.Sessions.GetByID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "read the reconciled parent")
+	require.Equal(t, models.SessionStatusCompleted, parent.Status, "retirement finishes the stale review's parent")
+	var statusJobs int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE org_id=$1 AND job_type='sync_code_review_status_comment'
+		AND payload->>'session_id'=$2`, f.job.OrgID, f.job.SessionID.String()).Scan(&statusJobs), "count terminal status jobs")
+	require.Equal(t, 1, statusJobs, "enqueue a single terminal status update across retries")
+	require.Empty(t, provider.calls, "the cleanup retry only queues the status job")
+}
+
+func TestLegacyPublicationRetriesVerifiedInlineLinksPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		restage, resume bool
+	}{
+		{name: "fresh legacy publication"},
+		{name: "legacy publication restaged after a proven unsent approval", restage: true},
+		{name: "legacy receipt recovered after a lost response", resume: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			_, err := pool.Exec(ctx, "DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2", f.job.OrgID, f.assessment)
+			require.NoError(t, err, "model a legacy review admitted without an assessment")
+			_, err = pool.Exec(ctx, "UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2", f.job.OrgID, f.jobID)
+			require.NoError(t, err, "own the legacy publication lease during the bounded lookup")
+			_, err = pool.Exec(ctx, "UPDATE code_review_policies SET approval_mode='approve_acceptable' WHERE org_id=$1 AND id=$2", f.job.OrgID, f.job.PolicyID)
+			require.NoError(t, err, "authorize the unsent approval that may be restaged")
+			finding := models.CodeReviewFinding{
+				OrgID: f.job.OrgID, SessionID: f.job.SessionID, Path: new("file.go"), StartLine: new(351),
+				Severity: models.CodeReviewFindingSeverityHigh, Confidence: models.CodeReviewFindingConfidenceHigh,
+				DedupeKey: "finding", Summary: "Selected finding", Body: "Original inline finding", SelectedForInline: true,
+			}
+			require.NoError(t, f.stores.CodeReviews.CreateFinding(ctx, &finding), "seed the selected original inline finding")
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "read the unpublished legacy review")
+			readStagedJob := func() runCodeReviewPayload {
+				var raw json.RawMessage
+				require.NoError(t, pool.QueryRow(ctx, "SELECT payload FROM jobs WHERE org_id=$1 AND id=$2", f.job.OrgID, f.jobID).Scan(&raw), "read the immutable job checkpoint")
+				var job runCodeReviewPayload
+				require.NoError(t, json.Unmarshal(raw, &job), "decode the immutable job checkpoint")
+				require.NotNil(t, job.LegacyPublication, "legacy publication must stage the immutable request")
+				return job
+			}
+			receipt := codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", Body: "A required check failed.", InlineCommentsPending: true}
+			provider := &legacyInlineLinkPublisher{result: receipt}
+			lookups := 0
+			provider.lookup = func(lookupCtx context.Context, lookup codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+				if lookup.HistoricalOutcome {
+					return codereviewsvc.SubmitReviewResult{}, false, nil
+				}
+				if tt.resume && lookup.ExpectedReviewID == 0 {
+					return receipt, true, nil
+				}
+				lookups++
+				persisted, err := f.stores.CodeReviews.GetBySessionID(lookupCtx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "read the committed legacy receipt before retrying")
+				require.Equal(t, new(int64(77)), persisted.GitHubReviewID, "the review receipt must survive a lookup failure")
+				if tt.resume {
+					require.Equal(t, models.CodeReviewSessionStatusCompleted, persisted.Status, "crash recovery must commit the completed receipt before its extra lookup")
+				}
+				expected := readStagedJob().LegacyPublication.Request
+				expected.ExpectedReviewID = 77
+				require.Len(t, expected.Comments, 1, "staged publication must retain its submitted finding")
+				require.True(t, expected.RequirePublicationReceipt, "legacy intent requires verified receipts even without a full assessment")
+				require.Equal(t, expected, lookup, "the extra lookup must use the exact request staged for the confirmed receipt")
+				deadline, bounded := lookupCtx.Deadline()
+				require.True(t, bounded, "inline reconciliation must have a deadline")
+				require.LessOrEqual(t, time.Until(deadline), 5*time.Second, "the lookup must share the bounded metadata retry window")
+				return codereviewsvc.SubmitReviewResult{ID: 77, Comments: []codereviewsvc.SubmitReviewPostedComment{
+					{ID: 666, Path: "file.go", Line: 351, Body: expected.Comments[0].Body},
+					{ID: 123, Path: "file.go", Line: 351, DedupeKey: finding.DedupeKey},
+				}}, true, nil
+			}
+			services := &Services{CodeReviews: provider}
+			files := []codereviewsvc.PullRequestFile{{Filename: "file.go", Patch: "@@ -351 +351 @@\n-old\n+new", Additions: 1, Deletions: 1}}
+			decision := models.CodeReviewDecisionNeedsHumanReview
+			live := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: decision, FinalReviewBody: receipt.Body}
+			job := f.job
+			job.PreviousOutputKey = "original-lineage"
+			if tt.restage {
+				original := db.CompleteCodeReviewParams{SessionID: job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, FinalReviewBody: "Current checks passed."}
+				provider.submitErr = codereviewsvc.ErrReviewPublicationNotAttempted
+				_, _, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, job, metadata, nil, original.Decision, original.FinalReviewBody, files, &original)
+				require.ErrorIs(t, err, codereviewsvc.ErrReviewPublicationNotAttempted, "the approval must remain provably unsent before restaging")
+				job = readStagedJob()
+				job.PreviousOutputKey = "recomputed-lineage"
+				provider.submitErr = nil
+			}
+			if tt.resume {
+				provider.submitErr = errors.New("response lost")
+			}
+			_, _, err = submitFullReviewWithAssessment(f.ctx(), f.stores, services, job, metadata, nil, live.Decision, live.FinalReviewBody, files, &live)
+			if tt.resume {
+				require.ErrorIs(t, err, provider.submitErr, "an ambiguous first response must remain recoverable")
+				require.NoError(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), readStagedJob()), "resume the verified receipt without sending another review")
+			} else {
+				require.NoError(t, err, "the initial confirmed legacy publication must succeed")
+			}
+			wantWrites := 1
+			if tt.restage {
+				wantWrites++
+				require.Equal(t, codereviewsvc.SubmitReviewDecisionNeedsHumanReview, provider.requests[1].Decision, "restaging must replace the unsent approval")
+				require.Equal(t, "original-lineage", provider.requests[1].PreviousOutputKey, "restaging must retain the original publication lineage")
+			}
+			require.Len(t, provider.requests, wantWrites, "the inline retry must never send or mutate a review")
+			require.Equal(t, 1, lookups, "run exactly one extra read-only lookup")
+			findings, err := f.stores.CodeReviews.ListFindings(ctx, f.job.OrgID, f.job.SessionID, true)
+			require.NoError(t, err, "load persisted inline links")
+			require.Equal(t, new(int64(123)), findings[0].GitHubCommentID, "only a matching immutable finding marker may link to the review")
+		})
+	}
+}
+
+type legacyInlineLinkPublisher struct {
+	inlineRecoveryPublisher
+	result codereviewsvc.SubmitReviewResult
+	lookup func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+}
+
+func (p *legacyInlineLinkPublisher) SubmitReview(_ context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+	p.requests = append(p.requests, req)
+	return p.result, p.submitErr
+}
+
+func (p *legacyInlineLinkPublisher) ReconcileAssessmentPublication(ctx context.Context, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	return p.lookup(ctx, req)
 }

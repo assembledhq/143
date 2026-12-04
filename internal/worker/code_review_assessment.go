@@ -538,7 +538,10 @@ func retireIneligibleFullReview(ctx context.Context, stores *Stores, services *S
 	if err := db.NewCodeReviewScheduleStore(stores.ThreadSendTx).SettleIneligibleFullReview(ctx, job.OrgID, job.RepositoryID, job.PullRequestID, job.SessionID, assessmentID, reason); err != nil {
 		return err
 	}
-	logger := *zerolog.Ctx(ctx)
+	return finishRetiredFullReview(ctx, stores, services, *zerolog.Ctx(ctx), job)
+}
+
+func finishRetiredFullReview(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) error {
 	if err := cancelActiveCodeReviewThreads(ctx, stores, services, logger, job); err != nil {
 		return err
 	}

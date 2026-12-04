@@ -108,10 +108,10 @@ func TestRepositoryPolicyPatchReturnsCurrentRevision(t *testing.T) {
 	mock.ExpectRollback()
 	h := NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil)
 	h.SetRepositoryPolicyWritesCapability(true)
-	req := repositoryPolicyRequest(http.MethodPatch, orgID, repoID, `{"expected_revision":{"organization_version":7,"repository_version":8},"set":{"enabled":false}}`)
+	req := repositoryPolicyRequest(http.MethodPatch, orgID, repoID, `{"expected_revision":{"organization_version":7,"repository_version":8},"set":{"enabled":false},"source":"mixed"}`)
 	rr := httptest.NewRecorder()
 	h.PatchRepositoryPolicy(rr, req)
-	require.Equal(t, http.StatusConflict, rr.Code, "a pre-reset token should conflict")
+	require.Equal(t, http.StatusConflict, rr.Code, "mixed repository provenance should reach the optimistic conflict check")
 	require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_VERSION_CONFLICT","message":"Policy changed. Reload before saving your edits.","details":{"current_revision":{"organization_version":7,"repository_version":9}}}}`, rr.Body.String(), "the complete current revision should support draft reconciliation")
 	require.NoError(t, mock.ExpectationsWereMet(), "a stale write should not create or change rows")
 }
@@ -160,6 +160,8 @@ func TestInternalRepositoryPolicyBindsToAuthorizedSession(t *testing.T) {
 				grants = append(grants, models.AgentCapabilityReviewFeedback)
 			}
 			fx := newInternalCodeReviewFixture(t, grants...)
+			publicCapabilities := map[string]bool{"repository_policy_writes": true, "scheduling": true}
+			fx.handler.SetPolicyCapabilities(func() map[string]bool { return publicCapabilities })
 			if tt.historyAccess {
 				fx.mock.ExpectQuery("FROM repositories r").WithArgs(fx.orgID, fx.repoID).
 					WillReturnRows(pgxmock.NewRows([]string{"org", "repo", "repo_revision", "max_repo_version", "current_org_version"}).
@@ -174,6 +176,8 @@ func TestInternalRepositoryPolicyBindsToAuthorizedSession(t *testing.T) {
 				var payload models.SingleResponse[models.CodeReviewRepositoryPolicy]
 				require.NoError(t, json.Unmarshal(out.Body.Bytes(), &payload), "repository policy should use the public resolved shape")
 				require.Equal(t, fx.repoID, payload.Data.RepositoryID, "a query parameter must not select a different repository")
+				require.Equal(t, map[string]bool{"repository_policy_writes": false, "scheduling": true}, payload.Data.Capabilities, "the agent should retain read-side capabilities and see repository writes disabled")
+				require.True(t, publicCapabilities["repository_policy_writes"], "agent response must not mutate the public capability map")
 			}
 			require.NoError(t, fx.mock.ExpectationsWereMet(), "the repository read should use authenticated claims only")
 		})
@@ -230,7 +234,9 @@ func TestOrganizationPolicyPatchChecksAuthenticatedOrganization(t *testing.T) {
 			if tt.pathOrg != "" {
 				req = withChiURLParam(req, "org_id", tt.pathOrg)
 			}
-			req.Header.Set(middleware.ActiveOrgHeader, tt.headerOrg)
+			if tt.headerOrg != "" {
+				req.Header.Set(middleware.ActiveOrgHeader, tt.headerOrg)
+			}
 			ctx := middleware.WithOrgID(req.Context(), fallbackOrg)
 			req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: fallbackOrg, Role: models.RoleAdmin}))
 			rr := httptest.NewRecorder()
@@ -270,13 +276,22 @@ func TestOrganizationPolicyPatchRejectsRepositoryHints(t *testing.T) {
 
 func TestAgentOrganizationPolicyPutRejectsRepositoryScope(t *testing.T) {
 	t.Parallel()
-	fx := newInternalCodeReviewWriteFixture(t)
-	req := newUpdatePolicyRequest(t, fx, `{"expected_version":0,"repository_id":"wrong","config":{"enabled":false},"reason":"Pilot"}`)
-	out := httptest.NewRecorder()
-	fx.handler.UpdatePolicy(out, req)
-	require.Equal(t, http.StatusBadRequest, out.Code, "an agent must not use a repository override destination on the organization route")
-	require.Contains(t, out.Body.String(), "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "the rejection should identify scope rather than a stale edit token")
-	require.NoError(t, fx.mock.ExpectationsWereMet(), "the scoped rejection should not read or write the organization policy")
+	tests := []struct{ name, body string }{
+		{name: "top-level repository hint", body: `{"expected_version":0,"repository_id":"wrong","config":{"enabled":false},"reason":"Pilot"}`},
+		{name: "nested mixed-case repository hint", body: `{"expected_version":1,"config":{"enabled":false,"Repository_ID":"wrong","repository_id":null},"reason":"Pilot"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newInternalCodeReviewWriteFixture(t)
+			req := newUpdatePolicyRequest(t, fx, tt.body)
+			out := httptest.NewRecorder()
+			fx.handler.UpdatePolicy(out, req)
+			require.Equal(t, http.StatusBadRequest, out.Code, "an agent must not use repository scope on the organization route")
+			require.Contains(t, out.Body.String(), "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "the rejection should identify scope rather than a stale edit token")
+			require.NoError(t, fx.mock.ExpectationsWereMet(), "scope mismatch should fail before policy database access")
+		})
+	}
 }
 
 func TestReviewDetailReturnsRecordedPolicyToViewer(t *testing.T) {

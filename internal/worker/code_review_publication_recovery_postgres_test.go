@@ -383,3 +383,76 @@ func fullRecoveryPostgresPoolWithMaxConns(t *testing.T, ctx context.Context, max
 	t.Helper()
 	return testpostgres.NewPool(t, ctx, "../../migrations", maxConns)
 }
+
+func TestVerifiedReviewReceiptPersistsBeforeInlineLinkRetryPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		retryID  int64
+		retryErr error
+		wantLink *int64
+	}{
+		{name: "links comments if the bounded retry succeeds", retryID: 77, wantLink: new(int64(123))},
+		{name: "preserves receipt if GitHub still throttles inline lookup", retryErr: errors.New("rate limit")},
+		{name: "rejects metadata from a different receipt", retryID: 78},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			finding := models.CodeReviewFinding{
+				OrgID: f.job.OrgID, SessionID: f.job.SessionID, Path: new("file.go"), StartLine: new(351),
+				Severity: models.CodeReviewFindingSeverityHigh, Confidence: models.CodeReviewFindingConfidenceHigh,
+				DedupeKey: "finding", Summary: "Selected finding", Body: "Original inline finding", SelectedForInline: true,
+			}
+			require.NoError(t, f.stores.CodeReviews.CreateFinding(ctx, &finding), "seed a selected original inline finding")
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "load the unpublished review")
+			require.Nil(t, metadata.GitHubReviewID, "start without a previously saved provider receipt")
+
+			var sentReq codereviewsvc.SubmitReviewRequest
+			provider := &verifiedInlineLinkPublisher{
+				lookup: func(lookupCtx context.Context, lookup codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+					persisted, err := f.stores.CodeReviews.GetBySessionID(lookupCtx, f.job.OrgID, f.job.SessionID)
+					require.NoError(t, err, "observe committed review metadata before inline retry")
+					require.Equal(t, new(int64(77)), persisted.GitHubReviewID, "commit the verified receipt before retrying inline metadata")
+					expected := sentReq
+					expected.ExpectedReviewID = 77
+					require.Equal(t, expected, lookup, "retry the same immutable review and target only its saved provider ID")
+					result := codereviewsvc.SubmitReviewResult{ID: tt.retryID, FormalApprovalID: new(int64(77))}
+					result.Comments = []codereviewsvc.SubmitReviewPostedComment{{ID: 123, Path: "file.go", Line: 351, DedupeKey: finding.DedupeKey}}
+					return result, tt.retryErr == nil, tt.retryErr
+				},
+			}
+			files := []codereviewsvc.PullRequestFile{{Filename: "file.go", Patch: "@@ -351 +351 @@\n-old\n+new", Additions: 1, Deletions: 1}}
+			review, sent, err := submitCodeReviewToGitHubWithOptions(f.ctx(), f.stores, &Services{CodeReviews: provider}, f.job, metadata,
+				models.CodeReviewDecisionApproved, "Published review", files,
+				func(_ context.Context, _ db.DBTX, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+					sentReq = req
+					require.Len(t, req.Comments, 1, "the original receipt recovery had an inline finding")
+					return codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", FormalApprovalID: new(int64(77)), InlineCommentsPending: true}, true, nil
+				}, true)
+			require.NoError(t, err, "inline metadata failures do not invalidate the publication")
+			require.False(t, sent, "recovery must not submit a new review")
+			require.Equal(t, new(int64(77)), review.FormalApprovalID, "preserve the confirmed formal approval")
+			require.Equal(t, 1, provider.lookups, "perform exactly one read-only retry")
+			require.Empty(t, provider.requests, "no provider SubmitReview call should occur")
+			findings, err := f.stores.CodeReviews.ListFindings(ctx, f.job.OrgID, f.job.SessionID, true)
+			require.NoError(t, err, "read the stored inline link")
+			require.Equal(t, tt.wantLink, findings[0].GitHubCommentID, "record only links from the same verified review identity")
+		})
+	}
+}
+
+type verifiedInlineLinkPublisher struct {
+	inlineRecoveryPublisher
+	lookup  func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	lookups int
+}
+
+func (p *verifiedInlineLinkPublisher) ReconcileAssessmentPublication(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	p.lookups++
+	return p.lookup(ctx, request)
+}

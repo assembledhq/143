@@ -86,13 +86,16 @@ func (state repositoryPolicyState) forEditor(repoID uuid.UUID) models.CodeReview
 }
 
 // readRepositoryPolicyState uses one statement so a reader always sees the
-// two scopes and the editor token from the same MVCC snapshot.
+// two scopes and the editor token from the same MVCC snapshot. For the legacy
+// organization record, match scanCodeReviewPolicy's omission of empty continuation.
 func (s *CodeReviewStore) readRepositoryPolicyState(ctx context.Context, orgID, repoID uuid.UUID) (repositoryPolicyState, error) {
 	var state repositoryPolicyState
 	var orgJSON []byte
 	if err := s.db.QueryRow(ctx, `
 		SELECT
-			(SELECT to_jsonb(p) FROM code_review_policies p
+			(SELECT CASE WHEN p.continuation_policy = '{}'::jsonb
+				THEN to_jsonb(p) - 'continuation_policy' ELSE to_jsonb(p) END
+			 FROM code_review_policies p
 			 WHERE p.org_id = r.org_id AND p.repository_id IS NULL AND p.active),
 			(SELECT to_jsonb(p) FROM code_review_policies p
 			 WHERE p.org_id = r.org_id AND p.repository_id = r.id AND p.active),

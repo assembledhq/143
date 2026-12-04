@@ -1082,6 +1082,10 @@ func (h *CodeReviewHandler) ComparePolicyVersions(w http.ResponseWriter, r *http
 }
 
 func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.Request) {
+	orgID := middleware.OrgIDFromContext(r.Context())
+	if rejectOrganizationPolicyWriteOrg(w, r, orgID) {
+		return
+	}
 	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
 		return
 	}
@@ -1095,14 +1099,9 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
-		organizationPolicyScopeHints
 		ExpectedVersion *int `json:"expected_version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
-		return
-	}
-	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {
@@ -1114,7 +1113,6 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "user is required")
 		return
 	}
-	orgID := middleware.OrgIDFromContext(r.Context())
 	toRestore, err := h.store.GetPolicyByID(r.Context(), orgID, policyID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1169,17 +1167,18 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 }
 
 func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
+	orgID := middleware.OrgIDFromContext(r.Context())
+	if rejectOrganizationPolicyWriteOrg(w, r, orgID) {
+		return
+	}
 	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
 		return
 	}
-	orgID := middleware.OrgIDFromContext(r.Context())
 	var req struct {
-		organizationPolicyScopeHints
 		Config json.RawMessage                   `json:"config"`
 		Source models.CodeReviewPolicyEditSource `json:"source,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if req.Source == "" {
@@ -1187,9 +1186,6 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := req.Source.Validate(); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_SOURCE", "invalid policy edit source", err)
-		return
-	}
-	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
 		return
 	}
 	var config models.CodeReviewPolicyConfig
@@ -1200,9 +1196,6 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	var supplied map[string]json.RawMessage
 	if err := json.Unmarshal(req.Config, &supplied); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid policy config")
-		return
-	}
-	if rejectRepositoryPolicyConfigScope(w, r, supplied) {
 		return
 	}
 	if raw, present := supplied["scheduling_policy"]; present && string(raw) == "null" {

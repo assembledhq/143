@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+
+	"github.com/rs/zerolog"
 )
 
 var ErrHistoricalRollingApprovalUnverified = errors.New("historical rolling approval has no verified formal receipt")
@@ -141,29 +143,46 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 	}
 
 	result.Body = req.VisibleBody()
-	if len(req.Comments) > 0 {
-		dedupeKeys := make(map[string]string)
-		for _, comment := range req.Comments {
-			dedupeKeys[codeReviewMarkerDigest(codeReviewFindingMarkerKey(req.OutputKey, comment.DedupeKey))] = comment.DedupeKey
-			if req.ExistingReviewID != 0 {
-				for _, output := range []string{req.PreviousOutputKey, ""} {
-					dedupeKeys[codeReviewMarkerDigest(codeReviewFindingMarkerKey(output, comment.DedupeKey))] = comment.DedupeKey
-				}
-			}
-		}
-		if req.ExistingReviewID != 0 {
-			comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
-			if err != nil {
-				return result, false, err
-			}
-			result.Comments = result.Comments[:0]
-			for _, comment := range comments {
-				result.Comments = append(result.Comments, SubmitReviewPostedComment{ID: comment.ID, Path: comment.Path, Line: comment.Line, Body: comment.Body})
-			}
-		}
-		annotatePostedCommentsWithDedupeKeys(result.Comments, dedupeKeys)
-	}
+	s.attachExistingReviewComments(ctx, token, owner, repo, req, &result)
 	return result, true, nil
+}
+
+func (s *GitHubSubmitter) attachExistingReviewComments(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, result *SubmitReviewResult) {
+	if len(req.Comments) == 0 {
+		return
+	}
+	if req.ExistingReviewID == 0 {
+		comments, err := s.listReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber, result.ID)
+		if err != nil {
+			noteCodeReviewInlineLookupFailure(ctx, result, err)
+			return
+		}
+		result.Comments = comments
+	} else {
+		comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
+		if err != nil {
+			noteCodeReviewInlineLookupFailure(ctx, result, err)
+			return
+		}
+		for _, comment := range comments {
+			result.Comments = append(result.Comments, SubmitReviewPostedComment{ID: comment.ID, Path: comment.Path, Line: comment.Line, Body: comment.Body})
+		}
+	}
+	dedupeKeys := make(map[string]string)
+	for _, comment := range req.Comments {
+		dedupeKeys[codeReviewMarkerDigest(codeReviewFindingMarkerKey(req.OutputKey, comment.DedupeKey))] = comment.DedupeKey
+		if req.ExistingReviewID != 0 {
+			for _, output := range []string{req.PreviousOutputKey, ""} {
+				dedupeKeys[codeReviewMarkerDigest(codeReviewFindingMarkerKey(output, comment.DedupeKey))] = comment.DedupeKey
+			}
+		}
+	}
+	annotatePostedCommentsWithDedupeKeys(result.Comments, dedupeKeys)
+}
+
+func noteCodeReviewInlineLookupFailure(ctx context.Context, result *SubmitReviewResult, err error) {
+	result.InlineCommentsPending = true
+	zerolog.Ctx(ctx).Warn().Err(err).Int64("github_review_id", result.ID).Msg("verified code review receipt without its inline links")
 }
 
 // Restore only a body that still carries this attempt's marker. Restoring the

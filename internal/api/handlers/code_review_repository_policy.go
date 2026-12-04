@@ -210,7 +210,7 @@ func (h *CodeReviewHandler) editRepositoryPolicy(w http.ResponseWriter, r *http.
 	if req.Source == "" {
 		req.Source = models.CodeReviewPolicyEditSourceManual
 	}
-	if err := req.Source.Validate(); err != nil {
+	if err := req.Source.ValidateRepository(); err != nil {
 		writeErrorWithDetails(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", "invalid policy edit source", map[string]string{"field": "source"}, err)
 		return
 	}
@@ -310,11 +310,12 @@ func parsePolicyVersionPage(w http.ResponseWriter, r *http.Request) (*int, int, 
 		limit = 15
 	}
 	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
-		parsed, err := strconv.Atoi(rawCursor)
-		if err != nil || parsed <= 0 {
+		version, err := strconv.ParseInt(rawCursor, 10, 32)
+		if err != nil || version <= 0 {
 			writeError(w, r, http.StatusBadRequest, "INVALID_CURSOR", "cursor must be a positive policy version")
 			return nil, 0, false
 		}
+		parsed := int(version)
 		return &parsed, limit, true
 	}
 	return nil, limit, true
