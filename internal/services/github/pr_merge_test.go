@@ -573,6 +573,47 @@ func TestPRServiceMergePullRequestRunsMergedFollowUps(t *testing.T) {
 // first failure mode in MergePullRequest: the initial pullRequests.GetByID
 // returning an error (DB outage, deleted PR, etc.) wrapped with the
 // "load pull request" prefix so callers can attribute the failure.
+// Accepting a split abandons the source changeset but leaves its pull request
+// open on GitHub with the unsplit diff. Manual merge, queueing merge when
+// ready, and processing it all run this check, so none can land that diff.
+func TestPRServiceEnsureChangesetMergeableRejectsAbandonedChangeset(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		status  models.ChangesetStatus
+		wantErr error
+	}{
+		{name: "source changeset a split acceptance abandoned", status: models.ChangesetStatusAbandoned, wantErr: ErrChangesetAbandoned},
+		{name: "active changeset without a stack parent", status: models.ChangesetStatusPROpen},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "pgxmock pool should be created")
+			defer mock.Close()
+			orgID, sessionID, changesetID := uuid.New(), uuid.New(), uuid.New()
+			row := newPRTestChangesetRow(changesetID, sessionID, orgID, false, nil, time.Now().UTC())
+			row[7] = tt.status
+			mock.ExpectQuery("SELECT .*FROM session_changesets").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(prTestChangesetColumns).AddRow(row...))
+			svc := &PRService{changesets: db.NewSessionChangesetStore(mock)}
+
+			err = svc.ensureChangesetMergeable(context.Background(), models.PullRequest{OrgID: orgID, SessionID: &sessionID, ChangesetID: &changesetID})
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr, "an abandoned changeset's pull request should not be mergeable")
+			} else {
+				require.NoError(t, err, "an active changeset without a parent should stay mergeable")
+			}
+			require.NoError(t, mock.ExpectationsWereMet(), "the check should load only the pull request's changeset")
+		})
+	}
+}
+
 func TestPRServiceMergePullRequestErrorsWhenInitialLoadFails(t *testing.T) {
 	t.Parallel()
 

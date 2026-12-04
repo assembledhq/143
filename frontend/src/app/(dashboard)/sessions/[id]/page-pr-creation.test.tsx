@@ -849,7 +849,7 @@ describe('SessionDetailPage PR creation', () => {
     expect(await screen.findByRole('button', { name: 'Push changes' })).toBeInTheDocument();
   });
 
-  it('hides Push changes on the source pull request a split acceptance abandoned', async () => {
+  it('replaces PR actions with a notice on the source pull request a split acceptance abandoned', async () => {
     const now = '2026-07-15T12:00:00Z';
     const abandonedID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     const promotedID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
@@ -889,10 +889,12 @@ describe('SessionDetailPage PR creation', () => {
 
     renderWithProviders(<SessionDetailContent id={detail.id} />, { searchParams: { changeset: abandonedID } });
 
-    // The PR actions bar, where Push changes would appear, has rendered for the
-    // abandoned row's pull request.
-    expect(await screen.findByRole('button', { name: /Merge when ready/ })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Push changes' })).not.toBeInTheDocument();
+    // The abandoned row's pull request is still open on GitHub with the
+    // unsplit diff, so neither push nor merge may be offered for it.
+    expect(await screen.findByText(/replaced by the split/)).toBeInTheDocument();
+    for (const name of ['Push changes', /^Merge$/, /Merge when ready/]) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
   });
 
   it('does not offer the primary branch recovery on a selected split pull request', async () => {

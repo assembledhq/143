@@ -4177,6 +4177,9 @@ export function SessionDetailContent({ id }: { id: string }) {
     onError: (error) => toast.error(error instanceof Error ? error.message : "Preview could not be started"),
   });
   const selectedIsPrimary = selectedChangeset?.is_primary !== false;
+  // Accepting a split abandons the original changeset but leaves its pull
+  // request open on GitHub with the unsplit diff, so it offers no PR actions.
+  const selectedIsAbandoned = selectedChangeset?.status === "abandoned";
   selectedIsPrimaryRef.current = selectedIsPrimary;
   // The primary changeset keeps the legacy null-tolerant PR lookup: sending a
   // changeset_id would route the backend to GetByChangesetID, which cannot
@@ -6450,7 +6453,7 @@ export function SessionDetailContent({ id }: { id: string }) {
       canPush: selectedIsPrimary && !prHealthActionsBlocked && canShipPR && builderReviewAllowsPR && !builderTargetUnreviewable && hasPR && prStatus === "open" && !!session?.has_unpushed_changes && hasSnapshot && !isRunning && localPushState === "idle" && !pushChangesMutation.isPending && !continueFromPRBranchMutation.isPending,
       canFixTests: selectedIsPrimary && !prHealthActionsBlocked && canManagePR && hasRepairableFailedChecks(prHealth) && pendingPRAction === null,
       canResolveConflicts: selectedIsPrimary && !prHealthActionsBlocked && canManagePR && !!prHealth?.can_resolve_conflicts && pendingPRAction === null,
-      canMerge: !prHealthActionsBlocked && canManagePR && prHealthAllowsMerge(prHealth) && pendingPRAction === null,
+      canMerge: !selectedIsAbandoned && !prHealthActionsBlocked && canManagePR && prHealthAllowsMerge(prHealth) && pendingPRAction === null,
       onCreate: createPRFromKeyboard,
       onView: viewPRFromKeyboard,
       onPush: pushChangesFromKeyboard,
@@ -6693,7 +6696,19 @@ export function SessionDetailContent({ id }: { id: string }) {
   const detailActionIconSize = isMobileReviewViewport ? "icon-xs" : "icon-sm";
   // The PR summary leads the Overview column so actionable publication state
   // stays ahead of the agent's result summary.
-  const prOverviewSection = !pullRequestId ? null : prStatus === "open" ? (
+  const prOverviewSection = !pullRequestId ? null : prStatus === "open" && selectedIsAbandoned ? (
+    <section className="space-y-1.5" data-slot="pr-abandoned-section">
+      <SectionHeading
+        iconSlot="pr-abandoned-icon"
+        icon={<AlertTriangle className="h-4 w-4" />}
+        iconClassName="text-muted-foreground"
+        title={prNumber ? `PR #${prNumber} replaced by the split` : "PR replaced by the split"}
+      />
+      <p className="text-xs text-muted-foreground">
+        The accepted split replaced this pull request, which still contains the unsplit changes. Close it on GitHub; 143 will not push to or merge it.
+      </p>
+    </section>
+  ) : prStatus === "open" ? (
     prHealth ? (
       <PRHealthBanner
         health={prHealth}
