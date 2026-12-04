@@ -1098,8 +1098,7 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 		organizationPolicyScopeHints
 		ExpectedVersion *int `json:"expected_version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
@@ -1178,8 +1177,7 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 		Config json.RawMessage                   `json:"config"`
 		Source models.CodeReviewPolicyEditSource `json:"source,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if req.Source == "" {

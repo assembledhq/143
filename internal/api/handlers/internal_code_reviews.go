@@ -421,8 +421,7 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 		ExpectedVersion *int            `json:"expected_version"`
 		Reason          string          `json:"reason"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body", err)
+	if !decodeOrganizationPolicyRequest(w, r, io.LimitReader(r.Body, 1<<20), &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {

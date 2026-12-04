@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -42,8 +43,12 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		ExpectedVersion *int                              `json:"expected_version"`
 		Source          models.CodeReviewPolicyEditSource `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ExpectedVersion == nil || *req.ExpectedVersion < 0 || len(req.Config) == 0 {
-		writeError(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "config and a nonnegative expected_version are required")
+	const invalidRequest = "config and a nonnegative expected_version are required"
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "CODE_REVIEW_POLICY_INVALID", invalidRequest) {
+		return
+	}
+	if req.ExpectedVersion == nil || *req.ExpectedVersion < 0 || len(req.Config) == 0 {
+		writeError(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", invalidRequest)
 		return
 	}
 	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
@@ -163,4 +168,70 @@ func rejectRepositoryPolicyConfigScope(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 	return false
+}
+
+// Decode the first JSON value as before, checking scope-bearing members while
+// their original spelling and order are still available.
+func decodeOrganizationPolicyRequest(w http.ResponseWriter, r *http.Request, body io.Reader, dst any, invalidCode, invalidMessage string) bool {
+	var raw json.RawMessage
+	err := json.NewDecoder(body).Decode(&raw)
+	if err == nil {
+		var duplicate string
+		duplicate, err = duplicateOrganizationPolicyScopeMember(raw, true)
+		if duplicate != "" {
+			writeErrorWithDetails(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "policy scope members may be specified only once", map[string]string{"field": duplicate})
+			return false
+		}
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, dst)
+	}
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, invalidCode, invalidMessage, err)
+		return false
+	}
+	return true
+}
+
+func duplicateOrganizationPolicyScopeMember(raw json.RawMessage, envelope bool) (string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return "", err
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return "", err
+		}
+		key := token.(string) // JSON object keys are strings.
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return "", err
+		}
+		var member string
+		switch {
+		case strings.EqualFold(key, "scope"):
+			member = "scope"
+		case strings.EqualFold(key, "repository_id"):
+			member = "repository_id"
+		case strings.EqualFold(key, "policy_repository_id"):
+			member = "policy_repository_id"
+		case envelope && strings.EqualFold(key, "config"):
+			member = "config"
+		default:
+			continue
+		}
+		if seen[member] {
+			return member, nil
+		}
+		seen[member] = true
+		if member == "config" {
+			if duplicate, err := duplicateOrganizationPolicyScopeMember(value, false); duplicate != "" || err != nil {
+				return duplicate, err
+			}
+		}
+	}
+	return "", nil
 }
