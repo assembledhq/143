@@ -239,8 +239,10 @@ async function run(
       // Fire the coalesced follow-up through the entry's currently-registered
       // fns (refreshed on every dispatch), so a caller who queued mid-flight
       // with updated mutationFn/applyOptimistic drives the next run.
-      if (saved && deepEqual(vars, next)) {
-        // The completed request already saved the exact queued edit.
+      // A coalescer can attach changed-field patches that do not appear in
+      // the display values. Let its mutation function send the queued edit.
+      if (saved && !entry.coalesce && deepEqual(vars, next)) {
+        // The completed request already saved this plain replacement.
         emit(entry, "saved", nextOwnerIds);
       } else {
         void run(queryClient, entry, next, queryKey, nextOwnerIds);
@@ -304,7 +306,7 @@ export function useAutosave<TVars>({
   onSuccess,
 }: UseAutosaveOptions<TVars>): UseAutosaveResult<TVars> {
   const queryClient = useQueryClient();
-  const [status, setStatus] = useState<AutosaveStatus>("idle");
+  const [indicator, setIndicator] = useState<{ key: string; client: QueryClient; status: AutosaveStatus } | null>(null);
   const hookIDRef = useRef<string | null>(null);
   if (hookIDRef.current === null) {
     autosaveListenerID += 1;
@@ -354,6 +356,7 @@ export function useAutosave<TVars>({
   const selectionVersion = useSyncExternalStore(subscribeActiveOrg, getActiveOrgSelectionVersion, () => 0);
   const organizationId = getActiveOrgId();
   const serializedKey = hashKey([organizationId, selectionVersion, queryKey]);
+  const status = indicator?.key === serializedKey && indicator.client === queryClient ? indicator.status : "idle";
 
   // Subscribe to the shared queue's status so all hooks pointed at the same
   // queryKey see consistent saving/saved/error transitions.
@@ -363,15 +366,15 @@ export function useAutosave<TVars>({
       if (!ownerIds.has(hookIDRef.current!)) {
         return;
       }
-      setStatus(next);
+      setIndicator({ key: serializedKey, client: queryClient, status: next });
       if (lingerTimerRef.current) {
         clearTimeout(lingerTimerRef.current);
         lingerTimerRef.current = null;
       }
       if (next === "saved") {
-        lingerTimerRef.current = setTimeout(() => setStatus("idle"), SAVED_LINGER_MS);
+        lingerTimerRef.current = setTimeout(() => setIndicator(null), SAVED_LINGER_MS);
       } else if (next === "error") {
-        lingerTimerRef.current = setTimeout(() => setStatus("idle"), ERROR_LINGER_MS);
+        lingerTimerRef.current = setTimeout(() => setIndicator(null), ERROR_LINGER_MS);
       }
     };
     entry.listeners.add(listener);

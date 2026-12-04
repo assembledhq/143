@@ -4807,6 +4807,50 @@ describe("CodeReviewsPage", () => {
   });
 });
 
+it("saves the queued passing-checks safeguard when inline comments return to the in-flight value", async () => {
+  mockCodeReviewBaseHandlers();
+  let current = structuredClone(policy.config);
+  current.risk_policy.require_passing_checks = false;
+  let version = 1;
+  const writes: PolicyPatch[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: {
+      ...policy, org_id: "org-1", config: current, policy: { ...current, id: "policy-1", version },
+    } })),
+    http.patch(/\/api\/v1\/(?:code-review-policies|organizations\/org-1\/code-review-policy)$/, async ({ request }) => {
+      const { config } = await request.json() as { config: PolicyPatch };
+      writes.push(config);
+      if (writes.length === 1) await pending;
+      current = policyMerge(current as unknown as PolicyPatch, config) as unknown as CodeReviewPolicyConfig;
+      return HttpResponse.json({ data: { ...current, id: "policy-1", version: ++version } });
+    }),
+  );
+  const user = userEvent.setup();
+  try {
+    renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+    await user.click(await screen.findByRole("button", { name: /Approval criteria/i }));
+    await user.click(screen.getByRole("button", { name: /Quality gates/i }));
+    const limit = screen.getByRole("spinbutton", { name: "Inline comments" });
+    const editLimit = (n: string) => fireEvent.change(limit, { target: { value: n } });
+    editLimit("5");
+    fireEvent.blur(limit);
+    await waitFor(() => expect(writes).toEqual([{ inline_comment_limit: 5 }]));
+    const safeguard = screen.getByRole("switch", { name: "Require passing checks" });
+    await user.click(safeguard);
+    editLimit("6");
+    editLimit("5");
+    fireEvent.blur(limit);
+    release();
+    await waitFor(() => expect(writes).toEqual([{ inline_comment_limit: 5 }, { risk_policy: { require_passing_checks: true } }]));
+    expect(current.risk_policy.require_passing_checks).toBe(true);
+    await waitFor(() => expect(safeguard).toBeChecked());
+  } finally {
+    release();
+  }
+});
+
 it("autosaves scheduling recommendations as a changed-field patch with a version fence", async () => {
   const user = userEvent.setup();
   mockCodeReviewBaseHandlers();
