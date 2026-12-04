@@ -400,8 +400,10 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		}
 		// An automated handoff must not replace an already accepted human
 		// request with an automatic retry of the same pull request.
-		preservePendingManual := input.ChangeReason == captureIdentityChangeReason && input.AutomaticRecovery &&
-			state.PendingRequestID != nil && reviewAdmissionIsExplicit(pending.Input)
+		preservePendingManual := input.AutomaticRecovery && state.PendingRequestID != nil && reviewAdmissionIsExplicit(pending.Input)
+		// Capture handoff is the only recovery producer whose source is
+		// still active. Assessment fallback starts from a terminal source.
+		retireCaptureSource := preservePendingManual && input.ChangeReason == captureIdentityChangeReason
 		sourceSessionID := input.PriorSessionID
 		// Explicit request identity excludes mutable provider revisions. Redelivery
 		// remains idempotent after a push while genuinely different intent conflicts.
@@ -715,11 +717,11 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		applyScheduleWait(state, policy.Config, reviewAdmissionIsExplicit(input), approved, mode, now)
 		// Revoke obsolete target revisions in the same transaction as replacement
 		// intent. Actual thread cancellation follows commit.
-		if preservePendingManual {
+		if retireCaptureSource {
 			if err := db.RevokeScheduledCodeReviews(ctx, tx, input.OrgID, input.PullRequestID, "", &sourceSessionID, state); err != nil {
 				return err
 			}
-		} else if latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
+		} else if !preservePendingManual && latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
 			head := snapshot.HeadSHA
 			if latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force {
 				head = ""
