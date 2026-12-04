@@ -29,6 +29,7 @@ type legacyCodeReviewPublication struct {
 	Completion                 db.CompleteCodeReviewParams
 	NoWriteAttempted           bool `json:"no_write_attempted,omitempty"`
 	FormalApprovalNotAttempted bool `json:"formal_approval_not_attempted,omitempty"`
+	SummaryRestored            bool `json:"summary_restored,omitempty"`
 }
 
 type legacyCodeReviewReceiptReader interface {
@@ -90,6 +91,9 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 				return repaired, found, err
 			}
 			if repaired.SummaryRestored {
+				if err := legacyCodeReviewCheckpointStore(stores).RecordLegacyCodeReviewSummaryRestored(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+					return repaired, false, err
+				}
 				return repaired, false, fmt.Errorf("%w: %w", errLegacyPublicationRestored, codereviewsvc.ErrReviewIneligible)
 			}
 			return result, false, pendingLegacyCodeReviewReceipt("live review no longer authorizes the staged approval")
@@ -220,7 +224,7 @@ func recordLegacySendProof(ctx context.Context, stores *Stores, job runCodeRevie
 		return errors.Join(submitErr, legacyCodeReviewCheckpointStore(stores).RestoreLegacyCodeReviewUnstartedSend(saveCtx, job.OrgID, jobID, token,
 			job.SessionID, job.OutputKey, canProveNoWrite, canProveNoFormal))
 	}
-	return errors.Join(submitErr, legacyCodeReviewCheckpointStore(stores).SetLegacyCodeReviewPublicationSendProof(saveCtx, job.OrgID, jobID, token,
+	return errors.Join(submitErr, legacyCodeReviewCheckpointStore(stores).RestoreLegacyCodeReviewUnstartedSend(saveCtx, job.OrgID, jobID, token,
 		job.SessionID, job.OutputKey, false, preFormal))
 }
 
@@ -248,6 +252,9 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		metadata.PullRequestID != job.PullRequestID || metadata.ReviewOutputKey != job.OutputKey {
 		return db.ErrCodeReviewAssessmentState
 	}
+	if staged.SummaryRestored && !codeReviewMetadataTerminal(metadata.Status) {
+		return retireIneligibleFullReview(ctx, stores, services, job, nil, legacyApprovalWithdrawnReason)
+	}
 	if metadata.Status == models.CodeReviewSessionStatusCompleted {
 		reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
 		enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
@@ -259,7 +266,11 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 			return finishRetiredFullReview(ctx, stores, services, logger, job)
 		}
 	}
-	if codeReviewMetadataTerminal(metadata.Status) {
+	// An explicitly reclaimed exhausted controller can still reconcile its
+	// original receipt and repair a proven partial approval. It cannot resend.
+	readOnly := metadata.Status == models.CodeReviewSessionStatusFailed && request.ExistingReviewID > 0 &&
+		request.Decision == codereviewsvc.SubmitReviewDecisionApproved && !staged.NoWriteAttempted && !staged.SummaryRestored
+	if codeReviewMetadataTerminal(metadata.Status) && !readOnly {
 		return nil
 	}
 	summaryRestored := false
@@ -293,6 +304,9 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 				return verifyCodeReviewPublicationPolicy(lockCtx, fence, job.OrgID, job.RepositoryID, job.PolicyID, request.Decision)
 			})
 			if err == nil {
+				if readOnly {
+					return pendingLegacyCodeReviewReceipt("waiting to verify the original exhausted GitHub publication")
+				}
 				return errLegacyPublicationRevalidate
 			}
 			if staged.FormalApprovalNotAttempted && errors.Is(err, errFullAssessmentInputsChanged) && request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
@@ -305,6 +319,11 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 					err = nil
 				}
 				summaryRestored = result.SummaryRestored
+				if summaryRestored {
+					if saveErr := legacyCodeReviewCheckpointStore(stores).RecordLegacyCodeReviewSummaryRestored(lockCtx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); saveErr != nil {
+						return saveErr
+					}
+				}
 			}
 			if err != nil {
 				return err
@@ -397,6 +416,17 @@ func repairLegacyApprovalSummary(ctx context.Context, services *Services, reques
 		return codereviewsvc.SubmitReviewResult{}, false, errors.New("legacy review summary repair unavailable")
 	}
 	return reconciler.ReconcileLegacyPublication(ctx, request)
+}
+
+func checkOtherLegacyRollingApproval(ctx context.Context, tx db.DBTX, orgID, prID, sessionID uuid.UUID) error {
+	held, err := db.NewCodeReviewStore(tx).HasUnresolvedLegacyRollingApproval(ctx, orgID, prID, nil, &sessionID)
+	if err != nil {
+		return err
+	}
+	if held {
+		return pendingLegacyCodeReviewReceipt("a previous GitHub approval publication must be verified before publishing a replacement")
+	}
+	return nil
 }
 
 func pendingLegacyCodeReviewReceipt(reason string) error {

@@ -70,9 +70,9 @@ func (s *CodeReviewStore) BeginLegacyCodeReviewPublicationSend(ctx context.Conte
 	`, orgID, jobID, token, sessionID, outputKey).Scan(&id)
 }
 
-// RestoreLegacyCodeReviewUnstartedSend restores the affirmative facts consumed
-// by a locally aborted send, even if its lease has since expired. The caller
-// must still hold the PR publication lock and have made no provider call.
+// RestoreLegacyCodeReviewUnstartedSend records affirmative evidence about a
+// write or formal approval that never started, even if the lease expired. The
+// caller must hold the PR publication lock and own the exact provider attempt.
 func (s *CodeReviewStore) RestoreLegacyCodeReviewUnstartedSend(ctx context.Context, orgID, jobID, attemptToken, sessionID uuid.UUID, outputKey string, noWrite, noFormal bool) error {
 	var id uuid.UUID
 	return s.db.QueryRow(ctx, `
@@ -85,6 +85,40 @@ func (s *CodeReviewStore) RestoreLegacyCodeReviewUnstartedSend(ctx context.Conte
 		  AND payload#>>'{legacy_publication,send_attempt_token}'=$3::text
 		RETURNING id
 	`, orgID, jobID, attemptToken, sessionID, outputKey, noWrite, noFormal).Scan(&id)
+}
+
+// HasUnresolvedLegacyRollingApproval guards the marker needed to settle an
+// attempted rolling approval, including after the original job exhausts retries.
+func (s *CodeReviewStore) HasUnresolvedLegacyRollingApproval(ctx context.Context, orgID, prID uuid.UUID, onlySessionID, exceptSessionID *uuid.UUID) (bool, error) {
+	var held bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1
+		FROM code_review_session_metadata m
+		JOIN jobs j ON j.org_id=m.org_id AND j.queue='agent' AND j.job_type='run_code_review'
+		  AND j.dedupe_key='code_review:'||m.review_output_key
+		  AND j.payload->>'session_id'=m.session_id::text
+		  AND j.payload->>'review_output_key'=m.review_output_key
+		WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.status<>'completed'
+		  AND ($3::uuid IS NULL OR m.session_id=$3) AND ($4::uuid IS NULL OR m.session_id<>$4)
+		  AND j.payload#>>'{legacy_publication,Request,Decision}'='approved'
+		  AND j.payload#>>'{legacy_publication,Request,ExistingReviewID}' NOT IN ('0','')
+		  AND j.payload#>'{legacy_publication,no_write_attempted}' IS DISTINCT FROM 'true'::jsonb
+		  AND j.payload#>'{legacy_publication,summary_restored}' IS DISTINCT FROM 'true'::jsonb
+	)`, orgID, prID, onlySessionID, exceptSessionID).Scan(&held)
+	return held, err
+}
+
+// RecordLegacyCodeReviewSummaryRestored releases the marker hold only when the
+// provider verified restoration and the original job still owns the attempt.
+func (s *CodeReviewStore) RecordLegacyCodeReviewSummaryRestored(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `
+		UPDATE jobs SET payload=jsonb_set(payload,'{legacy_publication,summary_restored}','true'::jsonb)
+		WHERE org_id=$1 AND id=$2 AND lock_token=$3 AND status='running' AND job_type='run_code_review'
+		  AND lease_expires_at > clock_timestamp()
+		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
+		  AND payload#>'{legacy_publication,formal_approval_not_attempted}' = 'true'::jsonb
+		RETURNING id`, orgID, jobID, token, sessionID, outputKey).Scan(&id)
 }
 
 // CheckLegacyCodeReviewPublicationJob verifies the live controller without

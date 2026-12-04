@@ -803,6 +803,9 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 			mock.ExpectExec("SELECT pg_advisory_xact_lock").
 				WithArgs(pgx.NamedArgs{"lock_key": "code_review_status_comment:" + orgID.String() + ":" + pullRequestID.String()}).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))
+			mock.ExpectQuery("(?s)SELECT EXISTS.*legacy_publication.*summary_restored").
+				WithArgs(orgID, pullRequestID, (*uuid.UUID)(nil), &sessionID).
+				WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectCommit()
 			mock.ExpectQuery("(?s)UPDATE code_review_session_metadata.*github_review_id = @github_review_id").
 				WithArgs(pgx.NamedArgs{

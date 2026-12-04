@@ -101,6 +101,9 @@ type scheduledReviewIntent struct {
 	// Intake may arrive between a wake's hydration and dispatch transactions.
 	// Only a locked snapshot refresh clears this marker.
 	NeedsSnapshot bool `json:"needs_snapshot,omitempty"`
+	// Link a retired automatic source for status display when the pending
+	// request still carries its original human provenance.
+	ReplacementStatusSourceID *uuid.UUID `json:"replacement_status_source_id,omitempty"`
 }
 
 func reviewRequestHash(prID uuid.UUID, mode models.CodeReviewRequestMode, context *ReviewRequestContext, force bool) (string, error) {
@@ -678,7 +681,13 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		if _, err = tx.Exec(ctx, `UPDATE code_review_requests SET target_generation=$3 WHERE org_id=$1 AND pull_request_id=$2 AND status IN ('pending','joined')`, input.OrgID, input.PullRequestID, state.Generation); err != nil {
 			return err
 		}
-		state.PendingInput, err = db.EncodeCodeReviewScheduleInput(scheduledReviewIntent{Input: input, Mode: mode, Force: force, RequesterID: requesterID, Inputs: inputs})
+		intent := scheduledReviewIntent{Input: input, Mode: mode, Force: force, RequesterID: requesterID, Inputs: inputs}
+		if retireCaptureSource {
+			intent.ReplacementStatusSourceID = &sourceSessionID
+		} else if requestID == uuid.Nil {
+			intent.ReplacementStatusSourceID = pending.ReplacementStatusSourceID
+		}
+		state.PendingInput, err = db.EncodeCodeReviewScheduleInput(intent)
 		if err != nil {
 			return err
 		}

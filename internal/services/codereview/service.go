@@ -328,6 +328,17 @@ func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, curre
 	if err := validateRetrySource(failed); err != nil {
 		return RetryReviewResult{}, err
 	}
+	if reviews, ok := s.metadata.(legacyRollingApprovalReader); ok {
+		held, err := reviews.HasUnresolvedLegacyRollingApproval(ctx, input.OrgID, failed.PullRequestID, nil, nil)
+		if err != nil {
+			return RetryReviewResult{}, fmt.Errorf("check previous legacy approval before retry: %w", err)
+		}
+		if held {
+			return RetryReviewResult{}, &RetryReviewConflictError{
+				Code: RetryReviewConflictNewerAttempt, Message: "A previous review publication still needs to be verified before retrying.",
+			}
+		}
+	}
 	approved, err := s.metadata.HasApprovedByPullRequest(ctx, input.OrgID, failed.PullRequestID)
 	if err != nil {
 		return RetryReviewResult{}, fmt.Errorf("check prior code review approval before retry: %w", err)
@@ -432,6 +443,11 @@ func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, curre
 	if started.IgnoredReason == "policy_disabled" {
 		return RetryReviewResult{}, &RetryReviewConflictError{
 			Code: RetryReviewConflictPolicyOff, Message: "Code review is disabled by the current policy.",
+		}
+	}
+	if started.IgnoredReason == "publication_pending" {
+		return RetryReviewResult{}, &RetryReviewConflictError{
+			Code: RetryReviewConflictNewerAttempt, Message: "A previous review publication still needs to be verified before retrying.",
 		}
 	}
 	if started.Deferred && started.SessionID == uuid.Nil {
@@ -1000,6 +1016,10 @@ func codeReviewRevisionRequestContext(raw json.RawMessage) *ReviewRequestContext
 	return normalizeReviewRequestContext(values.RequestContext)
 }
 
+type legacyRollingApprovalReader interface {
+	HasUnresolvedLegacyRollingApproval(context.Context, uuid.UUID, uuid.UUID, *uuid.UUID, *uuid.UUID) (bool, error)
+}
+
 func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, opts reviewStartOptions) (ReviewRequestedResult, error) {
 	source := opts.triggerSource
 	explicitOutputRoot := ""
@@ -1040,6 +1060,15 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 	}
 	if !resolved.Config.Enabled {
 		return ReviewRequestedResult{IgnoredReason: "policy_disabled", TriggerSource: source}, nil
+	}
+	if reviews, ok := s.metadata.(legacyRollingApprovalReader); ok {
+		held, err := reviews.HasUnresolvedLegacyRollingApproval(ctx, input.OrgID, input.PullRequestID, nil, nil)
+		if err != nil {
+			return ReviewRequestedResult{}, fmt.Errorf("check previous legacy approval publication: %w", err)
+		}
+		if held {
+			return ReviewRequestedResult{Deferred: true, IgnoredReason: "publication_pending", TriggerSource: source}, nil
+		}
 	}
 	if outputKey == "" {
 		outputKey = StableOutputKey(input.PullRequestID, input.HeadSHA, policy.ID, policy.Version)

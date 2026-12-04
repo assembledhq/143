@@ -544,6 +544,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.RecordLegacyCodeReviewSummaryRestored:sql:1",
+      "source_sha256": "90106f1f854f2e30639e537702363f90ca56c84cc7bdbd3860f1d2814ca6d861",
+      "classification": "lease-owned",
+      "action_0a": "Bind summary restoration to the exact running controller, live lease, tenant, session, output key and affirmative provider proof.",
+      "reason": "The verified summary repair releases the hold on a rolling review whose formal approval never started.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:115",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.RestageUnsentLegacyApproval:sql:1",
       "source_sha256": "6ba3a591b3ad839a41d20cde48ece362e858703848eefc954c65d210835a0fac",
       "classification": "lease-owned",
@@ -635,10 +646,10 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewStore.HasQueuedReplacement:sql:1",
-      "source_sha256": "29457128c520ea24308ebb48fb5928659ff34812caa1fa44a59a5b174ca4ba51",
+      "source_sha256": "e39df1b31f2534cceedbca32b4a2e34e1e6d378f8de051f19cbac19163496930",
       "classification": "observation",
       "action_0a": "Show pending replacement work only for the exact source session and pull request. A status comment does not own the starter or change its state.",
-      "reason": "A pending or running reassessment starter can confirm a replacement before it has a session ID.",
+      "reason": "A durable scheduled replacement or a pending reassessment starter can confirm a replacement before it has a session ID.",
       "evidence": [
         "internal/db/code_review_scheduling.go:94",
         "status in ( 'pending' , 'running' )"

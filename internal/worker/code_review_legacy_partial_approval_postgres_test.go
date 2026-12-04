@@ -78,6 +78,9 @@ func TestLegacyPartialApprovalRetiresAfterLiveDowngradePostgres(t *testing.T) {
 			} else {
 				_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, live.Decision, live.FinalReviewBody, nil, &live)
 			}
+			held, readErr := f.stores.CodeReviews.HasUnresolvedLegacyRollingApproval(ctx, f.job.OrgID, f.job.PullRequestID, nil, nil)
+			require.NoError(t, readErr, "read the original publication hold after recovery")
+			require.Equal(t, !tt.proof, held, "release only a verified repair and retain an ambiguous approval")
 			if !tt.proof {
 				var retry *RetryableError
 				require.ErrorAs(t, err, &retry, "a potentially sent formal approval remains pending reconciliation")

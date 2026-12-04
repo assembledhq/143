@@ -122,6 +122,7 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 			testSchedulingPolicyReplacementPreservesReviewNow(t, p, org, repo, pr, snapshot, true)
 		}},
 		{"accepted retry of automatic review keeps human authority", testSchedulingManualRetryRecovery},
+		{"dead-lettered rolling approval fences both retry entry points", testSchedulingUnresolvedLegacyApproval},
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
@@ -696,6 +697,15 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	retired, err := store.GetBySessionID(ctx, org, originalID)
 	require.NoError(t, err, "read the handoff source")
 	require.Equal(t, models.CodeReviewSessionStatusStale, retired.Status, "retire the outdated automatic source")
+	require.Equal(t, beforeIntent.Input.PriorSessionID, pending.Input.PriorSessionID, "keep the original manual request provenance")
+	if !assessmentFallback {
+		queued, err := store.HasQueuedReplacement(ctx, org, pr, originalID)
+		require.NoError(t, err, "read the same replacement evidence as the status comment")
+		require.True(t, queued, "the retired source should show the accepted manual replacement as queued")
+		unrelated, err := store.HasQueuedReplacement(ctx, org, pr, uuid.New())
+		require.NoError(t, err, "look up an unrelated source on this PR")
+		require.False(t, unrelated, "the manual request must not imply a replacement for other source sessions")
+	}
 	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type='run_code_review'
 		AND payload->>'session_id'=$2`, org, originalID.String())
 	require.NoError(t, err, "finish the retired review controller")
@@ -706,11 +716,44 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	require.NoError(t, err, "read the new current-policy review")
 	require.NotEqual(t, originalID, replacement.SessionID, "the outdated source cannot own the accepted request")
 	require.Equal(t, current.ID, replacement.PolicyID, "replacement uses the revised effective policy")
+	if !assessmentFallback {
+		queued, err := store.HasQueuedReplacement(ctx, org, pr, originalID)
+		require.NoError(t, err, "read replacement status after dispatch")
+		require.False(t, queued, "the queue-only status ends once the replacement has a session")
+	}
 	replay, err := service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "replay the accepted manual request after wake")
 	require.Equal(t, &replacement.SessionID, replay.SessionID, "original request identity resolves to the new review")
 	// Release the fixture's fleet-wide startup commitment before the next case.
 	completeSchedulingTeamReview(t, pool, org, replacement.SessionID)
+}
+
+func testSchedulingUnresolvedLegacyApproval(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	scheduled, _, sourceID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	legacy := NewService(store, store, db.NewSessionStore(pool), db.NewJobStore(pool), zerolog.Nop(), Config{})
+	legacy.SetRetryDependencies(db.NewPullRequestStore(pool), &pullRequestSyncerStub{})
+	_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='failed',retryable_failure=true
+		WHERE org_id=$1 AND session_id=$2`, org, sourceID)
+	require.NoError(t, err, "model an ambiguous review that exhausted the old retry window")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='dead_letter',payload=jsonb_set(payload,'{legacy_publication}',
+		'{"Request":{"Decision":"approved","ExistingReviewID":42},"no_write_attempted":false}'::jsonb)
+		WHERE org_id=$1 AND job_type='run_code_review' AND payload->>'session_id'=$2`, org, sourceID.String())
+	require.NoError(t, err, "retain the attempted rolling approval on the dead-lettered job")
+	for _, service := range []*Service{scheduled, legacy} {
+		_, err := service.RetryReview(ctx, RetryReviewInput{OrgID: org, SessionID: sourceID})
+		var conflict *RetryReviewConflictError
+		require.ErrorAs(t, err, &conflict, "both retry entry points must preserve the original receipt marker")
+		require.Equal(t, RetryReviewConflictNewerAttempt, conflict.Code, "a new publication cannot replace the prior unresolved review")
+	}
+	held, err := store.HasUnresolvedLegacyRollingApproval(ctx, uuid.New(), pr, nil, nil)
+	require.NoError(t, err, "read the claimed publication identity from another tenant")
+	require.False(t, held, "one tenant’s rolling approval cannot block another tenant")
+	latest, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the latest review after both rejected retries")
+	require.Equal(t, sourceID, latest.SessionID, "keep the original publication identity intact")
 }
 
 func testSchedulingManualRetryRecovery(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {

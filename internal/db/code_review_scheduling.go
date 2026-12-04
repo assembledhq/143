@@ -106,7 +106,8 @@ func (s *CodeReviewStore) HasQueuedReplacement(ctx context.Context, orgID, pullR
 	err := s.db.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_review_pr_state
 		WHERE org_id=$1 AND pull_request_id=$2 AND state IN ('waiting','running')
-		  AND pending_input #>> '{input,prior_session_id}'=$3::text
+		  AND (pending_input #>> '{input,prior_session_id}'=$3::text
+		       OR pending_input ->> 'replacement_status_source_id'=$3::text)
 	) OR EXISTS (
 		SELECT 1 FROM jobs
 		WHERE org_id=$1 AND queue='agent' AND job_type='start_code_review_reassessment'
@@ -516,6 +517,9 @@ func HasActiveCodeReviewSession(ctx context.Context, tx pgx.Tx, orgID, prID, ses
 }
 
 func hasActiveCodeReview(ctx context.Context, tx pgx.Tx, orgID, prID uuid.UUID, sessionID *uuid.UUID, enqueueGrace time.Duration) (bool, error) {
+	if held, err := NewCodeReviewStore(tx).HasUnresolvedLegacyRollingApproval(ctx, orgID, prID, sessionID, nil); err != nil || held {
+		return held, err
+	}
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=$1 AND a.pull_request_id=$2 AND ($4::uuid IS NULL OR a.session_id=$4) AND a.status IN ('reserved','running','publishing')) OR EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=$1 AND m.pull_request_id=$2 AND ($4::uuid IS NULL OR m.session_id=$4) AND (
  EXISTS(SELECT 1 FROM session_threads t WHERE t.org_id=m.org_id AND t.session_id=m.session_id AND t.status IN ('pending','running','awaiting_input')) OR

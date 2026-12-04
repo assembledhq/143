@@ -20,12 +20,14 @@ func TestLegacyPublicationChecksLiveLeaseAfterProviderPreparationPostgres(t *tes
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		expire     bool
-		wantWrites []string
+		name               string
+		expire             bool
+		expireBeforeFormal bool
+		wantWrites         []string
 	}{
 		{name: "renew while listing inline comments", wantWrites: []string{http.MethodPost, http.MethodPut}},
 		{name: "expired lease cannot mutate after listing", expire: true},
+		{name: "expired lease retains proof when formal approval never started", expireBeforeFormal: true, wantWrites: []string{http.MethodPost, http.MethodPut}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -42,6 +44,9 @@ func TestLegacyPublicationChecksLiveLeaseAfterProviderPreparationPostgres(t *tes
 				InstallationID: 1, Repository: "example/repo", PullNumber: 1, HeadSHA: f.job.HeadSHA, OutputKey: f.job.OutputKey,
 				ExistingReviewID: 42, Decision: codereviewsvc.SubmitReviewDecisionCommentOnly, Body: "Synthetic outcome",
 				Comments: []codereviewsvc.SubmitReviewComment{{Path: "example.go", Line: 1, DedupeKey: "finding", Body: "Synthetic finding"}},
+			}
+			if tt.expireBeforeFormal {
+				req.Decision = codereviewsvc.SubmitReviewDecisionApproved
 			}
 			payload, err := json.Marshal(legacyCodeReviewPublication{Request: req, NoWriteAttempted: true})
 			require.NoError(t, err, "marshal the original publication intent")
@@ -67,6 +72,12 @@ func TestLegacyPublicationChecksLiveLeaseAfterProviderPreparationPostgres(t *tes
 						require.NoError(t, err, "lease renewal must complete while the provider is reading")
 						require.True(t, ok, "the same controller retains its lease")
 					}
+					body = `[]`
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews"):
+					require.True(t, tt.expireBeforeFormal, "only the rolling approval looks up a formal receipt")
+					_, err := pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=clock_timestamp()-interval '1 second'
+						WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+					require.NoError(t, err, "expire the lease after applying the rolling summary")
 					body = `[]`
 				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
 					writes = append(writes, r.Method)
@@ -96,6 +107,15 @@ func TestLegacyPublicationChecksLiveLeaseAfterProviderPreparationPostgres(t *tes
 				require.NoError(t, pool.QueryRow(ctx, `SELECT (payload#>>'{legacy_publication,no_write_attempted}')::boolean
 					FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&noWrite), "load restored proof")
 				require.True(t, noWrite, "keep affirmative proof despite the expired lease")
+			} else if tt.expireBeforeFormal {
+				require.ErrorIs(t, err, codereviewsvc.ErrReviewFormalApprovalNotAttempted, "prove the formal POST never started")
+				var noWrite, noFormal bool
+				require.NoError(t, pool.QueryRow(ctx, `SELECT (payload#>>'{legacy_publication,no_write_attempted}')::boolean,
+					(payload#>>'{legacy_publication,formal_approval_not_attempted}')::boolean
+					FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&noWrite, &noFormal),
+					"read the original attempt’s checkpoint after the lease expires")
+				require.False(t, noWrite, "the summary and inline writes already occurred")
+				require.True(t, noFormal, "preserve affirmative proof of the formal request’s absence")
 			} else {
 				require.NoError(t, err, "submit the rolling review with uninterrupted lease renewal")
 			}
