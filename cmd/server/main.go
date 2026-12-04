@@ -1953,7 +1953,6 @@ func buildServices(
 	)
 	codeReviewSubmitter := codereviewsvc.NewGitHubSubmitter(
 		ghSvc,
-		codereviewsvc.WithGitHubSubmitterAppSlug(cfg.GitHubAppSlug),
 		codereviewsvc.WithGitHubSubmitterHTTPClient(githubtelemetry.NewControlledHTTPClient(15*time.Second, logger, githubRateLimitController, "code_review")),
 	)
 	codeReviewInputCapture := codereviewsvc.NewAssessmentInputCaptureService(codeReviewLifecycleStore, pullRequestStore, repoStore, orgStore, prService, codeReviewVisualEvidence, codeReviewSubmitter)
