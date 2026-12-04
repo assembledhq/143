@@ -142,6 +142,36 @@ func TestRepositoryPolicyAllowsLiteralNULNotation(t *testing.T) {
 	require.Equal(t, `Look for literal \u0000 notation`, config.ReviewInstructions, "preserve the literal notation")
 }
 
+func TestRepositoryPolicyValidatesRawJSONUnicode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, value, want, errorText string
+	}{
+		{name: "unpaired high", value: `"contains \uD800"`, errorText: "unpaired Unicode surrogate"},
+		{name: "unpaired low", value: `"contains \udc00"`, errorText: "unpaired Unicode surrogate"},
+		{name: "separated pair", value: `"\ud800x\udc00"`, errorText: "unpaired Unicode surrogate"},
+		{name: "high followed by literal escape", value: `"\ud800\\udc00"`, errorText: "unpaired Unicode surrogate"},
+		{name: "valid surrogate pair", value: `"\ud800\udc00"`, want: "\U00010000"},
+		{name: "valid replacement character", value: `"\ufffd"`, want: "\uFFFD"},
+		{name: "escaped literal text", value: `"\\uD800"`, want: `\uD800`},
+		{name: "invalid raw UTF-8", value: "\"\xff\"", errorText: "valid UTF-8"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			config, err := ComposeCodeReviewRepositoryPolicy(DefaultCodeReviewPolicyConfig(), map[string]json.RawMessage{
+				"review_instructions": json.RawMessage(tt.value),
+			})
+			if tt.errorText != "" {
+				require.ErrorContains(t, err, tt.errorText, "reject text Go would silently replace before JSONB storage")
+				return
+			}
+			require.NoError(t, err, "valid Unicode and literal escape notation remain supported")
+			require.Equal(t, tt.want, config.ReviewInstructions, "preserve the decoded policy value")
+		})
+	}
+}
+
 func TestCodeReviewRepositoryAgentReasoningDefaults(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

@@ -188,12 +188,24 @@ The repository settings write flag only governs policy edits. A normal rolling
 deploy starts candidate workers before it retires old generations, and the
 retirement check cannot account for publication retries queued without an owner.
 
-Before starting candidate workers, pause intake for the affected legacy review
-paths, including automatic review requests and manual retries, while the
-outgoing workers can still finish their owned reviews and due retries. Leave
-unrelated queues serving. Confirm no new affected review is admitted and inspect
-both active jobs and recently ended attempts. Run this read-only query for each
-affected organization. Set `org_id` and `inspect_since` as psql variables, with
+Pause affected legacy review intake, including automatic review requests and
+manual retries. Let outgoing workers finish the publications they already own
+and assess due retries through normal recovery. Leave unrelated queues serving
+through workers outside this cutover.
+
+Before the final receipt check, fence new claims by every outgoing worker
+generation that can consume the affected jobs. Use `worker-deployctl mark-draining`
+on those exact generations and verify the
+[drain intent and claim state](code-review-recovery.md#contain-old-worker-generations-before-retrying-reviews).
+Wait for any in-flight affected publications to finish their attempt. If an
+outgoing binary cannot prove it honors the claim fence, stop that generation
+gracefully before the final check. If those workers share a general queue, plan
+the hold for that worker pool. Unaffected installations do not need this hold.
+Do not start candidate workers until the post-fence inventory and provider
+checks are complete.
+
+Run this read-only query for each affected organization after the outgoing claim
+fence is in place. Set `org_id` and `inspect_since` as psql variables, with
 the latter covering the incident or rollout preparation window.
 
 ```sql
@@ -229,10 +241,12 @@ summary only with affirmative evidence the formal POST never started. Keep
 ambiguous attempts read-only for operator investigation. A fresh approval
 requires current eligibility.
 
-Resume the affected intake after all candidate attempts have settled or been
-shown never to have modified GitHub, no outgoing worker can claim new legacy
-publication work, and the upgraded worker is healthy. Keep the original jobs,
-markers, and receipts during the transition.
+After any additional outgoing-worker recovery, reapply the claim fence, wait
+for in-flight publications, and repeat the final inventory and provider check.
+Start candidate workers only after all affected candidate attempts have settled
+or been shown never to have modified GitHub, and no outgoing worker can still
+claim or publish them. Resume affected intake once the upgraded workers are
+healthy. Preserve the original jobs, markers, and receipts through cutover.
 
 #### Migration 399 lock contention
 

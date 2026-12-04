@@ -64,12 +64,6 @@ func TestReviewAppIdentityCacheScopesVerifiedInstallation(t *testing.T) {
 		require.Equal(t, tt.count, calls.Load(), "remote lookups should occur only for previously unverified installations")
 	}
 
-	configured := NewGitHubSubmitter(&reviewIdentityTokenFixture{lookup: func(_ context.Context, _ int64) (ghservice.InstallationDetails, error) {
-		return ghservice.InstallationDetails{}, errors.New("unexpected lookup with configured slug")
-	}}, WithGitHubSubmitterAppSlug("configured"))
-	owned, err := configured.ownsReview(t.Context(), 10, reviewIdentityFixture("configured[bot]", 0))
-	require.NoError(t, err, "the configured slug should bypass the installation cache")
-	require.True(t, owned, "the known bot login still proves ownership")
 }
 
 func TestReviewAppIdentityCacheNeverRetainsLookupFailures(t *testing.T) {

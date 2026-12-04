@@ -79,6 +79,18 @@ func (s *CodeReviewScheduleStore) GetLatestFullBaseline(ctx context.Context, org
 	return pgx.CollectOneRow(rows, pgx.RowToStructByName[models.CodeReviewAssessment])
 }
 
+// HasAcceptedReviewRetry reports explicit authorization bound to the retry's
+// replacement session, even when its inherited trigger was automatic.
+func (s *CodeReviewScheduleStore) HasAcceptedReviewRetry(ctx context.Context, orgID, repoID, prID, sessionID uuid.UUID) (bool, error) {
+	var accepted bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM code_review_requests
+			WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3 AND session_id=$4
+			  AND source_kind='retry' AND status='satisfied' AND retry_of_session_id IS NOT NULL)
+	`, orgID, repoID, prID, sessionID).Scan(&accepted)
+	return accepted, err
+}
+
 func (s *CodeReviewScheduleStore) GetAssessmentByID(ctx context.Context, orgID, assessmentID uuid.UUID) (models.CodeReviewAssessment, error) {
 	rows, err := s.db.Query(ctx, `SELECT * FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, orgID, assessmentID)
 	if err != nil {
@@ -94,7 +106,8 @@ func (s *CodeReviewStore) HasQueuedReplacement(ctx context.Context, orgID, pullR
 	err := s.db.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_review_pr_state
 		WHERE org_id=$1 AND pull_request_id=$2 AND state IN ('waiting','running')
-		  AND pending_input #>> '{input,prior_session_id}'=$3::text
+		  AND (pending_input #>> '{input,prior_session_id}'=$3::text
+		       OR pending_input ->> 'replacement_status_source_id'=$3::text)
 	) OR EXISTS (
 		SELECT 1 FROM jobs
 		WHERE org_id=$1 AND queue='agent' AND job_type='start_code_review_reassessment'
@@ -504,6 +517,9 @@ func HasActiveCodeReviewSession(ctx context.Context, tx pgx.Tx, orgID, prID, ses
 }
 
 func hasActiveCodeReview(ctx context.Context, tx pgx.Tx, orgID, prID uuid.UUID, sessionID *uuid.UUID, enqueueGrace time.Duration) (bool, error) {
+	if held, err := NewCodeReviewStore(tx).HasUnresolvedLegacyRollingApproval(ctx, orgID, prID, sessionID, nil); err != nil || held {
+		return held, err
+	}
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=$1 AND a.pull_request_id=$2 AND ($4::uuid IS NULL OR a.session_id=$4) AND a.status IN ('reserved','running','publishing')) OR EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=$1 AND m.pull_request_id=$2 AND ($4::uuid IS NULL OR m.session_id=$4) AND (
  EXISTS(SELECT 1 FROM session_threads t WHERE t.org_id=m.org_id AND t.session_id=m.session_id AND t.status IN ('pending','running','awaiting_input')) OR
