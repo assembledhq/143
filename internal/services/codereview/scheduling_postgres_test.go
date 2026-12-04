@@ -115,7 +115,14 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 	}{
 		{"repository policy is selected at intake and dispatch", testRepositoryPolicySchedule},
 		{"policy change keeps new same-head review requests pending", testSchedulingJoinAfterPolicyChange},
-		{"automatic policy replacement preserves pending Review now", testSchedulingPolicyReplacementPreservesReviewNow},
+		{"automatic policy replacement preserves pending Review now", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testSchedulingPolicyReplacementPreservesReviewNow(t, p, org, repo, pr, snapshot, false)
+		}},
+		{"automatic assessment fallback preserves pending Review now", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testSchedulingPolicyReplacementPreservesReviewNow(t, p, org, repo, pr, snapshot, true)
+		}},
+		{"accepted retry of automatic review keeps human authority", testSchedulingManualRetryRecovery},
+		{"dead-lettered rolling approval fences both retry entry points", testSchedulingUnresolvedLegacyApproval},
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
@@ -600,13 +607,34 @@ func testSchedulingJoinAfterPolicyChange(t *testing.T, pool *pgxpool.Pool, org, 
 	require.Equal(t, ReviewRequestedResult{Processed: true, Reused: true, SessionID: next.SessionID}, intake, "the GitHub delivery retains its completed new-policy session")
 }
 
-func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture, assessmentFallback bool) {
 	t.Helper()
 	ctx := t.Context()
 	service, claim, originalID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
 	store := db.NewCodeReviewStore(pool)
 	original, err := store.MarkRunning(ctx, org, originalID)
 	require.NoError(t, err, "keep the original review running on the unchanged PR head")
+	const manualQuestion = "Check the accepted manual question"
+	_, err = pool.Exec(ctx, `UPDATE sessions
+		SET revision_context=jsonb_set(revision_context,'{request_context}',jsonb_build_object('source','ui','body',$3::text))
+		WHERE org_id=$1 AND id=$2`, org, originalID, manualQuestion)
+	require.NoError(t, err, "give the old review the same question so only the policy change prevents a join")
+	var assessment models.CodeReviewAssessment
+	if assessmentFallback {
+		_, err = pool.Exec(ctx, `UPDATE code_review_session_metadata SET trigger_source='auto_policy' WHERE org_id=$1 AND session_id=$2`, org, originalID)
+		require.NoError(t, err, "record the automatic trigger before preparing the fallback")
+		assessments := db.NewCodeReviewAssessmentStore(pool)
+		assessment, _, err = assessments.Create(ctx, models.CodeReviewAssessmentCapture{
+			OrgID: org, RepositoryID: repo, PullRequestID: pr, PolicyID: original.PolicyID, SessionID: originalID,
+			Generation: 1, BaseSHA: snapshot.snapshot.BaseSHA, BaseRef: snapshot.snapshot.BaseRef, HeadSHA: snapshot.snapshot.HeadSHA,
+			InputVersion: 1, CodeDigest: "code", ContractDigest: "contract", IntentDigest: "intent", VisualDigest: "visual",
+			RequestDigest: "automatic-request", GateDigest: "gate", InputDigest: "input", InputManifest: json.RawMessage(`{"request":{"substantive_text":"Original automatic analysis"}}`),
+			ReviewScope: models.CodeReviewScopeFull, RouteReason: models.CodeReviewRouteInitialFull, PublicationKey: original.ReviewOutputKey,
+		})
+		require.NoError(t, err, "save the running full assessment under the old policy")
+		require.NoError(t, assessments.MarkRunning(ctx, org, assessment.ID, assessment.Generation, assessment.InputDigest),
+			"start the original automatic assessment before the policy change")
+	}
 	config := models.DefaultCodeReviewPolicyConfig()
 	zero := 0
 	config.SchedulingPolicy = &models.CodeReviewSchedulingPolicy{AutomaticReReview: new(false), QuietPeriodSeconds: &zero, MinimumIntervalSeconds: &zero}
@@ -617,7 +645,7 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	requester := uuid.New()
 	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
 	require.NoError(t, err, "seed the dashboard reviewer")
-	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow, Reason: manualQuestion}
 	accepted, err := service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "accept Review now under the revised policy")
 	require.Equal(t, models.CodeReviewRequestQueued, accepted.Disposition, "an old-policy review must not satisfy the manual request")
@@ -627,10 +655,33 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	var beforeIntent scheduledReviewIntent
 	require.NoError(t, json.Unmarshal(before.PendingInput, &beforeIntent), "decode original dispatch mode and force preference")
 
-	handoff := ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, PriorSessionID: originalID,
-		TriggerSource: models.CodeReviewTriggerSourceAutoPolicy}
-	_, err = service.QueueCapturedIdentityReplacement(ctx, handoff)
-	require.NoError(t, err, "retire the old automatic publication without replacing the accepted human request")
+	if assessmentFallback {
+		const reason = "inputs changed before publication"
+		assessments := db.NewCodeReviewAssessmentStore(pool)
+		require.NoError(t, assessments.Supersede(ctx, org, assessment.ID, assessment.Generation, assessment.InputDigest, "full_review:"+reason),
+			"leave the obsolete assessment terminal and unpublished")
+		_, err = store.MarkStale(ctx, org, originalID, reason)
+		require.NoError(t, err, "retire the original full review")
+		require.NoError(t, db.NewCodeReviewScheduleStore(pool).SettleAssessment(ctx, org, assessment.ID), "settle the old scheduler commitment")
+		config.Enabled = false
+		_, err = store.SavePolicy(ctx, org, config, nil)
+		require.NoError(t, err, "disable review after the requester was accepted")
+		require.NoError(t, service.FallbackAssessmentToFull(ctx, org, assessment.ID, reason),
+			"disabled automatic full fallback must preserve accepted human work")
+		held, err := service.GetSchedule(ctx, org, pr)
+		require.NoError(t, err, "load accepted work while policy is disabled")
+		require.Equal(t, before.PendingRequestID, held.PendingRequestID, "retain the same durable request while disabled")
+		require.NoError(t, service.FallbackAssessmentToFull(ctx, org, assessment.ID, reason),
+			"repeated fallback while disabled must be idempotent")
+		config.Enabled = true
+		current, err = store.SavePolicy(ctx, org, config, nil)
+		require.NoError(t, err, "restore review without unpausing automatic re-review")
+	} else {
+		handoff := ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, PriorSessionID: originalID,
+			TriggerSource: models.CodeReviewTriggerSourceAutoPolicy}
+		_, err = service.QueueCapturedIdentityReplacement(ctx, handoff)
+		require.NoError(t, err, "retire the old automatic publication without replacing the accepted human request")
+	}
 	after, err := service.GetSchedule(ctx, org, pr)
 	require.NoError(t, err, "read the intent selected for dispatch")
 	require.Equal(t, before.PendingRequestID, after.PendingRequestID, "the same accepted request must own the wake")
@@ -641,9 +692,20 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	require.Equal(t, models.CodeReviewReviewNow, pending.Mode, "retain the requested review mode")
 	require.Equal(t, &requester, pending.RequesterID, "retain the human who authorized dispatch")
 	require.Equal(t, beforeIntent.Force, pending.Force, "the automatic handoff must not promote the user's request into a forced full review")
+	require.Equal(t, beforeIntent.Input.RequestContext, pending.Input.RequestContext, "retain the manual question and options")
+	require.Equal(t, beforeIntent.Input.GitHubDeliveryID, pending.Input.GitHubDeliveryID, "retain the manual delivery identity")
 	retired, err := store.GetBySessionID(ctx, org, originalID)
 	require.NoError(t, err, "read the handoff source")
 	require.Equal(t, models.CodeReviewSessionStatusStale, retired.Status, "retire the outdated automatic source")
+	require.Equal(t, beforeIntent.Input.PriorSessionID, pending.Input.PriorSessionID, "keep the original manual request provenance")
+	if !assessmentFallback {
+		queued, err := store.HasQueuedReplacement(ctx, org, pr, originalID)
+		require.NoError(t, err, "read the same replacement evidence as the status comment")
+		require.True(t, queued, "the retired source should show the accepted manual replacement as queued")
+		unrelated, err := store.HasQueuedReplacement(ctx, org, pr, uuid.New())
+		require.NoError(t, err, "look up an unrelated source on this PR")
+		require.False(t, unrelated, "the manual request must not imply a replacement for other source sessions")
+	}
 	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type='run_code_review'
 		AND payload->>'session_id'=$2`, org, originalID.String())
 	require.NoError(t, err, "finish the retired review controller")
@@ -654,10 +716,88 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	require.NoError(t, err, "read the new current-policy review")
 	require.NotEqual(t, originalID, replacement.SessionID, "the outdated source cannot own the accepted request")
 	require.Equal(t, current.ID, replacement.PolicyID, "replacement uses the revised effective policy")
+	if !assessmentFallback {
+		queued, err := store.HasQueuedReplacement(ctx, org, pr, originalID)
+		require.NoError(t, err, "read replacement status after dispatch")
+		require.False(t, queued, "the queue-only status ends once the replacement has a session")
+	}
 	replay, err := service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "replay the accepted manual request after wake")
 	require.Equal(t, &replacement.SessionID, replay.SessionID, "original request identity resolves to the new review")
 	// Release the fixture's fleet-wide startup commitment before the next case.
+	completeSchedulingTeamReview(t, pool, org, replacement.SessionID)
+}
+
+func testSchedulingUnresolvedLegacyApproval(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	scheduled, _, sourceID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	legacy := NewService(store, store, db.NewSessionStore(pool), db.NewJobStore(pool), zerolog.Nop(), Config{})
+	legacy.SetRetryDependencies(db.NewPullRequestStore(pool), &pullRequestSyncerStub{})
+	_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='failed',retryable_failure=true
+		WHERE org_id=$1 AND session_id=$2`, org, sourceID)
+	require.NoError(t, err, "model an ambiguous review that exhausted the old retry window")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='dead_letter',payload=jsonb_set(payload,'{legacy_publication}',
+		'{"Request":{"Decision":"approved","ExistingReviewID":42},"no_write_attempted":false}'::jsonb)
+		WHERE org_id=$1 AND job_type='run_code_review' AND payload->>'session_id'=$2`, org, sourceID.String())
+	require.NoError(t, err, "retain the attempted rolling approval on the dead-lettered job")
+	for _, service := range []*Service{scheduled, legacy} {
+		_, err := service.RetryReview(ctx, RetryReviewInput{OrgID: org, SessionID: sourceID})
+		var conflict *RetryReviewConflictError
+		require.ErrorAs(t, err, &conflict, "both retry entry points must preserve the original receipt marker")
+		require.Equal(t, RetryReviewConflictNewerAttempt, conflict.Code, "a new publication cannot replace the prior unresolved review")
+	}
+	held, err := store.HasUnresolvedLegacyRollingApproval(ctx, uuid.New(), pr, nil, nil)
+	require.NoError(t, err, "read the claimed publication identity from another tenant")
+	require.False(t, held, "one tenant’s rolling approval cannot block another tenant")
+	latest, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the latest review after both rejected retries")
+	require.Equal(t, sourceID, latest.SessionID, "keep the original publication identity intact")
+}
+
+func testSchedulingManualRetryRecovery(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	service, claim, sourceID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET trigger_source='auto_policy',status='failed',retryable_failure=true
+		WHERE org_id=$1 AND session_id=$2`, org, sourceID)
+	require.NoError(t, err, "make an automatic review available for explicit retry")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type=$2`, org, models.JobTypeRunCodeReview)
+	require.NoError(t, err, "finish the original controller")
+	config := models.DefaultCodeReviewPolicyConfig()
+	zero := 0
+	config.SchedulingPolicy = &models.CodeReviewSchedulingPolicy{AutomaticReReview: new(false), QuietPeriodSeconds: &zero, MinimumIntervalSeconds: &zero}
+	_, err = store.SavePolicy(ctx, org, config, nil)
+	require.NoError(t, err, "pause automatic re-review")
+	retry, err := service.RetryReview(ctx, RetryReviewInput{OrgID: org, SessionID: sourceID})
+	require.NoError(t, err, "accept the explicitly requested retry")
+	metadata, err := store.GetBySessionID(ctx, org, retry.SessionID)
+	require.NoError(t, err, "load the accepted retry")
+	require.Equal(t, models.CodeReviewTriggerSourceAutoPolicy, metadata.TriggerSource, "retry still records the original trigger")
+	retryStore := db.NewCodeReviewScheduleStore(pool)
+	otherOrgAccepted, err := retryStore.HasAcceptedReviewRetry(ctx, uuid.New(), repo, pr, retry.SessionID)
+	require.NoError(t, err, "query retry authorization outside the owning organization")
+	require.False(t, otherOrgAccepted, "another organization cannot use this session's accepted retry")
+	originalAccepted, err := retryStore.HasAcceptedReviewRetry(ctx, org, repo, pr, sourceID)
+	require.NoError(t, err, "query authorization for the original attempt")
+	require.False(t, originalAccepted, "only the actual retry receives human authorization")
+	handoff := ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, PriorSessionID: retry.SessionID, TriggerSource: metadata.TriggerSource}
+	_, err = service.QueueCapturedIdentityReplacement(ctx, handoff)
+	require.NoError(t, err, "replace stale captures from the accepted retry")
+	state, err := service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read scheduled replacement for the human retry")
+	var pending scheduledReviewIntent
+	require.NoError(t, json.Unmarshal(state.PendingInput, &pending), "decode the replacement")
+	require.True(t, reviewAdmissionIsExplicit(pending.Input), "inherit human retry authorization despite the original automatic trigger")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type=$2`, org, models.JobTypeRunCodeReview)
+	require.NoError(t, err, "settle the retired controller before dispatch")
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}),
+		"dispatch the replacement while automatic re-review is paused")
+	replacement, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "load the dispatched replacement")
+	require.NotEqual(t, retry.SessionID, replacement.SessionID, "start a fresh attempt with the current capture identity")
 	completeSchedulingTeamReview(t, pool, org, replacement.SessionID)
 }
 

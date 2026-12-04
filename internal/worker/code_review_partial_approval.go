@@ -80,7 +80,7 @@ func reconcileAssessmentPublication(ctx context.Context, tx db.DBTX, stores *Sto
 	if allowRepair && hasAssessmentFormalApprovalNotAttempted(assessment) && request.ExistingReviewID > 0 &&
 		request.Decision == codereviewsvc.SubmitReviewDecisionApproved {
 		repairer, ok := services.CodeReviews.(interface {
-			RepairIncompleteApprovalPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+			RepairIncompleteApprovalPublication(context.Context, codereviewsvc.SubmitReviewRequest, func() error) (codereviewsvc.SubmitReviewResult, bool, error)
 		})
 		if ok {
 			body, authoritative, err := priorRollingPublicationBody(ctx, stores, assessment, request)
@@ -89,6 +89,7 @@ func reconcileAssessmentPublication(ctx context.Context, tx db.DBTX, stores *Sto
 			}
 			if authoritative {
 				request.PreviousPublishedBody = body
+				var beforeWrite func() error
 				if finalRepair {
 					if result.ID != request.ExistingReviewID {
 						// A failed corrective response may have left the old
@@ -107,25 +108,28 @@ func reconcileAssessmentPublication(ctx context.Context, tx db.DBTX, stores *Sto
 							return result, false, false, pendingFinalApprovalRepair()
 						}
 					}
-					if err := db.NewCodeReviewAssessmentStore(tx).CheckFinalApprovalRepairLease(ctx, assessment.OrgID, jobID, token); err != nil {
-						return result, false, false, err
-					}
-					claimed, err := stores.CodeReviewAssessments.ClaimFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
-					if err != nil {
-						return result, false, false, err
-					}
-					if !claimed {
-						return result, false, false, errCodeReviewPublicationPaused
-					}
-					if err := ctx.Err(); err != nil {
-						releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-						defer cancel()
-						releaseErr := stores.CodeReviewAssessments.ReleaseUnstartedFinalApprovalRepair(releaseCtx, assessment.OrgID, assessment.ID,
-							assessment.Generation, assessment.InputDigest, stringPtrValue(assessment.FailureDetail))
-						return result, false, false, errors.Join(err, releaseErr)
+					beforeWrite = func() error {
+						if err := db.NewCodeReviewAssessmentStore(tx).CheckFinalApprovalRepairLease(ctx, assessment.OrgID, jobID, token); err != nil {
+							return err
+						}
+						claimed, err := stores.CodeReviewAssessments.ClaimFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+						if err != nil {
+							return err
+						}
+						if !claimed {
+							return errCodeReviewPublicationPaused
+						}
+						if err := ctx.Err(); err != nil {
+							releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+							defer cancel()
+							releaseErr := stores.CodeReviewAssessments.ReleaseUnstartedFinalApprovalRepair(releaseCtx, assessment.OrgID, assessment.ID,
+								assessment.Generation, assessment.InputDigest, stringPtrValue(assessment.FailureDetail))
+							return errors.Join(err, releaseErr)
+						}
+						return nil
 					}
 				}
-				result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request)
+				result, found, err = repairer.RepairIncompleteApprovalPublication(ctx, request, beforeWrite)
 				if err != nil || found || !result.SummaryRestored {
 					return result, found, false, err
 				}

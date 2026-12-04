@@ -115,7 +115,7 @@ func (s *CodeReviewAssessmentStore) RestoreRepairedApprovalPublication(ctx conte
 	tag, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments a
 	 SET publication_state='reserved',failure_detail=NULL
 	 WHERE a.org_id=$1 AND a.id=$2 AND a.generation=$3 AND a.input_digest=$4 AND a.status='publishing'
-	 AND a.publication_state='uncertain' AND a.failure_detail IN ($5,$6) AND a.decision='approved'
+	 AND a.publication_state='uncertain' AND (a.failure_detail IN ($5,$6) OR starts_with(a.failure_detail, $10)) AND a.decision='approved'
 	 AND a.result_origin IS NOT NULL AND a.submitted_commit_sha=a.head_sha
 	 AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
 	 AND (a.previous_published_assessment_id IS NOT NULL OR (a.review_scope='full' AND EXISTS (
@@ -125,7 +125,7 @@ func (s *CodeReviewAssessmentStore) RestoreRepairedApprovalPublication(ctx conte
 	       AND prior.github_review_id=$8 AND prior.final_review_body=$9 AND btrim(prior.final_review_body)<>''
 	 )))`,
 		orgID, id, generation, inputDigest, CodeReviewPublicationFormalApprovalNotAttempted, CodeReviewPublicationFormalApprovalFinalRepair,
-		previousOutputKey, previousReviewID, previousBody)
+		previousOutputKey, previousReviewID, previousBody, CodeReviewPublicationFormalApprovalRepairPendingPrefix)
 	if err != nil {
 		return err
 	}

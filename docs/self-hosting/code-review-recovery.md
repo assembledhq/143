@@ -278,6 +278,14 @@ settling local state. It never resends an uncertain publication just because an
 ID exists. If the receipt cannot be verified, the publication fence remains and
 bounded automatic recovery stops for operator investigation.
 
+For a legacy rolling approval, an exhausted controller retains the original
+GitHub marker and blocks replacement reviews while the outcome is unresolved.
+Verify the original rolling review and formal approval receipt on the assessed
+commit before arranging recovery of the original controller. Recovery uses the
+same output key and may record a confirmed receipt or restore the verified
+previous summary when there is affirmative proof the formal POST never started.
+Keep the original job payload and receipt identity throughout recovery.
+
 Older reviews may own the scheduler through a session pointer without an
 assessment pointer. Recovery releases only the matching full-review reservation
 and preserves newer assessments, pending requests, and evidence rechecks.
