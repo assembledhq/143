@@ -205,8 +205,8 @@ WHERE j.org_id = :'org_id'::uuid
     WHERE a.org_id = m.org_id AND a.session_id = m.session_id
       AND a.review_scope = 'full'
   )
-  AND (j.status IN ('pending', 'running')
-       OR (m.status <> 'completed' AND j.updated_at >= :'inspect_since'::timestamptz))
+  AND m.status <> 'completed'
+  AND (j.status IN ('pending', 'running') OR j.updated_at >= :'inspect_since'::timestamptz)
 ORDER BY j.updated_at DESC, j.id;
 ```
 
