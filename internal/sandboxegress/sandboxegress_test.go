@@ -137,7 +137,7 @@ func TestParseClientsAndARP(t *testing.T) {
 func TestParseModeAndAllowlistFile(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, ModeEnforce, parseModeFile(strings.NewReader("# comment\n enforce \n")))
-	assert.Equal(t, DefaultMode, parseModeFile(strings.NewReader("bogus\n")))
+	assert.Equal(t, ModeEnforce, parseModeFile(strings.NewReader("bogus\n")), "an unknown value fails closed")
 	assert.Equal(t, DefaultMode, parseModeFile(strings.NewReader("")))
 	_, err := ParseMode("block")
 	assert.Error(t, err)
@@ -654,4 +654,21 @@ func TestServerDropsPassthroughWhenEnforcedDuringDial(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(env.dir, "mode"), []byte("enforce\n"), 0o644))
 	out, _ := io.ReadAll(c)
 	assert.Empty(t, string(out), "nothing reached the upstream: the stream was dropped after the dial")
+}
+
+// Only a missing mode file means log mode; one that can't be read fails
+// closed to enforce (the firewall, run as root, may read it differently).
+func TestServerModeFileUnreadableFailsClosed(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files regardless of permissions")
+	}
+	e := newTestEnv(t, ModeLog, false)
+	modeFile := filepath.Join(e.dir, "mode")
+	assert.Equal(t, ModeLog, e.srv.mode.fresh(time.Now()))
+	require.NoError(t, os.Chmod(modeFile, 0))
+	t.Cleanup(func() { _ = os.Chmod(modeFile, 0o644) })
+	assert.Equal(t, ModeEnforce, e.srv.mode.fresh(time.Now()), "unreadable means enforce")
+	require.NoError(t, os.Remove(modeFile))
+	assert.Equal(t, ModeLog, e.srv.mode.fresh(time.Now()), "missing means log")
 }

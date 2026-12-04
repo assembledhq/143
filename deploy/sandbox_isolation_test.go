@@ -1233,6 +1233,7 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 		{name: "enforce redirects even without the proxy", modeFile: true, mode: "enforce", wantRedirect: true},
 		{name: "enforce with proxy", modeFile: true, mode: "enforce", listen: proxyUp, wantRedirect: true},
 		{name: "off", modeFile: true, mode: "off", listen: proxyUp, wantRedirect: false},
+		{name: "unknown value fails closed to enforce", modeFile: true, mode: "enforec", listen: proxyUp, wantRedirect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1250,7 +1251,11 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 
 			chain := sandboxChainBase(t, sandboxNet)
 			tag := "143-sandbox-egress-" + sandboxNet
-			egress, input, nat := expectedEgressChains(sandboxNet, "172.30.0", tc.mode, tc.wantRedirect)
+			effective := tc.mode
+			if effective == "enforec" {
+				effective = "enforce"
+			}
+			egress, input, nat := expectedEgressChains(sandboxNet, "172.30.0", effective, tc.wantRedirect)
 			require.Equal(t, egress, f.chain("v4", chain+"-E"), "egress chain")
 			require.Equal(t, input, f.chain("v4", chain+"-I"), "host input chain")
 			require.Equal(t, nat, f.chain("v4-nat", chain+"-N"), "proxy redirect chain")
@@ -1545,4 +1550,21 @@ func TestSandboxEgressGate(t *testing.T) {
 			require.True(t, os.IsNotExist(reqErr), "the gate clears the deploy's defer request")
 		})
 	}
+}
+
+// make single-node-up starts the egress proxy and runs the egress gate before
+// starting the combined API and worker.
+func TestSingleNodeUpGatesOnEgressProxy(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../Makefile")
+	require.NoError(t, err)
+	mk := string(data)
+	target := mk[strings.Index(mk, "single-node-up:"):strings.Index(mk, "single-node-down:")]
+	proxyUp := strings.Index(target, "up -d --no-deps sandbox-egress-proxy")
+	gate := strings.Index(target, "./deploy/scripts/sandbox-egress-gate.sh ||")
+	fullUp := strings.LastIndex(target, "docker-compose.single-node.yml up -d")
+	require.Positive(t, proxyUp)
+	require.Positive(t, gate)
+	require.Less(t, proxyUp, gate)
+	require.Less(t, gate, fullUp, "the API/worker start only after the gate passes")
 }

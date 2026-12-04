@@ -140,11 +140,13 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.MaxOrgHostsAge <= 0 {
 		cfg.MaxOrgHostsAge = 3 * time.Minute
 	}
+	modeCache := newFileCache(cfg.ModeFile, cfg.ModeReload, parseModeFile, DefaultMode)
+	modeCache.unreadable = ModeEnforce // can't read the mode file: fail closed
 	return &Server{
 		activeClient: map[netip.Addr]int{},
 		lastRefusal:  map[netip.Addr]time.Time{},
 		cfg:          cfg,
-		mode:         newFileCache(cfg.ModeFile, cfg.ModeReload, parseModeFile, DefaultMode),
+		mode:         modeCache,
 		clients:      newFileCache(cfg.ClientsFile, time.Second, ParseClients, map[netip.Addr]Client{}),
 		orgs:         newFileCache(cfg.OrgHostsFile, time.Second, ParseOrgHosts, map[string][]string{}),
 		// ARP is checked on every connection: it is the fresh view of which

@@ -2,7 +2,9 @@ package sandboxegress
 
 import (
 	"bufio"
+	"errors"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"strings"
@@ -85,7 +87,10 @@ type fileCache[T any] struct {
 	path     string
 	interval time.Duration
 	parse    func(io.Reader) T
-	missing  T
+	missing  T // value when the file doesn't exist
+	// unreadable is the value when the file exists but can't be read. It
+	// defaults to missing; the mode file sets it to fail closed.
+	unreadable T
 
 	mu      sync.Mutex
 	checked time.Time
@@ -95,7 +100,7 @@ type fileCache[T any] struct {
 }
 
 func newFileCache[T any](path string, interval time.Duration, parse func(io.Reader) T, missing T) *fileCache[T] {
-	return &fileCache[T]{path: path, interval: interval, parse: parse, missing: missing}
+	return &fileCache[T]{path: path, interval: interval, parse: parse, missing: missing, unreadable: missing}
 }
 
 // fresh re-reads the file now, ignoring the reload interval.
@@ -127,7 +132,10 @@ func (c *fileCache[T]) refresh(now time.Time) T {
 	c.checked = now
 	st, err := os.Stat(c.path)
 	if err != nil {
-		c.value, c.loaded, c.modTime = c.missing, true, time.Time{}
+		c.value, c.loaded, c.modTime = c.unreadable, true, time.Time{}
+		if errors.Is(err, fs.ErrNotExist) {
+			c.value = c.missing
+		}
 		return c.value
 	}
 	// interval 0 means "re-read every time": procfs files such as
@@ -137,7 +145,10 @@ func (c *fileCache[T]) refresh(now time.Time) T {
 	}
 	f, err := os.Open(c.path)
 	if err != nil {
-		c.value, c.loaded = c.missing, true
+		c.value, c.loaded, c.modTime = c.unreadable, true, time.Time{}
+		if errors.Is(err, fs.ErrNotExist) {
+			c.value = c.missing
+		}
 		return c.value
 	}
 	defer f.Close()

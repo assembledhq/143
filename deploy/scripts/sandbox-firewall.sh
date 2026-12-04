@@ -166,15 +166,22 @@ for bin in "${REQUIRED_BINS[@]}"; do
   fi
 done
 
-# egress_mode: the host-wide egress mode (off, log or enforce). A missing or
-# unreadable file, or an unknown value, means "log": nothing is blocked until
-# an operator turns enforcement on. The proxy reads the same file.
+# egress_mode: the host-wide egress mode (off, log or enforce), read the same
+# way by the proxy, the static-egress installer and sandbox-egress-gate.sh.
 egress_mode() {
   local mode
-  mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null || true)"
+  # A missing file means "log" (nothing blocked until an operator turns
+  # enforcement on). A file that exists but can't be read, or holds an
+  # unknown value, fails closed to "enforce": the proxy reads it the same way.
+  [ -e "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
+  if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
+    echo enforce
+    return 0
+  fi
   case "$mode" in
     off|log|enforce) echo "$mode" ;;
-    *) echo log ;;
+    "") echo log ;;
+    *) echo enforce ;;
   esac
 }
 EGRESS_MODE="$(egress_mode)"

@@ -23,8 +23,10 @@ const (
 	ModeEnforce Mode = "enforce"
 )
 
-// DefaultMode applies when the mode file is missing or unreadable. It never
-// blocks, so a host that hasn't been switched on explicitly keeps working.
+// DefaultMode applies when the mode file is missing or has no value. It
+// never blocks, so a host that hasn't been switched on explicitly keeps
+// working. A mode file that exists but can't be read, or holds an unknown
+// value, fails closed to ModeEnforce (sandbox-firewall.sh does the same).
 const DefaultMode = ModeLog
 
 // ParseMode parses a mode name.
@@ -47,9 +49,11 @@ func parseModeFile(r io.Reader) Mode {
 		if m, err := ParseMode(line); err == nil {
 			return m
 		}
-		return DefaultMode
+		return ModeEnforce // unknown value: fail closed
 	}
-	_ = sc.Err() // an unreadable file means the default mode
+	if sc.Err() != nil {
+		return ModeEnforce // read error: fail closed
+	}
 	return DefaultMode
 }
 

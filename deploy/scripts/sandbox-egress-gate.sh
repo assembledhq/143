@@ -33,10 +33,18 @@ EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
 
 egress_mode() {
   local mode
-  mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null || true)"
+  # A missing file means "log" (nothing blocked until an operator turns
+  # enforcement on). A file that exists but can't be read, or holds an
+  # unknown value, fails closed to "enforce": the proxy reads it the same way.
+  [ -e "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
+  if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
+    echo enforce
+    return 0
+  fi
   case "$mode" in
     off|log|enforce) echo "$mode" ;;
-    *) echo log ;; # same default as sandbox-firewall.sh
+    "") echo log ;;
+    *) echo enforce ;;
   esac
 }
 
