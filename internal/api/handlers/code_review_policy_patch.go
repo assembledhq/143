@@ -23,22 +23,10 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, 401, "UNAUTHORIZED", "user is required")
 		return
 	}
-	// The scoped route cannot be served by a backend that predates this check.
-	// Legacy callers that send a workspace header must also agree with the
-	// authenticated scope, since authentication can fall back to another org.
-	expectedOrg := chi.URLParam(r, "org_id")
-	if expectedOrg == "" {
-		expectedOrg = strings.TrimSpace(r.Header.Get(middleware.ActiveOrgHeader))
-	}
-	if expectedOrg != "" {
-		requested, err := uuid.Parse(expectedOrg)
-		if err != nil || requested == uuid.Nil || requested != orgID {
-			writeError(w, r, http.StatusConflict, "CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft.")
-			return
-		}
+	if rejectOrganizationPolicyWriteOrg(w, r, orgID) {
+		return
 	}
 	var req struct {
-		organizationPolicyScopeHints
 		Config          json.RawMessage                   `json:"config"`
 		ExpectedVersion *int                              `json:"expected_version"`
 		Source          models.CodeReviewPolicyEditSource `json:"source"`
@@ -51,15 +39,9 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", invalidRequest)
 		return
 	}
-	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
-		return
-	}
 	var supplied map[string]json.RawMessage
 	if err := json.Unmarshal(req.Config, &supplied); err != nil {
 		writeError(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "config must be an object")
-		return
-	}
-	if rejectRepositoryPolicyConfigScope(w, r, supplied) {
 		return
 	}
 	if _, present := supplied["scheduling_policy"]; present {
@@ -121,6 +103,18 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 	emitUserAudit(h.audit, r, models.AuditActionCodeReviewPolicyUpdated, models.AuditResourceCodeReviewPolicy, &id, details)
 }
 
+func rejectOrganizationPolicyWriteOrg(w http.ResponseWriter, r *http.Request, orgID uuid.UUID) bool {
+	// Authentication may fall back to another membership. The scoped URL and
+	// any explicit workspace header must both agree with the resolved org.
+	scopedOrg := chi.URLParam(r, "org_id")
+	if (scopedOrg == "" || (orgID != uuid.Nil && strings.EqualFold(scopedOrg, orgID.String()))) &&
+		activeOrgHeaderMatches(r, orgID) {
+		return false
+	}
+	writeError(w, r, http.StatusConflict, "CODE_REVIEW_POLICY_ORG_MISMATCH", "Switch back to the organization to save this draft.")
+	return true
+}
+
 // Preserve legacy decoding of unrelated fields while rejecting misplaced
 // repository settings at the organization endpoint.
 type organizationPolicyScopeHints struct {
@@ -173,6 +167,9 @@ func rejectRepositoryPolicyConfigScope(w http.ResponseWriter, r *http.Request, s
 // Decode the first JSON value as before, checking scope-bearing members while
 // their original spelling and order are still available.
 func decodeOrganizationPolicyRequest(w http.ResponseWriter, r *http.Request, body io.Reader, dst any, invalidCode, invalidMessage string) bool {
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return false
+	}
 	var raw json.RawMessage
 	err := json.NewDecoder(body).Decode(&raw)
 	if err == nil {
@@ -184,6 +181,21 @@ func decodeOrganizationPolicyRequest(w http.ResponseWriter, r *http.Request, bod
 		}
 	}
 	if err == nil {
+		var supplied map[string]json.RawMessage
+		if json.Unmarshal(raw, &supplied) == nil {
+			if rejectRepositoryPolicyConfigScope(w, r, supplied) {
+				return false
+			}
+			for key, value := range supplied {
+				if !strings.EqualFold(key, "config") {
+					continue
+				}
+				var config map[string]json.RawMessage
+				if json.Unmarshal(value, &config) == nil && rejectRepositoryPolicyConfigScope(w, r, config) {
+					return false
+				}
+			}
+		}
 		err = json.Unmarshal(raw, dst)
 	}
 	if err != nil {

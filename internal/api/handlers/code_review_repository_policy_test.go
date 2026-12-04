@@ -234,7 +234,9 @@ func TestOrganizationPolicyPatchChecksAuthenticatedOrganization(t *testing.T) {
 			if tt.pathOrg != "" {
 				req = withChiURLParam(req, "org_id", tt.pathOrg)
 			}
-			req.Header.Set(middleware.ActiveOrgHeader, tt.headerOrg)
+			if tt.headerOrg != "" {
+				req.Header.Set(middleware.ActiveOrgHeader, tt.headerOrg)
+			}
 			ctx := middleware.WithOrgID(req.Context(), fallbackOrg)
 			req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), OrgID: fallbackOrg, Role: models.RoleAdmin}))
 			rr := httptest.NewRecorder()

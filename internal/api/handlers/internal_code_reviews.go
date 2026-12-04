@@ -416,7 +416,6 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
-		organizationPolicyScopeHints
 		Config          json.RawMessage `json:"config"`
 		ExpectedVersion *int            `json:"expected_version"`
 		Reason          string          `json:"reason"`
@@ -424,15 +423,9 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 	if !decodeOrganizationPolicyRequest(w, r, io.LimitReader(r.Body, 1<<20), &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
-	if rejectRepositoryPolicyScope(w, r, req.organizationPolicyScopeHints) {
-		return
-	}
 	var supplied map[string]json.RawMessage
 	if len(req.Config) == 0 || json.Unmarshal(req.Config, &supplied) != nil || len(supplied) == 0 {
 		writeError(w, r, http.StatusBadRequest, "INVALID_CONFIG", "config must be a JSON object with at least one policy field")
-		return
-	}
-	if rejectRepositoryPolicyConfigScope(w, r, supplied) {
 		return
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion < 0 {

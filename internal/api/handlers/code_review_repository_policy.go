@@ -310,11 +310,12 @@ func parsePolicyVersionPage(w http.ResponseWriter, r *http.Request) (*int, int, 
 		limit = 15
 	}
 	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
-		parsed, err := strconv.Atoi(rawCursor)
-		if err != nil || parsed <= 0 {
+		version, err := strconv.ParseInt(rawCursor, 10, 32)
+		if err != nil || version <= 0 {
 			writeError(w, r, http.StatusBadRequest, "INVALID_CURSOR", "cursor must be a positive policy version")
 			return nil, 0, false
 		}
+		parsed := int(version)
 		return &parsed, limit, true
 	}
 	return nil, limit, true

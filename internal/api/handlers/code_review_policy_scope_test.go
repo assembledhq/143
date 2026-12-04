@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestOrganizationPolicyWritersRejectDuplicateScopeMembers(t *testing.T) {
+func TestOrganizationPolicyWritersRejectRepositoryScope(t *testing.T) {
 	t.Parallel()
 	writers := []struct {
 		name, method string
@@ -27,6 +27,9 @@ func TestOrganizationPolicyWritersRejectDuplicateScopeMembers(t *testing.T) {
 	tests := []struct {
 		name, fields, duplicate string
 	}{
+		{name: "top-level repository scope", fields: `"Scope":"repository","config":{"enabled":false}`},
+		{name: "nested repository scope", fields: `"Config":{"Scope":"repository","enabled":false}`},
+		{name: "nested repository id", fields: `"config":{"Repository_ID":"repo","enabled":false}`},
 		{name: "top-level exact duplicate", fields: `"scope":"repository","scope":"organization","config":{"enabled":false}`, duplicate: "scope"},
 		{name: "top-level case alias", fields: `"repository_id":"repo","Repository_ID":null,"config":{"enabled":false}`, duplicate: "repository_id"},
 		{name: "nested exact duplicate", fields: `"config":{"scope":"repository","scope":"organization","enabled":false}`, duplicate: "scope"},
@@ -60,7 +63,9 @@ func TestOrganizationPolicyWritersRejectDuplicateScopeMembers(t *testing.T) {
 				var response models.ErrorResponse
 				require.NoError(t, json.Unmarshal(out.Body.Bytes(), &response), "the response must be a standard API error")
 				require.Equal(t, "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", response.Error.Code, "the rejection must identify ambiguous policy scope")
-				require.Equal(t, map[string]any{"field": tt.duplicate}, response.Error.Details, "identify the repeated scope-bearing field")
+				if tt.duplicate != "" {
+					require.Equal(t, map[string]any{"field": tt.duplicate}, response.Error.Details, "identify the repeated scope-bearing field")
+				}
 				require.NoError(t, fx.mock.ExpectationsWereMet(), "a scope ambiguity must not reach the policy store")
 			})
 		}
@@ -80,4 +85,85 @@ func TestDecodeOrganizationPolicyRequestPreservesUnrelatedUnknownFields(t *testi
 		"the scope guard should tolerate unrelated unknown legacy fields and a unique case alias")
 	require.JSONEq(t, `"organization"`, string(req.Scope), "retain the accepted explicit organization scope")
 	require.JSONEq(t, `{"enabled":true,"future":2}`, string(req.Config), "do not change legacy config decoding of unrelated fields")
+}
+
+func TestLegacyOrganizationPolicyWritersBindActiveOrganization(t *testing.T) {
+	t.Parallel()
+	orgID := uuid.New()
+	other := uuid.NewString()
+	tests := []struct {
+		name        string
+		headers     []string
+		status      int
+		putCode     string
+		restoreCode string
+	}{
+		{name: "stale", headers: []string{other}, status: 409, putCode: "CODE_REVIEW_POLICY_ORG_MISMATCH", restoreCode: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "malformed", headers: []string{"x" + orgID.String() + "y"}, status: 409, putCode: "CODE_REVIEW_POLICY_ORG_MISMATCH", restoreCode: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "empty", headers: []string{""}, status: 409, putCode: "CODE_REVIEW_POLICY_ORG_MISMATCH", restoreCode: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "ambiguous", headers: []string{orgID.String(), other}, status: 409, putCode: "CODE_REVIEW_POLICY_ORG_MISMATCH", restoreCode: "CODE_REVIEW_POLICY_ORG_MISMATCH"},
+		{name: "matching", headers: []string{orgID.String()}, status: 400, putCode: "INVALID_BODY", restoreCode: "EXPECTED_VERSION_REQUIRED"},
+		{name: "headerless", status: 400, putCode: "INVALID_BODY", restoreCode: "EXPECTED_VERSION_REQUIRED"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := NewCodeReviewHandler(nil, nil)
+			h.policyHistory = &codeReviewPolicyHistoryHandlerStub{}
+			// The nil store makes any attempted read or write fail the test.
+			endpoints := []struct {
+				method string
+				handle http.HandlerFunc
+				code   string
+			}{
+				{http.MethodPut, h.PutPolicy, tt.putCode},
+				{http.MethodPost, h.RestorePolicyVersion, tt.restoreCode},
+			}
+			for _, endpoint := range endpoints {
+				req := httptest.NewRequest(endpoint.method, "/api/v1/code-review-policies", strings.NewReader(`{}`))
+				for _, value := range tt.headers {
+					req.Header.Add(middleware.ActiveOrgHeader, value)
+				}
+				req = withChiURLParam(req, "policy_id", uuid.NewString())
+				req = req.WithContext(middleware.WithOrgID(req.Context(), orgID))
+				out := httptest.NewRecorder()
+				endpoint.handle(out, req)
+				var response models.ErrorResponse
+				require.NoError(t, json.Unmarshal(out.Body.Bytes(), &response), "the response should be an API error")
+				require.Equal(t, tt.status, out.Code, "enforce scope before validating the body or hitting storage")
+				require.Equal(t, endpoint.code, response.Error.Code, "identify the scope or payload failure")
+			}
+		})
+	}
+}
+
+func TestParsePolicyVersionPageEnforcesPostgresIntegerRange(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, cursor string
+		version      int
+	}{
+		{name: "largest supported version", cursor: "2147483647", version: 2147483647},
+		{name: "one past supported range", cursor: "2147483648"},
+		{name: "zero", cursor: "0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/code-review-policies/versions?cursor="+tt.cursor, nil)
+			out := httptest.NewRecorder()
+			version, limit, ok := parsePolicyVersionPage(out, req)
+			if tt.version != 0 {
+				require.True(t, ok, "valid cursor must continue to the database")
+				require.Equal(t, &tt.version, version, "keep the exact bounded version")
+				require.Equal(t, 15, limit, "keep the default page size")
+				return
+			}
+			require.False(t, ok, "invalid cursor must stop before the database query")
+			require.Equal(t, http.StatusBadRequest, out.Code, "out-of-range cursors are client errors")
+			var response models.ErrorResponse
+			require.NoError(t, json.Unmarshal(out.Body.Bytes(), &response), "the response should be an API error")
+			require.Equal(t, "INVALID_CURSOR", response.Error.Code, "the error should identify the cursor")
+		})
+	}
 }
