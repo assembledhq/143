@@ -659,6 +659,45 @@ func scanMessageAppendStateFromRow(row pgx.Row) (SessionMessageAppendState, erro
 	return state, nil
 }
 
+// CodeReviewAttemptFirstSandboxStartedAt returns the first agent sandbox
+// start of a code review session's current attempt. sessions.started_at is
+// reset on every turn, so display and latency use this instead.
+//
+// An attempt begins at the review's creation or at a later assessment (a
+// recheck reuses the session). The current attempt is the latest one that is
+// still in flight or that started a sandbox; an assessment settled by reusing
+// an earlier result runs no agent and keeps the earlier attempt's timing. Nil
+// when the current attempt has not started a sandbox yet.
+func (s *SessionStore) CodeReviewAttemptFirstSandboxStartedAt(ctx context.Context, orgID, sessionID uuid.UUID) (*time.Time, error) {
+	var startedAt *time.Time
+	err := s.db.QueryRow(ctx, `
+		WITH boundaries AS (
+			SELECT m.created_at AS started_at, m.status IN ('queued', 'running') AS in_flight
+			FROM code_review_session_metadata m
+			WHERE m.org_id = $1 AND m.session_id = $2
+			UNION ALL
+			SELECT a.created_at, a.status IN ('reserved', 'running') AND a.result_origin IS NULL
+			FROM code_review_revision_assessments a
+			WHERE a.org_id = $1 AND a.session_id = $2
+		), attempt AS (
+			SELECT b.started_at
+			FROM boundaries b
+			WHERE b.in_flight OR EXISTS (
+				SELECT 1 FROM container_usage_events e
+				WHERE e.org_id = $1 AND e.session_id = $2 AND e.started_at >= b.started_at)
+			ORDER BY b.started_at DESC
+			LIMIT 1
+		)
+		SELECT MIN(e.started_at)
+		FROM container_usage_events e, attempt
+		WHERE e.org_id = $1 AND e.session_id = $2
+		  AND e.started_at >= attempt.started_at`, orgID, sessionID).Scan(&startedAt)
+	if err != nil {
+		return nil, fmt.Errorf("first code review attempt sandbox start: %w", err)
+	}
+	return startedAt, nil
+}
+
 func (s *SessionStore) GetAPIDetailByID(ctx context.Context, orgID, runID uuid.UUID) (models.Session, error) {
 	query := `
 		SELECT ` + sessionAPIDetailColumns + `

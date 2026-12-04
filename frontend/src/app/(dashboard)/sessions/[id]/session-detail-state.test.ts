@@ -17,6 +17,7 @@ import {
   mergeSessionDetailStatusUpdate,
   mergePendingMessages,
   messageReconciliationKey,
+  sessionTimingStart,
   statusConfig,
   trackInFlightAgentUpdate,
   shouldInvalidateForActivityLifecycleEvent,
@@ -147,6 +148,33 @@ const baseHealth: PullRequestHealthResponse = {
   failing_test_detail_available: false,
   merge_when_ready: { state: "off" },
 };
+
+describe("sessionTimingStart", () => {
+  it.each([
+    {
+      name: "code review timing starts at the attempt's first sandbox",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:02:00Z",
+    },
+    {
+      name: "code review without a recorded sandbox falls back to started_at",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "other sessions keep the current run's start",
+      session: { origin: "manual", started_at: "2026-02-17T07:33:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "a session that has not started has no timing start",
+      session: { origin: "code_review" },
+      expected: undefined,
+    },
+  ])("$name", ({ session, expected }) => {
+    expect(sessionTimingStart(session)).toBe(expected);
+  });
+});
 
 describe("formatDuration", () => {
   afterEach(() => {

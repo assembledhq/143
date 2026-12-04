@@ -218,6 +218,7 @@ import {
   mergePendingMessages,
   mergeSessionDetailStatusUpdate,
   mergeSessionLogListResponse,
+  sessionTimingStart,
   statusConfig,
   shouldInvalidateForActivityLifecycleEvent,
   trackInFlightAgentUpdate,
@@ -817,7 +818,8 @@ function SessionResultSection({ summary, divided }: { summary?: string; divided:
   );
 }
 
-function OverviewTab({ session, activeThread, members, prStatus }: { session: Session; activeThread?: SessionThread | null; members: User[]; prStatus?: PullRequestStatus | null }) {
+function OverviewTab({ session, activeThread, members, prStatus }: { session: Session & Pick<SessionDetail, "first_sandbox_started_at">; activeThread?: SessionThread | null; members: User[]; prStatus?: PullRequestStatus | null }) {
+  const timingStart = sessionTimingStart(session);
   const queryClient = useQueryClient();
   const [showDeviceCodeModal, setShowDeviceCodeModal] = useState(false);
   const [showStartOverRetryDialog, setShowStartOverRetryDialog] = useState(false);
@@ -1060,9 +1062,9 @@ function OverviewTab({ session, activeThread, members, prStatus }: { session: Se
           >
             {terminalSessionStatuses.has(session.status) &&
               !((session.status === "failed" || session.status === "cancelled") &&
-                !hasMeaningfulDuration(session.started_at, session.completed_at)) && (
+                !hasMeaningfulDuration(timingStart, session.completed_at)) && (
               <span>
-                {formatDuration(session.started_at, session.completed_at)}
+                {formatDuration(timingStart, session.completed_at)}
                 <span aria-hidden="true" className="ml-1.5 text-muted-foreground/50">·</span>
               </span>
             )}
@@ -1073,8 +1075,8 @@ function OverviewTab({ session, activeThread, members, prStatus }: { session: Se
                   : session.status === "cancelled"
                     ? <>Cancelled {formatTimeAgo(session.completed_at)}</>
                     : <>Completed {formatTimeAgo(session.completed_at)}</>
-              ) : session.started_at ? (
-                <>Started {formatTimeAgo(session.started_at)}</>
+              ) : timingStart ? (
+                <>Started {formatTimeAgo(timingStart)}</>
               ) : (
                 <>Queued {formatTimeAgo(session.created_at)}</>
               )}

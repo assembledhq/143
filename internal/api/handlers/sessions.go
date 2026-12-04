@@ -1030,6 +1030,16 @@ func (h *SessionHandler) Get(w http.ResponseWriter, r *http.Request) {
 	h.enrichSessionLinks(r.Context(), orgID, &run)
 
 	detail := models.SessionDetail{Session: run}
+	if run.Origin == models.SessionOriginCodeReview {
+		// Advisory timing; a failed read falls back to the session's own
+		// timestamps rather than failing the detail.
+		startedAt, timingErr := h.runStore.CodeReviewAttemptFirstSandboxStartedAt(r.Context(), orgID, runID)
+		if timingErr != nil {
+			zerolog.Ctx(r.Context()).Warn().Err(timingErr).Str("session_id", runID.String()).Msg("failed to load code review sandbox start for session detail")
+		} else {
+			detail.FirstSandboxStartedAt = startedAt
+		}
+	}
 	if h.publicationPolicyEnabled && h.orgStore != nil {
 		// Advisory display data. A session whose initiator was deleted or
 		// moved orgs must still load, so every failure here omits the block

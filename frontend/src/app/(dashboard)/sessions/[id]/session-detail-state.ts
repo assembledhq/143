@@ -139,6 +139,20 @@ export function deriveEffectivePRStatus(prStatus?: PullRequestStatus | null, hea
   return prStatus ?? undefined;
 }
 
+/**
+ * started_at is reset on every turn. A code review runs many turns, so its
+ * timing starts at the attempt's first sandbox start; otherwise a stalled agent
+ * turn would read as time spent queued.
+ */
+export function sessionTimingStart(
+  session: Pick<SessionDetail, "origin" | "started_at" | "first_sandbox_started_at">,
+): string | undefined {
+  if (session.origin === "code_review" && session.first_sandbox_started_at) {
+    return session.first_sandbox_started_at;
+  }
+  return session.started_at;
+}
+
 export function hasMeaningfulDuration(startedAt?: string, completedAt?: string): boolean {
   if (!startedAt || !completedAt) return false;
   return new Date(completedAt).getTime() - new Date(startedAt).getTime() >= 1000;
