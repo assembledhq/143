@@ -1965,6 +1965,96 @@ func TestSessionHandler_Get_AttachesThreadInboxDeliverySummary(t *testing.T) {
 	require.Equal(t, &lastError, resp.Data.Threads[0].InboxDelivery.LastError, "summary should include the latest delivery error")
 }
 
+func TestSessionHandler_Get_IncludesChangesetsAndPublications(t *testing.T) {
+	t.Parallel()
+
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err, "should create pgxmock pool without error")
+	defer mock.Close()
+
+	orgID, sessionID, repositoryID := uuid.New(), uuid.New(), uuid.New()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	handler := newSessionHandler(t, mock)
+	handler.SetChangesetStore(db.NewSessionChangesetStore(mock))
+	handler.SetPublicationStore(db.NewSessionPublicationStore(mock))
+
+	primary := models.ChangesetSummary{
+		ID: uuid.New(), IsPrimary: true, OrderIndex: 0, Title: "Primary", Status: models.ChangesetStatusPROpen,
+		TargetBranch: "main", BaseBranch: "main", CreatedAt: now, UpdatedAt: now,
+	}
+	stacked := models.ChangesetSummary{
+		ID: uuid.New(), OrderIndex: 1, Title: "Follow-up", Status: models.ChangesetStatusNeedsRestack,
+		TargetBranch: "main", BaseBranch: "143/primary", StackedOnChangesetID: &primary.ID, CreatedAt: now, UpdatedAt: now,
+	}
+	publication := models.SessionPublication{
+		ID: uuid.New(), OrgID: orgID, SessionID: sessionID, ChangesetID: primary.ID, RepositoryID: repositoryID,
+		State: models.SessionPublicationStateRequested, Source: models.SessionPublicationSourceUser,
+		TriggerKind: models.SessionPublicationTriggerExplicitAction, HandoffMode: models.PRHandoffModePrePublish,
+		AutomaticPolicySource: models.PublicationPolicySourceProductDefault,
+		ReviewPolicySource:    models.PublicationPolicySourceProductDefault,
+		ReviewGateState:       models.SessionPublicationReviewGatePassed, JobQueue: models.SessionPublicationJobQueueAgent,
+		RequestPayload: json.RawMessage(`{}`), RequestGenerationAt: now, BaseBranch: "main", HeadBranch: "143/primary",
+		RequestedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+
+	mock.ExpectQuery("SELECT .+ FROM sessions").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionColumns).AddRow(sessionHandlerDetailRow(sessionID, orgID, now)...))
+	changesetRow := func(changeset models.ChangesetSummary) []any {
+		return []any{
+			changeset.ID, changeset.IsPrimary, changeset.OrderIndex, changeset.Title, changeset.Status,
+			changeset.TargetBranch, changeset.BaseBranch, changeset.StackedOnChangesetID, changeset.CreatedAt, changeset.UpdatedAt,
+		}
+	}
+	mock.ExpectQuery("(?s)SELECT .*FROM session_changesets").
+		WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID}).
+		WillReturnRows(pgxmock.NewRows([]string{
+			"id", "is_primary", "order_index", "title", "status",
+			"target_branch", "base_branch", "stacked_on_changeset_id", "created_at", "updated_at",
+		}).AddRow(changesetRow(primary)...).AddRow(changesetRow(stacked)...))
+	mock.ExpectQuery("(?s)SELECT .*FROM pull_requests").
+		WithArgs(pgx.NamedArgs{"org_id": orgID, "session_ids": []uuid.UUID{sessionID}}).
+		WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("(?s)SELECT .*FROM session_publications").
+		WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID}).
+		WillReturnRows(pgxmock.NewRows(handlerSessionPublicationColumns).AddRow(handlerSessionPublicationRow(publication)...))
+	mock.ExpectQuery("(?s)SELECT .* FROM session_threads").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionThreadHandlerTestColumns()))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+sessionID.String(), nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", sessionID.String())
+	req = req.WithContext(middleware.WithOrgID(context.WithValue(req.Context(), chi.RouteCtxKey, rctx), orgID))
+	w := httptest.NewRecorder()
+
+	handler.Get(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, "should return the session detail: %s", w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
+
+	// Decode into a local struct: models.SessionDetail would pick up the
+	// embedded Session's UnmarshalJSON and skip the detail fields.
+	var resp struct {
+		Data struct {
+			Changesets          []models.ChangesetSummary   `json:"changesets"`
+			ChangesetStackState models.ChangesetStackState  `json:"changeset_stack_state"`
+			Publications        []models.SessionPublication `json:"publications"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "response body should decode as session detail")
+
+	wantPublication := publication
+	wantPublication.ExecutionSource = publication.Source
+	// Internal publication fields are tagged json:"-" and never leave the API.
+	wantPublication.JobQueue = ""
+	wantPublication.RequestPayload = nil
+	wantPublication.RequestGenerationAt = time.Time{}
+	require.Equal(t, []models.ChangesetSummary{primary, stacked}, resp.Data.Changesets, "session detail should return every changeset so the page can render the pull request stack")
+	require.Equal(t, models.ChangesetStackStateNeedsRestack, resp.Data.ChangesetStackState, "session detail should return the derived stack state")
+	require.Equal(t, []models.SessionPublication{wantPublication}, resp.Data.Publications, "session detail should return publication status for the changesets")
+}
+
 func sessionThreadHandlerTestColumns() []string {
 	return []string{
 		"id", "session_id", "org_id", "agent_type", "model_override",
@@ -4021,11 +4111,18 @@ func TestSessionHandler_StreamLogsViaRedis_StatusPayloadIncludesThreads(t *testi
 		t.Fatal("Redis stream helper did not return after context cancellation")
 	}
 
+	statusData := []byte(extractSSEData(t, rec.BodyString(), "status"))
+	var payloadKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(statusData, &payloadKeys), "status event data should be a JSON object")
+	for _, key := range []string{"changesets", "changeset_stack_state", "publications", "publication_policy", "repository_full_name"} {
+		require.NotContains(t, payloadKeys, key, "status payload should omit detail-only key %q: the client merges it over the GET detail and would wipe the loaded value", key)
+	}
+
 	var payload struct {
 		ID      uuid.UUID              `json:"id"`
 		Threads []models.SessionThread `json:"threads"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(extractSSEData(t, rec.BodyString(), "status")), &payload), "status event data should decode as SessionDetail")
+	require.NoError(t, json.Unmarshal(statusData, &payload), "status event data should decode as a session with threads")
 	require.Equal(t, runID, payload.ID, "status payload should preserve the session id")
 	require.Equal(t, []models.SessionThread{{
 		ID:                   threadID,

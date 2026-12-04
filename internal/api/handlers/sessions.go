@@ -2807,24 +2807,33 @@ func (h *SessionHandler) streamLogsViaRedis(ctx context.Context, sw *sse.Writer,
 	}
 }
 
-func (h *SessionHandler) sessionStatusPayload(ctx context.Context, orgID uuid.UUID, session models.Session) models.SessionDetail {
-	detail := models.SessionDetail{
+// sessionStatusEvent is the payload of the session stream's status and done
+// events. The session detail page spreads it over its cached SessionDetail, so
+// it must not carry detail fields this payload does not load (changesets,
+// publications and so on): an empty value would wipe what GET returned.
+type sessionStatusEvent struct {
+	models.Session
+	Threads []models.SessionThread `json:"threads"`
+}
+
+func (h *SessionHandler) sessionStatusPayload(ctx context.Context, orgID uuid.UUID, session models.Session) sessionStatusEvent {
+	payload := sessionStatusEvent{
 		Session: session,
 		Threads: []models.SessionThread{},
 	}
 	if h.threadStore == nil {
-		return detail
+		return payload
 	}
 	threads, err := h.threadStore.ListBySession(ctx, orgID, session.ID)
 	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Str("session_id", session.ID.String()).Msg("failed to load threads for session SSE status")
-		return detail
+		return payload
 	}
 	if threads == nil {
-		return detail
+		return payload
 	}
-	detail.Threads = threads
-	return detail
+	payload.Threads = threads
+	return payload
 }
 
 func (h *SessionHandler) catchUpLogs(ctx context.Context, orgID, runID uuid.UUID, lastEventID string) ([]models.SessionLog, error) {

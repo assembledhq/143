@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -172,34 +173,143 @@ func TestSession_UnmarshalJSON_FallsBackToLegacyIssueID(t *testing.T) {
 	})
 }
 
-func TestSessionDetail_MarshalJSON_PreservesThreads(t *testing.T) {
+func newSessionJSONFixture() Session {
+	primaryIssueID := uuid.New()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return Session{
+		ID:               uuid.New(),
+		PrimaryIssueID:   &primaryIssueID,
+		OrgID:            uuid.New(),
+		Origin:           SessionOriginIssueTrigger,
+		InteractionMode:  SessionInteractionModeSingleRun,
+		ValidationPolicy: SessionValidationPolicyOnTurnComplete,
+		Status:           SessionStatusRunning,
+		LastActivityAt:   now,
+		CreatedAt:        now,
+	}
+}
+
+func mustMarshalJSON(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	require.NoError(t, err, "fixture value should encode as JSON")
+	return raw
+}
+
+// mustMarshalJSONObject encodes value and splits the result into its
+// top-level keys so two encodings can be compared key by key.
+func mustMarshalJSONObject(t *testing.T, value any) map[string]json.RawMessage {
+	t.Helper()
+	var object map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(mustMarshalJSON(t, value), &object), "encoded value should be a JSON object")
+	return object
+}
+
+// requireEveryDetailFieldSet fails when a fixture leaves a SessionDetail field
+// at its zero value. An unset omitempty field is missing from both the
+// expected and the actual JSON, so without this check a newly added field
+// that never reaches the API response would still pass.
+func requireEveryDetailFieldSet(t *testing.T, detail SessionDetail) {
+	t.Helper()
+	value := reflect.ValueOf(detail)
+	for i := range value.NumField() {
+		field := value.Type().Field(i)
+		if field.Anonymous {
+			continue
+		}
+		require.False(t, value.Field(i).IsZero(), "fixture should set SessionDetail.%s so the test proves it reaches the JSON", field.Name)
+	}
+}
+
+func TestSessionDetail_MarshalJSON(t *testing.T) {
 	t.Parallel()
 
-	threadID := uuid.New()
-	primaryIssueID := uuid.New()
-	session := SessionDetail{
-		Session: Session{
-			ID:               uuid.New(),
-			PrimaryIssueID:   &primaryIssueID,
-			OrgID:            uuid.New(),
-			Origin:           SessionOriginIssueTrigger,
-			InteractionMode:  SessionInteractionModeSingleRun,
-			ValidationPolicy: SessionValidationPolicyOnTurnComplete,
-			Status:           SessionStatusRunning,
-			LastActivityAt:   time.Now().UTC(),
-			CreatedAt:        time.Now().UTC(),
+	tests := []struct {
+		name string
+		// build returns the detail to encode and the value expected under each
+		// SessionDetail-level key. Every key of the encoded Session is
+		// expected alongside them.
+		build                     func() (SessionDetail, map[string]any)
+		populatesEveryDetailField bool
+	}{
+		{
+			name: "every field populated",
+			build: func() (SessionDetail, map[string]any) {
+				repositoryFullName := "example/widgets"
+				threads := []SessionThread{{ID: uuid.New(), Label: "main"}}
+				changesets := []ChangesetSummary{{ID: uuid.New(), IsPrimary: true, Title: "Primary", Status: ChangesetStatusPlanned}}
+				publications := []SessionPublication{{
+					ID:          uuid.New(),
+					ChangesetID: changesets[0].ID,
+					State:       SessionPublicationStateRequested,
+					Source:      SessionPublicationSourceUser,
+				}}
+				policy := &SessionPublicationPolicy{CreatePRWhenAgentReady: true, ReviewMaxPasses: 2}
+				return SessionDetail{
+						Session:             newSessionJSONFixture(),
+						RepositoryFullName:  &repositoryFullName,
+						Threads:             threads,
+						Changesets:          changesets,
+						Publications:        publications,
+						ChangesetStackState: ChangesetStackStateOnePR,
+						PublicationPolicy:   policy,
+					}, map[string]any{
+						"repository_full_name":  repositoryFullName,
+						"threads":               threads,
+						"changesets":            changesets,
+						"publications":          publications,
+						"changeset_stack_state": ChangesetStackStateOnePR,
+						"publication_policy":    policy,
+					}
+			},
+			populatesEveryDetailField: true,
 		},
-		Threads: []SessionThread{{ID: threadID, Label: "main"}},
+		{
+			name: "empty collections keep non-omitempty keys",
+			build: func() (SessionDetail, map[string]any) {
+				return SessionDetail{
+						Session:      newSessionJSONFixture(),
+						Threads:      []SessionThread{},
+						Changesets:   []ChangesetSummary{},
+						Publications: []SessionPublication{},
+					}, map[string]any{
+						"threads":               []SessionThread{},
+						"changesets":            []ChangesetSummary{},
+						"changeset_stack_state": ChangesetStackState(""),
+					}
+			},
+		},
+		{
+			name: "zero values omit omitempty fields",
+			build: func() (SessionDetail, map[string]any) {
+				return SessionDetail{Session: newSessionJSONFixture()}, map[string]any{
+					"threads":               []SessionThread(nil),
+					"changesets":            []ChangesetSummary(nil),
+					"changeset_stack_state": ChangesetStackState(""),
+				}
+			},
+		},
 	}
 
-	raw, err := json.Marshal(session)
-	require.NoError(t, err, "MarshalJSON should encode SessionDetail values")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	var decoded map[string]any
-	require.NoError(t, json.Unmarshal(raw, &decoded), "marshaled SessionDetail should decode into a map")
-	require.Contains(t, decoded, "threads", "SessionDetail JSON should preserve the wrapper threads field")
-	require.Contains(t, decoded, "primary_issue_id", "SessionDetail JSON should expose the primary_issue_id field")
-	require.NotContains(t, decoded, "issue_id", "SessionDetail JSON should not expose the legacy issue_id alias")
+			detail, wantDetailFields := tt.build()
+			if tt.populatesEveryDetailField {
+				requireEveryDetailFieldSet(t, detail)
+			}
+
+			want := mustMarshalJSONObject(t, detail.Session)
+			for key, value := range wantDetailFields {
+				require.NotContains(t, want, key, "SessionDetail key %q should not shadow a Session key", key)
+				want[key] = mustMarshalJSON(t, value)
+			}
+
+			got := mustMarshalJSONObject(t, detail)
+			require.Equal(t, want, got, "SessionDetail JSON should be every Session key plus every SessionDetail field, honoring omitempty")
+		})
+	}
 }
 
 func TestSessionJSONHelpers_SurfaceEncodingErrors(t *testing.T) {
@@ -212,7 +322,7 @@ func TestSessionJSONHelpers_SurfaceEncodingErrors(t *testing.T) {
 	require.Error(t, err, "marshalJSONMap should fail when embedded raw JSON is invalid")
 
 	_, err = json.Marshal(SessionDetail{Session: session})
-	require.Error(t, err, "SessionDetail MarshalJSON should propagate session JSON encoding failures")
+	require.Error(t, err, "SessionDetail encoding should propagate session JSON encoding failures")
 
 	_, err = json.Marshal(SessionListItem{Session: session})
 	require.Error(t, err, "SessionListItem MarshalJSON should propagate session JSON encoding failures")
