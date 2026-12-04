@@ -57,11 +57,14 @@ egress_mode() {
   esac
 }
 
+# The proxy binds each gateway address itself, never a wildcard, so an
+# unrelated service on 0.0.0.0:3130 doesn't count; where ss can see a
+# socket's process (as root), it must be the proxy.
 proxy_listening() {
   local listening want
-  listening="$(ss -Hltn 2>/dev/null | awk '{print $4}')"
+  listening="$(ss -Hltnp 2>/dev/null | awk '$6 == "" || $6 ~ /"sandbox-egress/ { print $4 }')"
   for want in $LISTENERS; do
-    if ! printf '%s\n' "$listening" | grep -qxE "(${want%:*}|0\.0\.0\.0|\*):${want##*:}"; then
+    if ! printf '%s\n' "$listening" | grep -qxF "$want"; then
       return 1
     fi
   done

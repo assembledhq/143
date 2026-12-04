@@ -352,12 +352,15 @@ input_rules() {
 }
 
 # proxy_listening: the egress proxy accepts connections on this bridge's
-# gateway for both redirect ports.
+# gateway for both redirect ports. The proxy binds the gateway address
+# itself, never a wildcard: an unrelated service on 0.0.0.0:3130 must not
+# count. Where ss can see a socket's process (as root), it must be the proxy.
+# Keep in sync with sandbox-egress-gate.sh and install-static-egress-worker.sh.
 proxy_listening() {
   local listening port
-  listening="$(ss -Hltn 2>/dev/null | awk '{print $4}')" || return 1
+  listening="$(ss -Hltnp 2>/dev/null | awk '$6 == "" || $6 ~ /"sandbox-egress/ { print $4 }')" || return 1
   for port in "$EGRESS_PROXY_TLS_PORT" "$EGRESS_PROXY_HTTP_PORT"; do
-    printf '%s\n' "$listening" | grep -qxE "(${GATEWAY_IP//./\\.}|0\.0\.0\.0|\*):$port" || return 1
+    printf '%s\n' "$listening" | grep -qxF "$GATEWAY_IP:$port" || return 1
   done
 }
 

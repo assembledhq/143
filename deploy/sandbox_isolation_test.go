@@ -192,10 +192,15 @@ for arg in "$@"; do
 done
 `
 
-// fakeSSScript prints listening sockets from FAKE_SS_LISTEN ("addr:port ...")
-// in the column layout of ss -Hltn.
+// fakeSSScript prints listening sockets from FAKE_SS_LISTEN ("addr:port ...",
+// or "addr:port=process" for a socket ss -p shows an owner for) in the column
+// layout of ss -Hltnp.
 const fakeSSScript = `#!/usr/bin/env bash
-for a in ${FAKE_SS_LISTEN:-}; do echo "LISTEN 0 4096 $a 0.0.0.0:*"; done
+for a in ${FAKE_SS_LISTEN:-}; do
+  addr="${a%%=*}" proc=""
+  [ "$addr" = "$a" ] || proc="users:((\"${a#*=}\",pid=1,fd=3))"
+  echo "LISTEN 0 4096 $addr 0.0.0.0:* $proc"
+done
 `
 
 const fakeLogOnlyScript = `#!/usr/bin/env bash
@@ -1241,7 +1246,10 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 	}{
 		{name: "missing mode file defaults to log, proxy down", modeFile: false, mode: "log", wantRedirect: false},
 		{name: "log with proxy listening", modeFile: true, mode: "log", listen: proxyUp, wantRedirect: true},
-		{name: "log with proxy on all addresses", modeFile: true, mode: "log", listen: "0.0.0.0:3130 *:3129", wantRedirect: true},
+		{name: "log: an unrelated wildcard listener isn't the proxy", modeFile: true, mode: "log", listen: "0.0.0.0:3130 *:3129", wantRedirect: false},
+		{name: "log: the gateway ports owned by another process aren't the proxy", modeFile: true, mode: "log", listen: "172.30.0.1:3130=nginx 172.30.0.1:3129=nginx", wantRedirect: false},
+		{name: "log: the gateway ports owned by the proxy", modeFile: true, mode: "log", listen: "172.30.0.1:3130=sandbox-egress- 172.30.0.1:3129=sandbox-egress-", wantRedirect: true},
+		{name: "enforce redirects even with only an unrelated listener", modeFile: true, mode: "enforce", listen: "0.0.0.0:3130 *:3129", wantRedirect: true},
 		{name: "enforce redirects even without the proxy", modeFile: true, mode: "enforce", wantRedirect: true},
 		{name: "enforce with proxy", modeFile: true, mode: "enforce", listen: proxyUp, wantRedirect: true},
 		{name: "off", modeFile: true, mode: "off", listen: proxyUp, wantRedirect: false},
@@ -1674,7 +1682,8 @@ func TestSandboxEgressGate(t *testing.T) {
 		wantReconcile                    bool
 	}{
 		{name: "nothing deferred", listen: all},
-		{name: "probed already (capability, no marker)", listen: "0.0.0.0:3130 *:3129", capability: true},
+		{name: "probed already (capability, no marker)", listen: all, capability: true},
+		{name: "unrelated wildcard listeners aren't the proxy", listen: "0.0.0.0:3130 *:3129", wantErr: "isn't listening on both sandbox bridges"},
 		{name: "proxy missing a listener", listen: "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130", wantErr: "isn't listening on both sandbox bridges"},
 		{name: "egress off, proxy down, nothing deferred", mode: "off"},
 		{name: "egress off but a probe was deferred", mode: "off", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},

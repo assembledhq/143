@@ -143,8 +143,10 @@ egress_mode() {
     *) echo enforce ;;
   esac
 }
+# The proxy binds the gateway address itself, never a wildcard; as root, ss
+# also shows the socket's process, which must be the proxy.
 egress_proxy_listening() {
-  ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE "(${EGRESS_GATEWAY//./\\.}|0\.0\.0\.0|\*):3130"
+  ss -Hltnp 2>/dev/null | awk '$6 == "" || $6 ~ /"sandbox-egress/ { print $4 }' | grep -qxF "${EGRESS_GATEWAY}:3130"
 }
 # A maintenance deploy asks for the proxy-dependent probe to be deferred
 # (it recreates the proxy afterwards and probes through the replacement in
