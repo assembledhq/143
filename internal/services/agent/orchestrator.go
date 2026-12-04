@@ -94,6 +94,12 @@ var ErrSessionTimedOut = errors.New("session timed out")
 // cancelled terminal state.
 var ErrSessionCancelled = errors.New("session cancelled")
 
+// ErrSessionCancelledBeforeFallback is the ErrSessionCancelled ContinueSession
+// returns when the rate-limit fallback gate observed a cancel before its
+// normal delivery. The turn is already settled as cancelled, so the worker
+// must treat the job as finished rather than retry it.
+var ErrSessionCancelledBeforeFallback = fmt.Errorf("%w before a rate-limit fallback", ErrSessionCancelled)
+
 // ErrSessionInterrupted is returned when a session turn stopped because the
 // platform interrupted execution (for example worker drain or parent context
 // cancellation) without explicit user cancellation. Workers should retry or
@@ -6306,7 +6312,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		if cancelledBeforeFallback {
 			// The worker has not seen this cancel yet. Report it so the worker
 			// settles the cancel instead of running post-success actions.
-			return fmt.Errorf("%w: observed before a rate-limit fallback", ErrSessionCancelled)
+			return ErrSessionCancelledBeforeFallback
 		}
 		return nil
 	}
