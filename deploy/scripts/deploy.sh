@@ -145,16 +145,6 @@ esac
 
 printf '%s %s\n' "$DEPLOY_MODE" "$(date +%s)" > "$DEPLOY_MODE_FILE"
 trap 'rm -f "$DEPLOY_MODE_FILE"' EXIT
-# A maintenance deploy recreates sandbox-egress-proxy after this
-# reconciliation and then runs sandbox-egress-gate.sh, which probes static
-# egress through the replacement. Ask reconciliation to defer the
-# proxy-dependent probe so a broken old proxy can't stop the deploy that
-# replaces it. Routine deploys keep the proxy, so they probe through it now.
-if [ "$DEPLOY_MODE" = maintenance ]; then
-  date +%s > /opt/143/.static-egress-probe-defer
-else
-  rm -f /opt/143/.static-egress-probe-defer
-fi
 sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox
 REMOTE
 }
@@ -913,8 +903,7 @@ if [ "$ROLE" = "worker" ]; then
   # installs it as the 143-sandbox-netpolicy service.
   scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-netpolicy.sh" \
     deploy@"$HOST":/opt/143/deploy/scripts/sandbox-netpolicy.sh.new
-  # Run after support services are recreated: waits for sandbox-egress-proxy
-  # and re-probes static egress through it before the worker starts.
+  # Waits for sandbox-egress-proxy before the worker starts.
   scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh" \
     deploy@"$HOST":/opt/143/deploy/scripts/sandbox-egress-gate.sh.new
 
@@ -2474,66 +2463,14 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     echo "All exact old worker containers are positively stopped."
   }
 
-  # recreate_sandbox_egress_proxy replaces the proxy, then waits for it on
-  # both bridges and, on a static-egress worker, re-probes static egress
-  # through it. Maintenance deploys call it after the blocking drain, so the
+  # recreate_sandbox_egress_proxy replaces the proxy and waits for it on both
+  # bridges. Maintenance deploys call it after the blocking drain, so the
   # restart can't cut a proxied download or model response, and before the
   # new worker starts, so no sandbox is created while it's down.
-  # image_has_sandbox_egress_proxy: whether the release image ships the
-  # proxy (older releases, which a rollback may deploy, don't).
-  image_has_sandbox_egress_proxy() {
-    docker run --rm --pull never --entrypoint /bin/sh "ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}" \
-      -c 'test -x /bin/sandbox-egress-proxy' < /dev/null
-  }
-
   recreate_sandbox_egress_proxy() {
-    # Run the proxy whenever the release ships it, even with egress off, so
-    # switching the mode later doesn't redirect web traffic to nothing. Only
-    # an image without it (a rollback, allowed with egress off) skips it.
-    if image_has_sandbox_egress_proxy; then
-      echo "Replacing sandbox-egress-proxy after the drain..."
-      docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
-    elif [ "$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)" = off ]; then
-      echo "This release has no sandbox-egress-proxy and sandbox egress is off; not starting it."
-    else
-      echo "ERROR: this release has no sandbox-egress-proxy, but sandbox egress isn't off." >&2
-      return 1
-    fi
-    DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh
-  }
-
-  # check_sandbox_egress_proxy_image refuses, before anything is drained, a
-  # release image without the proxy when sandbox egress needs it: the drain
-  # would stop the old worker and the proxy could then not start.
-  check_sandbox_egress_proxy_image() {
-    local mode
-    mode="$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)"
-    if [ "$mode" = off ]; then
-      return 0
-    fi
-    if ! image_has_sandbox_egress_proxy; then
-      echo "ERROR: sandbox egress is in $mode mode, but ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest} has no sandbox-egress-proxy. Not draining the worker." >&2
-      echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
-      return 1
-    fi
-    # Nothing else may hold the proxy's ports: a wildcard listener would keep
-    # the replacement from binding, and listeners on the gateway addresses
-    # must be the running proxy's.
-    local proxy_running=0
-    if [ -n "$(docker compose -f "$COMPOSE_FILE" ps -q --status running sandbox-egress-proxy 2>/dev/null)" ]; then
-      proxy_running=1
-    fi
-    if ! SANDBOX_EGRESS_PROXY_RUNNING="$proxy_running" /opt/143/deploy/scripts/sandbox-egress-gate.sh --check-ports; then
-      echo "ERROR: stop the service using the sandbox-egress-proxy ports first. Not draining the worker." >&2
-      return 1
-    fi
-    # The replacement must also start with this host's configuration (for
-    # example the operator allowlist): check it with the service's own
-    # environment and mounts, since after the drain it would be too late.
-    if ! docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T sandbox-egress-proxy --check-config < /dev/null; then
-      echo "ERROR: the new sandbox-egress-proxy rejects this host's configuration (see above; check /etc/143/sandbox-egress/allowlist). Not draining the worker." >&2
-      return 1
-    fi
+    echo "Replacing sandbox-egress-proxy after the drain..."
+    docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    /opt/143/deploy/scripts/sandbox-egress-gate.sh
   }
 
   deploy_worker_blue_green() {
@@ -2560,7 +2497,6 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     deploy_id="$WORKER_ROLLOUT_ATTEMPT"
 
     if [ "$deploy_mode" = "maintenance" ]; then
-      check_sandbox_egress_proxy_image || return 1
       if [ -n "$old_containers" ]; then
         drain_worker_containers_blocking "$old_containers" "$deploy_id" "${IMAGE_TAG:-}"
       else
@@ -3002,10 +2938,9 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   elif [ "$ROLE" = "worker" ]; then
     if [ "${DEPLOY_MODE:-routine}" = "routine" ]; then
       echo "Skipping supporting-service recreation for routine worker deploy; use DEPLOY_MODE=maintenance for host/runtime dependency changes."
-      # Host reconciliation may have deferred the static-egress probe (for
-      # example while the proxy was restarting): require it to pass through
-      # the running proxy before the new worker starts.
-      if ! DEPLOY_MODE=routine /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
+      # The proxy isn't replaced, but it must be up before the new worker
+      # starts.
+      if ! /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
         exit 1
       fi
     else

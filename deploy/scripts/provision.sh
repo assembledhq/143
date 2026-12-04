@@ -689,10 +689,8 @@ esac
 echo "--- Step 5/5: Starting services ---"
 COMPOSE_FILE_REMOTE="$COMPOSE_FILE"
 if [ "$ROLE" = "worker" ]; then
-  # Start sandbox-egress-proxy first and gate the worker on it: host
-  # reconciliation (above) ran before the proxy existed, so on a
-  # static-egress worker the probe was deferred and the capability isn't
-  # published yet (VIR-259).
+  # Start sandbox-egress-proxy first and gate the worker on it (VIR-259):
+  # with the egress redirect active, sandboxes have no web egress without it.
   ssh "${SSH_OPTS[@]}" root@"$HOST" << START_PROXY
   set -euo pipefail
   su - deploy -c 'cd /opt/143 && docker compose -f $COMPOSE_FILE_REMOTE up -d --no-deps sandbox-egress-proxy'

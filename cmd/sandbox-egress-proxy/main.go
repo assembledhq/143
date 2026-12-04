@@ -34,33 +34,10 @@ func main() {
 	if lvl, err := zerolog.ParseLevel(envOr("SANDBOX_EGRESS_LOG_LEVEL", "info")); err == nil {
 		logger = logger.Level(lvl)
 	}
-	// --check-config loads and validates the configuration (bridges, ports,
-	// the operator allowlist) and exits, so a deploy can find a startup
-	// failure before it drains the worker the proxy serves.
-	if len(os.Args) > 1 && os.Args[1] == "--check-config" {
-		if err := checkConfig(os.Getenv); err != nil {
-			logger.Error().Err(err).Msg("sandbox egress proxy configuration is invalid")
-			os.Exit(1)
-		}
-		logger.Info().Msg("sandbox egress proxy configuration is valid")
-		return
-	}
 	if err := run(logger); err != nil {
 		logger.Error().Err(err).Msg("sandbox egress proxy stopped")
 		os.Exit(1)
 	}
-}
-
-// checkConfig does everything startup does short of listening.
-func checkConfig(getenv func(string) string) error {
-	cfg, err := configFromEnv(getenv)
-	if err != nil {
-		return err
-	}
-	cfg.Dialer = sandboxegress.HostDialer{}
-	cfg.Resolver = net.DefaultResolver
-	_, err = sandboxegress.NewServer(cfg.Config)
-	return err
 }
 
 func run(logger zerolog.Logger) error {
