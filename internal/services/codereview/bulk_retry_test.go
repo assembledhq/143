@@ -164,7 +164,7 @@ func TestRunBulkRetry(t *testing.T) {
 			},
 		},
 		{
-			name: "execute lets live state decide mirror-only skips",
+			name: "execute lets live state decide pull request and policy skips",
 			build: func(orgID uuid.UUID) ([]models.CodeReviewRetryCandidate, map[uuid.UUID]retryCall, BulkRetryInput) {
 				otherHead := "other-head"
 				candidates := []models.CodeReviewRetryCandidate{
@@ -172,9 +172,12 @@ func TestRunBulkRetry(t *testing.T) {
 					newRetryCandidate(orgID, base.Add(time.Minute), func(c *models.CodeReviewRetryCandidate) { c.CurrentHeadSHA = &otherHead }),
 					newRetryCandidate(orgID, base.Add(2*time.Minute), func(c *models.CodeReviewRetryCandidate) { c.HasNewerAttempt = true }),
 					newRetryCandidate(orgID, base.Add(3*time.Minute), func(c *models.CodeReviewRetryCandidate) { c.PullRequestApproved = true }),
+					newRetryCandidate(orgID, base.Add(4*time.Minute), func(c *models.CodeReviewRetryCandidate) { c.PolicyDisabled = true }),
+					newRetryCandidate(orgID, base.Add(5*time.Minute), nil),
 				}
 				responses := map[uuid.UUID]retryCall{
 					candidates[1].SessionID: {err: &RetryReviewConflictError{Code: RetryReviewConflictHeadChanged, Message: "head changed"}},
+					candidates[5].SessionID: {err: &RetryReviewConflictError{Code: RetryReviewConflictPolicyOff, Message: "policy disabled"}},
 				}
 				return candidates, responses, BulkRetryInput{OrgID: orgID, Execute: true, Filter: models.CodeReviewRetryCandidateFilter{Limit: 10}, Deadline: future}
 			},
@@ -187,7 +190,9 @@ func TestRunBulkRetry(t *testing.T) {
 				items[1].Outcome, items[1].ConflictCode = BulkRetryOutcomeConflict, RetryReviewConflictHeadChanged
 				items[2].Outcome, items[2].SkipReason = BulkRetryOutcomeSkipped, RetryReviewConflictNewerAttempt
 				items[3].Outcome, items[3].SkipReason = BulkRetryOutcomeSkipped, RetryReviewConflictCompleted
-				return BulkRetryResult{Items: items, Done: true}, 2
+				items[4].Outcome = BulkRetryOutcomeStarted
+				items[5].Outcome, items[5].ConflictCode = BulkRetryOutcomeConflict, RetryReviewConflictPolicyOff
+				return BulkRetryResult{Items: items, Done: true}, 4
 			},
 		},
 		{
@@ -401,23 +406,25 @@ func TestPredictRetrySkip_MatchesRetryReview(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		retryable    bool
-		superseded   bool
-		approved     bool
-		newerAttempt bool
-		prStatus     models.PullRequestStatus
-		currentHead  string
-		expected     RetryReviewConflictCode
+		name           string
+		retryable      bool
+		policyDisabled bool
+		superseded     bool
+		approved       bool
+		newerAttempt   bool
+		prStatus       models.PullRequestStatus
+		currentHead    string
+		expected       RetryReviewConflictCode
 	}{
 		{name: "eligible failure", retryable: true, prStatus: models.PullRequestStatusOpen, currentHead: "head"},
+		{name: "effective policy disabled", retryable: true, policyDisabled: true, prStatus: models.PullRequestStatusOpen, currentHead: "head", expected: RetryReviewConflictPolicyOff},
 		{name: "non-retryable failure", prStatus: models.PullRequestStatusOpen, currentHead: "head", expected: RetryReviewConflictNotRetryable},
 		{name: "superseded failure", retryable: true, superseded: true, prStatus: models.PullRequestStatusOpen, currentHead: "head", expected: RetryReviewConflictSuperseded},
 		{name: "approved pull request", retryable: true, approved: true, prStatus: models.PullRequestStatusOpen, currentHead: "head", expected: RetryReviewConflictCompleted},
 		{name: "newer attempt", retryable: true, newerAttempt: true, prStatus: models.PullRequestStatusOpen, currentHead: "head", expected: RetryReviewConflictNewerAttempt},
 		{name: "closed pull request", retryable: true, prStatus: models.PullRequestStatusClosed, currentHead: "head", expected: RetryReviewConflictPRClosed},
 		{name: "merged pull request", retryable: true, prStatus: models.PullRequestStatusMerged, currentHead: "head", expected: RetryReviewConflictPRClosed},
-		{name: "changed head", retryable: true, prStatus: models.PullRequestStatusOpen, currentHead: "new-head", expected: RetryReviewConflictHeadChanged},
+		{name: "changed head takes precedence over disabled policy", retryable: true, policyDisabled: true, prStatus: models.PullRequestStatusOpen, currentHead: "new-head", expected: RetryReviewConflictHeadChanged},
 		{name: "unknown head", retryable: true, prStatus: models.PullRequestStatusOpen, expected: RetryReviewConflictHeadChanged},
 	}
 
@@ -464,9 +471,12 @@ func TestPredictRetrySkip_MatchesRetryReview(t *testing.T) {
 				CurrentHeadSHA:            currentHead,
 				HasNewerAttempt:           tt.newerAttempt,
 				PullRequestApproved:       tt.approved,
+				PolicyDisabled:            tt.policyDisabled,
 			}
 			sessions := &sessionStub{getResult: models.Session{RevisionContext: json.RawMessage(`{}`)}}
-			svc := NewService(newPolicyStub(), metadata, sessions, &jobStub{jobID: uuid.New(), active: true}, zerolog.Nop(), Config{})
+			policy := newPolicyStub()
+			policy.resolved.Config.Enabled = !tt.policyDisabled
+			svc := NewService(policy, metadata, sessions, &jobStub{jobID: uuid.New(), active: true}, zerolog.Nop(), Config{})
 			svc.SetRetryDependencies(pullRequests, &pullRequestSyncerStub{})
 
 			predicted := predictRetrySkip(candidate)
