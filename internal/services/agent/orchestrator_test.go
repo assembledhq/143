@@ -10065,6 +10065,61 @@ func TestRunAgent_CodexThrottledReconnectFailsOverToAnotherSubscription(t *testi
 	require.NotContains(t, codingCreds.rateLimitedIDs, healthyID, "the subscription that finished the turn should stay available")
 }
 
+func TestRunAgent_CodexUncleanThrottleStopDoesNotRetryInSandbox(t *testing.T) {
+	t.Parallel()
+
+	orgID := testOrg()
+	issue := testIssue(orgID)
+	run := testRun(orgID, issue.ID)
+	run.AgentType = models.AgentTypeCodex
+
+	subscription := func(priority int, token string) models.DecryptedCodingCredential {
+		return models.DecryptedCodingCredential{
+			ID:        uuid.New(),
+			OrgID:     orgID,
+			Provider:  models.ProviderOpenAISubscription,
+			Priority:  priority,
+			Status:    models.CodingCredentialStatusActive,
+			CreatedAt: time.Now(),
+			Config: models.OpenAISubscriptionConfig{
+				AccessToken:  token,
+				RefreshToken: token + "-refresh",
+				ExpiresAt:    time.Now().Add(time.Hour),
+			},
+		}
+	}
+	d := defaultDeps()
+	d.adapter.name = models.AgentTypeCodex
+	d.codexAuth = nil
+	d.codingCreds = &mockCodingCredentialProvider{
+		resolvable: map[models.ProviderName][]models.DecryptedCodingCredential{
+			models.ProviderOpenAISubscription: {
+				subscription(1, "throttled-access"),
+				subscription(2, "healthy-access"),
+			},
+		},
+	}
+
+	executions := 0
+	d.adapter.executeFn = func(context.Context, *agent.Sandbox, *agent.AgentPrompt, chan<- agent.LogEntry) (*agent.AgentResult, error) {
+		executions++
+		// What the Codex adapter returns when it could not confirm that the
+		// throttled attempt stopped.
+		return nil, errors.New("stop codex CLI after a rate-limited reconnect: force-stop aborted command: send sigkill to tracked child: exec failed")
+	}
+
+	err := buildOrchestrator(d).RunAgent(context.Background(), run)
+	require.Error(t, err, "an attempt that may still be running should fail the turn")
+	require.Equal(t, 1, executions, "the turn must not be re-run in a sandbox where the first attempt may still be running")
+	var auth struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+		} `json:"tokens"`
+	}
+	require.NoError(t, json.Unmarshal(d.provider.Files["/home/sandbox/.codex/auth.json"], &auth), "the first attempt's Codex auth file should remain readable")
+	require.Equal(t, "throttled-access", auth.Tokens.AccessToken, "a fallback credential must not replace auth.json under a possibly running attempt")
+}
+
 func TestRunAgent_CancelReturnsToIdle(t *testing.T) {
 	t.Parallel()
 

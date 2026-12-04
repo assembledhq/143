@@ -327,6 +327,9 @@ type scriptedInteractiveHandle struct {
 	stderrW *io.PipeWriter
 
 	honorInterrupt bool
+	// killErr is returned by Kill after it closes the streams, like a
+	// force-stop whose signal failed but whose connection still closed.
+	killErr error
 
 	mu         sync.Mutex
 	interrupts int
@@ -398,7 +401,7 @@ func (h *scriptedInteractiveHandle) Kill(context.Context) error {
 	h.killed = true
 	h.mu.Unlock()
 	h.finish(137)
-	return nil
+	return h.killErr
 }
 func (h *scriptedInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	select {
@@ -445,8 +448,6 @@ func TestRunInteractiveCommand_AbortStopsCommandAndWaitsForExit(t *testing.T) {
 			}
 			abort := make(chan struct{})
 			var abortOnce sync.Once
-			var tapped []string
-			var tapMu sync.Mutex
 			res, err := runInteractiveCommand(agent.WithSandboxProvider(context.Background(), provider), &agent.Sandbox{ID: "t", WorkDir: "/w", HomeDir: "/h"}, InteractiveRunSpec{
 				Cmd:     "agent",
 				Profile: agent.AgentRuntimeProfile{Cancellation: agent.DefaultCancellationSpec, PreferSplitOutput: true},
@@ -454,11 +455,6 @@ func TestRunInteractiveCommand_AbortStopsCommandAndWaitsForExit(t *testing.T) {
 					if string(line) == "stuck" {
 						abortOnce.Do(func() { close(abort) })
 					}
-				},
-				StderrTap: func(line []byte) {
-					tapMu.Lock()
-					tapped = append(tapped, string(line))
-					tapMu.Unlock()
 				},
 				Abort:      abort,
 				AbortGrace: 20 * time.Millisecond,
@@ -470,8 +466,7 @@ func TestRunInteractiveCommand_AbortStopsCommandAndWaitsForExit(t *testing.T) {
 			interrupts, killed := handle.stopCalls()
 			require.Equal(t, 1, interrupts, "abort should deliver exactly one graceful interrupt")
 			require.Equal(t, tt.wantKilled, killed, "force-stop should only follow an ignored interrupt")
-			require.Equal(t, "diagnostic\n", string(res.Stderr), "the stderr tap must not consume the buffered stderr")
-			require.Equal(t, []string{"diagnostic"}, tapped, "the stderr tap should observe each stderr line")
+			require.Equal(t, "diagnostic\n", string(res.Stderr), "stderr written before the abort should stay buffered")
 		})
 	}
 }

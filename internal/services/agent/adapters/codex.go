@@ -222,16 +222,17 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 				throttle.trip(msg)
 			}
 		},
-		StderrTap: func(line []byte) {
-			if msg, ok := codexThrottledReconnectLog(string(line)); ok {
-				throttle.trip(msg)
-			}
-		},
 		Abort:      throttle.abort,
 		AbortGrace: a.throttleAbortGrace,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("exec codex CLI: %w", err)
+	}
+	if runResult.Aborted && runResult.AbortErr != nil {
+		// The stop was not clean, so Codex may still be running in this
+		// sandbox. Fail the attempt rather than report the rate limit: the
+		// orchestrator would re-run the turn here on a fallback credential.
+		return nil, fmt.Errorf("stop codex CLI after a rate-limited reconnect: %w", runResult.AbortErr)
 	}
 
 	exitCode := runResult.ExitCode
@@ -243,16 +244,13 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 		// orchestrator sheds this credential and retries on another one.
 		setResultError(result, throttleMsg)
 		result.CredentialFailure = &agent.CredentialFailureSignal{RateLimited: true, Message: throttleMsg}
-		logEvent := a.logger.Warn().
+		a.logger.Warn().
 			Str("session_id", sandbox.SessionID).
 			Str("org_id", sandbox.OrgID).
 			Str("agent", "codex").
 			Bool("aborted", runResult.Aborted).
-			Int("exit_code", exitCode)
-		if runResult.AbortErr != nil {
-			logEvent = logEvent.AnErr("abort_err", runResult.AbortErr)
-		}
-		logEvent.Msg("stopped codex CLI after a rate-limited reconnect")
+			Int("exit_code", exitCode).
+			Msg("stopped codex CLI after a rate-limited reconnect")
 	}
 	if len(summaryParts) > 0 {
 		result.Summary = strings.Join(summaryParts, "\n")
@@ -650,9 +648,8 @@ const codexThrottleAbortGrace = 10 * time.Second
 
 const codexReconnectPrefix = "Reconnecting... "
 
-// codexThrottleTrip records the first rate-limited reconnect seen on either
-// output stream and closes abort once. Stdout and stderr taps run on separate
-// goroutines, so the message is guarded.
+// codexThrottleTrip records the first rate-limited reconnect event and closes
+// abort once. The message is read after the run, so it is guarded.
 type codexThrottleTrip struct {
 	abort chan struct{}
 	once  sync.Once
@@ -683,7 +680,9 @@ func (t *codexThrottleTrip) message() (string, bool) {
 // reconnect whose underlying requests were throttled (HTTP 429). Codex keeps
 // retrying these with backoff, so the attempt stalls on the same credential.
 // Only top-level error events count: agent messages and tool output can
-// legitimately quote the same text.
+// legitimately quote the same text. Codex also writes the notice to stderr,
+// but stderr carries tool and patch diagnostics that can quote it, so only
+// this structured event stops a run.
 func codexThrottledReconnectEvent(line []byte) (string, bool) {
 	if !bytes.Contains(line, []byte(codexReconnectPrefix)) {
 		return "", false
@@ -693,18 +692,6 @@ func codexThrottledReconnectEvent(line []byte) (string, bool) {
 		return "", false
 	}
 	msg := strings.TrimSpace(firstNonEmpty(decodeStreamError(event.Error), event.Message, event.Content))
-	if !strings.HasPrefix(msg, codexReconnectPrefix) || !isCodexThrottleStatus(msg) {
-		return "", false
-	}
-	return msg, true
-}
-
-// codexThrottledReconnectLog matches the same reconnect notice when Codex
-// writes it to stderr instead of the JSON event stream. The notice must start
-// the line: stderr also carries tool and patch diagnostics that can quote
-// model-supplied text, including this notice.
-func codexThrottledReconnectLog(line string) (string, bool) {
-	msg := strings.TrimSpace(line)
 	if !strings.HasPrefix(msg, codexReconnectPrefix) || !isCodexThrottleStatus(msg) {
 		return "", false
 	}

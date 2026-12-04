@@ -45,6 +45,10 @@ const closeCleanupTimeout = 2 * time.Second
 // goroutine to observe transport closure.
 const forceStopWaitTimeout = 5 * time.Second
 
+// execExitConfirmTimeout bounds how long Wait polls Docker for the exec to
+// stop after its output stream closed.
+const execExitConfirmTimeout = 5 * time.Second
+
 // dockerInteractiveHandle is the Docker-backed InteractiveCommandHandle. It
 // owns the hijacked exec connection, the demux goroutine, optional stdin
 // access, and any internal scaffolding needed to deliver the requested
@@ -76,6 +80,8 @@ type dockerInteractiveHandle struct {
 	exitMu      sync.Mutex
 	exitCode    int
 	exitChecked bool
+	// exitConfirmTimeout is execExitConfirmTimeout; tests shorten it.
+	exitConfirmTimeout time.Duration
 }
 
 // StartInteractiveCommand spins up a long-lived command inside the sandbox
@@ -169,6 +175,8 @@ func (d *DockerProvider) StartInteractiveCommand(ctx context.Context, sb *agent.
 		hasShim:  hasShim,
 		conn:     attachResp.Conn,
 		waitDone: make(chan struct{}),
+
+		exitConfirmTimeout: execExitConfirmTimeout,
 	}
 
 	// Wire up output. On TTY transports stdout and stderr share the same
@@ -520,7 +528,11 @@ func (h *dockerInteractiveHandle) waitForExecCloseAfterForceStop(ctx context.Con
 	}
 }
 
-// Wait blocks until the command exits and returns the exit code.
+// Wait blocks until the command exits and returns the exit code. The output
+// stream can close while the exec is still running: the connection dropped,
+// or a force-stop closed it after its signal never reached the process. Wait
+// only reports an exit code once Docker says the exec stopped, and returns an
+// error if that is not confirmed within exitConfirmTimeout.
 func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	select {
 	case <-ctx.Done():
@@ -538,6 +550,14 @@ func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	inspect, err := h.provider.client.ContainerExecInspect(ctx, h.execID)
 	if err != nil {
 		return -1, fmt.Errorf("inspect interactive exec: %w", err)
+	}
+	if inspect.Running {
+		confirmCtx, cancel := context.WithTimeout(ctx, h.exitConfirmTimeout)
+		defer cancel()
+		inspect, err = waitForExecExit(confirmCtx, h.provider.client, h.execID)
+		if err != nil {
+			return -1, fmt.Errorf("interactive exec still running after its output closed: %w", err)
+		}
 	}
 	h.exitCode = inspect.ExitCode
 	h.exitChecked = true

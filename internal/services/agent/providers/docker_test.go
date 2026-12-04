@@ -2248,6 +2248,70 @@ func TestDockerHandle_PerHandlePIDFile(t *testing.T) {
 		"each handle should get a unique pidfile suffix so multi-turn sessions never reuse a stale PID")
 }
 
+// TestDockerHandle_Wait_ConfirmsExecStopped covers an output stream that
+// closes before Docker reports the exec stopped, as after a force-stop whose
+// signal never reached the process.
+func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		runningProbes int
+		wantExit      int
+		wantErr       bool
+	}{
+		{name: "exec already stopped", runningProbes: 0, wantExit: 137},
+		{name: "exec stops while Wait polls", runningProbes: 3, wantExit: 137},
+		{name: "exec never stops", runningProbes: -1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			probes := 0
+			mock := &mockDockerClient{}
+			mock.containerExecCreateFn = func(context.Context, string, container.ExecOptions) (container.ExecCreateResponse, error) {
+				return container.ExecCreateResponse{ID: "exec-1"}, nil
+			}
+			mock.containerExecAttachFn = func(context.Context, string, container.ExecAttachOptions) (types.HijackedResponse, error) {
+				return newMockHijackedResponse(""), nil
+			}
+			mock.containerExecInspectFn = func(context.Context, string) (container.ExecInspect, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				probes++
+				if tt.runningProbes < 0 || probes <= tt.runningProbes {
+					// A running exec reports no exit code yet.
+					return container.ExecInspect{Running: true, ExitCode: 0}, nil
+				}
+				return container.ExecInspect{ExitCode: 137}, nil
+			}
+
+			p := NewDockerProvider(mock, newTestLogger())
+			sb := &agent.Sandbox{ID: "c1", Provider: "docker", WorkDir: "/workspace", HomeDir: "/home/sandbox"}
+			h, err := p.StartInteractiveCommand(context.Background(), sb, agent.InteractiveCommandSpec{
+				Cmd:              "agent",
+				CancellationSpec: agent.DefaultCancellationSpec,
+			})
+			require.NoError(t, err, "starting the interactive command should succeed")
+			defer h.Close()
+			dh, ok := h.(*dockerInteractiveHandle)
+			require.True(t, ok, "the Docker provider should return its own handle type")
+			dh.exitConfirmTimeout = 300 * time.Millisecond
+
+			exit, err := h.Wait(context.Background())
+			if tt.wantErr {
+				require.ErrorContains(t, err, "still running", "Wait should not report an exit code for an exec Docker still reports running")
+				require.Equal(t, -1, exit, "an unconfirmed exit should not carry an exit code")
+				return
+			}
+			require.NoError(t, err, "Wait should succeed once Docker reports the exec stopped")
+			require.Equal(t, tt.wantExit, exit, "Wait should return the stopped exec's exit code, not the running placeholder")
+		})
+	}
+}
+
 // TestDockerHandle_Wait_ReturnsInspectedExitCode covers the post-stream
 // branch where Wait queries Docker for the exec exit code.
 func TestDockerHandle_Wait_ReturnsInspectedExitCode(t *testing.T) {

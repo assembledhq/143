@@ -59,17 +59,13 @@ type InteractiveRunSpec struct {
 	// them in error messages.
 	OnStderr LineHandler
 
-	// StderrTap observes each non-empty stderr line while the runtime still
-	// buffers stderr into InteractiveRunResult.Stderr. Ignored when OnStderr
-	// is set or the transport merges stderr into stdout.
-	StderrTap LineHandler
-
 	// Abort lets the adapter's own line handlers stop the command early,
 	// for example when the CLI is stuck retrying a throttled credential.
 	// Closing the channel delivers the profile's graceful interrupt and
 	// force-stops the command if it is still running after AbortGrace.
-	// runInteractiveCommand still waits for the command to exit, so callers
-	// never race a surviving process. Nil disables early abort.
+	// runInteractiveCommand still waits for the provider to report the exit,
+	// and returns an error when the provider cannot confirm it. Nil disables
+	// early abort.
 	Abort <-chan struct{}
 
 	// AbortGrace bounds how long an aborted command may take to exit after
@@ -88,8 +84,8 @@ type InteractiveRunResult struct {
 	// command exited on its own.
 	Aborted bool
 	// AbortErr is the interrupt or force-stop failure observed while
-	// aborting. The command has still exited when runInteractiveCommand
-	// returns; adapters log this as diagnostic context.
+	// aborting. Adapters treat it as an unclean stop: the caller must not
+	// re-run the turn in the same sandbox.
 	AbortErr error
 }
 
@@ -196,18 +192,6 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 			defer wg.Done()
 			if spec.OnStderr != nil {
 				if err := streamLines(handle.Stderr(), spec.OnStderr); err != nil {
-					stderrScanMu.Lock()
-					stderrScanErr = err
-					stderrScanMu.Unlock()
-				}
-				return
-			}
-			if spec.StderrTap != nil {
-				// The buffer stays authoritative; the tap only observes lines.
-				// An oversized line is still fully buffered, so only transport
-				// errors are surfaced.
-				var tooLong *streamLineTooLongError
-				if err := streamLines(io.TeeReader(handle.Stderr(), &stderrBuf), spec.StderrTap); err != nil && !errors.As(err, &tooLong) {
 					stderrScanMu.Lock()
 					stderrScanErr = err
 					stderrScanMu.Unlock()

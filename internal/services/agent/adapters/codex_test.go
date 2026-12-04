@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -1808,7 +1809,6 @@ func TestCodexThrottleDetection(t *testing.T) {
 		name      string
 		line      string
 		wantEvent bool
-		wantLog   bool
 	}{
 		{
 			name:      "throttled reconnect error event",
@@ -1837,26 +1837,15 @@ func TestCodexThrottleDetection(t *testing.T) {
 			line: `{"type":"turn.failed","error":{"message":"Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"}}`,
 		},
 		{
-			name:    "stderr notice line",
-			line:    `Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
-			wantLog: true,
-		},
-		{
-			name: "stderr diagnostic quoting the notice",
-			line: `ERROR codex_core::tools::router: apply_patch verification failed: Failed to find expected lines: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
-		},
-		{
-			name: "stderr continuation line quoting the notice",
-			line: `    - Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
+			name: "bare notice line is not a structured event",
+			line: `Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			_, gotEvent := codexThrottledReconnectEvent([]byte(tt.line))
-			require.Equal(t, tt.wantEvent, gotEvent, "stdout detection should only trip on throttled reconnect error events")
-			_, gotLog := codexThrottledReconnectLog(tt.line)
-			require.Equal(t, tt.wantLog, gotLog, "stderr detection should only trip on a line that is the throttled reconnect notice")
+			require.Equal(t, tt.wantEvent, gotEvent, "detection should only trip on throttled reconnect error events")
 		})
 	}
 }
@@ -1871,9 +1860,11 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 		stderr         []string
 		honorInterrupt bool
 		exitAfterWrite *int
+		killErr        error
 		wantStopped    bool
 		wantKilled     bool
 		wantExit       int
+		wantErr        bool
 	}{
 		{
 			name:           "throttled reconnect on the event stream",
@@ -1883,11 +1874,13 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			wantExit:       130,
 		},
 		{
-			name:           "throttled reconnect logged to stderr",
+			// Stderr also carries patch diagnostics that can quote the notice
+			// on a line of its own, so stderr never stops a run.
+			name:           "throttled notice on stderr keeps running",
 			stderr:         []string{throttled},
 			honorInterrupt: true,
-			wantStopped:    true,
-			wantExit:       130,
+			exitAfterWrite: new(int),
+			wantExit:       0,
 		},
 		{
 			name:           "codex ignoring the interrupt is force-stopped",
@@ -1896,6 +1889,14 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			wantStopped:    true,
 			wantKilled:     true,
 			wantExit:       137,
+		},
+		{
+			name:           "unconfirmed force-stop fails the attempt",
+			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: false,
+			killErr:        errors.New("send sigkill to tracked child: exec failed"),
+			wantKilled:     true,
+			wantErr:        true,
 		},
 		{
 			name:           "transport reconnects keep running",
@@ -1910,6 +1911,7 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			t.Parallel()
 
 			handle := newScriptedInteractiveHandle(tt.stdout, tt.stderr, tt.honorInterrupt, tt.exitAfterWrite)
+			handle.killErr = tt.killErr
 			provider := testutil.NewMockSandboxProvider()
 			provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {
 				return handle, nil
@@ -1927,6 +1929,15 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			logs := make(chan agent.LogEntry, 100)
 			result, err := adapter.Execute(WithSandboxProvider(context.Background(), provider), sandbox, &agent.AgentPrompt{UserPrompt: "Review a synthetic change."}, logs)
 			close(logs)
+			if tt.wantErr {
+				// No result means the orchestrator has no rate-limit signal to
+				// act on, so it cannot re-run the turn in this sandbox.
+				require.ErrorContains(t, err, "force-stop", "an unclean stop should fail the attempt")
+				require.Nil(t, result, "an unclean stop should not return a result the orchestrator could retry")
+				_, killed := handle.stopCalls()
+				require.True(t, killed, "the ignored interrupt should still escalate to force-stop")
+				return
+			}
 			require.NoError(t, err, "a stopped Codex attempt should still return its execution result")
 			require.Equal(t, tt.wantExit, result.ExitCode, "the result should carry the stopped command's exit code")
 			interrupts, killed := handle.stopCalls()
