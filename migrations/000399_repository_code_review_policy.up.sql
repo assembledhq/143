@@ -1,8 +1,24 @@
 BEGIN;
--- Existing repository deletes lock their parent before cascading to policies.
-LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE;
--- The live scheduler reads metadata before resolving policy in the same transaction.
-LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE;
+-- Live transactions reach these tables in different orders. Acquire the
+-- entire lock set without waiting, rolling back any partial set before retry.
+DO $acquire_review_policy_locks$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    LOOP
+        BEGIN
+            LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+            LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE NOWAIT;
+            RETURN;
+        EXCEPTION WHEN lock_not_available THEN
+            IF clock_timestamp() >= deadline THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END
+$acquire_review_policy_locks$;
 
 ALTER TABLE code_review_policies
     ADD COLUMN repository_overrides jsonb,

@@ -498,3 +498,24 @@ func TestCodeReviewPolicyPostgresWriterLockWaitIsBounded(t *testing.T) {
 		})
 	}
 }
+
+func TestCodeReviewPolicyPostgresNestedWritePreservesLockTimeout(t *testing.T) {
+	t.Parallel()
+	pool, ctx := newRepositoryPolicyPostgres(t)
+	_, err := pool.Exec(ctx, repositoryPolicyMigration(t, "up"))
+	require.NoError(t, err, "apply repository settings schema")
+	orgID := uuid.New()
+	_, err = pool.Exec(ctx, "INSERT INTO organizations VALUES ($1)", orgID)
+	require.NoError(t, err, "create a tenant with no saved policy")
+	admission, err := pool.Begin(ctx)
+	require.NoError(t, err, "begin the outer review admission transaction")
+	defer func() { _ = admission.Rollback(ctx) }()
+	_, err = admission.Exec(ctx, "SET LOCAL lock_timeout = '15s'")
+	require.NoError(t, err, "set the admission transaction's existing lock timeout")
+	record, err := NewCodeReviewStore(admission).SavePolicy(ctx, orgID, models.DefaultCodeReviewPolicyConfig(), nil)
+	require.NoError(t, err, "materialize the first policy through the same nested write as the storage-layer scheduler")
+	require.Equal(t, 1, record.Version, "the tenant's first policy must be materialized")
+	var timeout string
+	require.NoError(t, admission.QueryRow(ctx, "SHOW lock_timeout").Scan(&timeout), "inspect the outer lock timeout after releasing the savepoint")
+	require.Equal(t, "15s", timeout, "the policy writer budget must not shorten later admission lock waits")
+}

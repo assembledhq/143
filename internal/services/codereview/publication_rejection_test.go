@@ -106,6 +106,9 @@ func TestSubmitReviewClassifiesReadsBeforeFirstMutation(t *testing.T) {
 			})}
 			publisher := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
 			request := SubmitReviewRequest{InstallationID: 1, Repository: "example/repo", PullNumber: 2, OutputKey: "output", HeadSHA: "head", ExistingReviewID: tt.rollingID, Decision: SubmitReviewDecisionApproved}
+			if tt.failedPath == "/comments" {
+				request.Comments = []SubmitReviewComment{{Path: "synthetic.go", Line: 4, Body: "Finding", DedupeKey: "finding"}}
+			}
 			_, err := publisher.SubmitReview(t.Context(), request)
 			require.Equal(t, tt.wantUnsent, errors.Is(err, ErrReviewPublicationNotAttempted), "only a read failure before the first mutation proves this attempt unsent")
 			require.Equal(t, !tt.wantUnsent, mutated, "the provider should see the expected mutation boundary")

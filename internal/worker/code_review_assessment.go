@@ -332,6 +332,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				if !ok {
 					return codereviewsvc.SubmitReviewResult{}, false, errCodeReviewPublicationPaused
 				}
+				request.ExpectedReviewID = *metadata.GitHubReviewID
 				result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, request)
 				if err != nil {
 					return codereviewsvc.SubmitReviewResult{}, false, err
@@ -438,7 +439,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 			return submission, submitted, errCodeReviewPublicationSuperseded
 		}
 		if errors.Is(err, errLegacyPublicationRestored) {
-			if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, fullAssessmentRetirementReason(err, "")); settleErr != nil {
+			if settleErr := retireIneligibleFullReview(ctx, stores, services, job, nil, legacyApprovalWithdrawnReason); settleErr != nil {
 				return submission, submitted, settleErr
 			}
 			return submission, submitted, errCodeReviewPublicationSuperseded

@@ -1099,3 +1099,17 @@ func TestCodeReviewPolicyEditSource_Validate(t *testing.T) {
 		})
 	}
 }
+
+func TestCodeReviewPolicyAggregateValidationHandlesShortReasoningEfforts(t *testing.T) {
+	t.Parallel()
+	config := DefaultCodeReviewPolicyConfig()
+	config.AgentRoster.ReviewerReasoningEfforts = []ReasoningEffort{ReasoningEffortHigh}
+
+	var messages []string
+	config.validateFields(func(err error) bool {
+		messages = append(messages, err.Error())
+		return true
+	})
+	require.Equal(t, []string{"reviewer_reasoning_efforts must match the number of ranked models"},
+		messages, "aggregate validation reports the shape mismatch and safely checks the remaining reviewers")
+}

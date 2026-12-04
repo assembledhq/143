@@ -431,3 +431,71 @@ func (f legacyPublicationLeaseExpiry) QueryRow(ctx context.Context, query string
 	f.expire()
 	return f.DBTX.QueryRow(ctx, query, args...)
 }
+
+func TestDismissedLegacyAttemptSettlesWithoutRecordingApprovalPostgres(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		resume bool
+	}{
+		{name: "staged recovery before live revalidation", resume: true},
+		{name: "dismissal reached during live publication recovery"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+			require.NoError(t, err, "model a legacy review without an assessment")
+			_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=clock_timestamp()+interval '5 minutes' WHERE org_id=$1 AND id=$2`,
+				f.job.OrgID, f.jobID)
+			require.NoError(t, err, "give historical settlement a live controller lease")
+			completion := db.CompleteCodeReviewParams{
+				SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, FinalReviewBody: "Original intent",
+			}
+			f.job.LegacyPublication = &legacyCodeReviewPublication{
+				Request:    codereviewsvc.SubmitReviewRequest{Decision: codereviewsvc.SubmitReviewDecisionApproved, OutputKey: f.job.OutputKey, HeadSHA: f.job.HeadSHA, Body: completion.FinalReviewBody},
+				Completion: completion,
+			}
+			provider := &legacyOnlyDismissedPublisher{legacyReceiptPublisher: legacyReceiptPublisher{
+				result: codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", ProviderBody: "Published review", Dismissed: true}, found: true,
+			}}
+			services := &Services{CodeReviews: provider}
+			if tt.resume {
+				require.NoError(t, resumeLegacyCodeReviewPublication(f.ctx(), f.stores, services, zerolog.Nop(), f.job),
+					"finish the staged attempt historically without resending")
+			} else {
+				metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "read legacy review before active retry")
+				_, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, nil,
+					completion.Decision, completion.FinalReviewBody, []codereviewsvc.PullRequestFile{}, &completion)
+				require.ErrorIs(t, err, errCodeReviewPublicationSuperseded, "historical settlement must bypass ordinary decision completion")
+				require.False(t, sent, "the dismissed review still owns publication")
+			}
+			require.Len(t, provider.lookups, 1, "use the historical receipt reader once")
+			require.Empty(t, provider.requests, "a dismissed review must never be submitted again")
+			recovered, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "load settled historical publication")
+			require.Equal(t, models.CodeReviewSessionStatusCompleted, recovered.Status, "the publication no longer needs action")
+			require.Equal(t, new(int64(77)), recovered.GitHubReviewID, "retain the verified review link")
+			require.Nil(t, recovered.Decision, "dismissal is not an approval verdict")
+			require.Nil(t, recovered.Acceptable, "local acceptability remains unknown")
+			approved, err := f.stores.CodeReviews.HasApprovedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
+			require.NoError(t, err, "read approval scheduling eligibility")
+			require.False(t, approved, "dismissal cannot suppress a later review as a previous approval")
+		})
+	}
+}
+
+type legacyOnlyDismissedPublisher struct {
+	legacyReceiptPublisher
+}
+
+func (p *legacyOnlyDismissedPublisher) ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	return codereviewsvc.SubmitReviewResult{}, false, errors.New("use the historical legacy reader for dismissed publication")
+}
+
+func (p *legacyOnlyDismissedPublisher) ReconcileLegacyPublicationReceipt(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	return p.legacyReceiptPublisher.ReconcileAssessmentPublication(ctx, request)
+}
