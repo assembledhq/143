@@ -55,7 +55,7 @@ import { ModelOptionGroups } from "@/components/model-option-groups";
 import { ApiError, api } from "@/lib/api";
 import { notify as toast } from "@/lib/notify";
 import { queryKeys } from "@/lib/query-keys";
-import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, subscribeActiveOrg } from "@/lib/active-org";
 import { ALL_CODE_REVIEW_REASONS, CODE_REVIEW_REASON_CODES, codeReviewReasonDescription, type CodeReviewReasonCode } from "@/lib/code-review-reasons";
 import { buildCodeReviewStreamURL, SSE_EVENT } from "@/lib/sse";
 import { useResourceSSE } from "@/lib/use-resource-sse";
@@ -559,16 +559,26 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
   );
   const queryClient = useQueryClient();
   const { user, isUnauthorized, isTransientError } = useAuth();
-  // A retry started on a previous visit settles in that visit's QueryClient.
-  // Refresh the visible workspace too, reusing any read already in flight.
-  const retryWasPending = useRef(retryPending);
+  // The original visit refreshes its own cache. A returning visit must
+  // replace any policy read that started before the earlier retry committed.
+  const previousVisitRetryPending = useRef(retryPending);
   useEffect(() => {
-    if (retryWasPending.current && !retryPending && drafts.isActive() && getActiveOrgId() === policyDraftOrg) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }, { cancelRefetch: false });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policyVersions }, { cancelRefetch: false });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.repositoryPolicies }, { cancelRefetch: false });
-    }
-    retryWasPending.current = retryPending;
+    if (!previousVisitRetryPending.current || retryPending) return;
+    previousVisitRetryPending.current = false;
+    if (!drafts.isActive() || getActiveOrgId() !== policyDraftOrg) return;
+
+    const visit = getActiveOrgSelectionVersion();
+    const refresh = async () => {
+      const keys = [
+        queryKeys.codeReviews.policy,
+        queryKeys.codeReviews.policyVersions,
+        queryKeys.codeReviews.repositoryPolicies,
+      ];
+      await Promise.all(keys.map((queryKey) => queryClient.cancelQueries({ queryKey })));
+      if (!drafts.isActive() || !isCurrentWorkspace(policyDraftOrg, visit)) return;
+      await Promise.all(keys.map((queryKey) => queryClient.invalidateQueries({ queryKey })));
+    };
+    void refresh();
   }, [drafts, policyDraftOrg, queryClient, retryPending]);
   // /auth/me is user-scoped and can resolve to a different workspace than this tab.
   const policyMemberships = useQuery({
@@ -1511,6 +1521,10 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     }
   };
 
+  const workspaceLookupError = !policyDraftOrg && policyMemberships.isError ? (
+    <ErrorNotice title="The current workspace could not be loaded" action={{ label: "Retry", onClick: () => void policyMemberships.refetch() }} />
+  ) : null;
+
   return (
     <ListPage title="Code reviews" description="Bot-requested PR reviews, acceptable-risk policy, and review outcomes.">
       <ReviewNowFromComment canManage={canRetryReviews} />
@@ -1548,15 +1562,13 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
         </TabsList>
 
         <PageTabContent value="queue">
-          {!policyDraftOrg && policyMemberships.isError ? (
-            <ErrorNotice title="The current workspace could not be loaded" action={{ label: "Retry", onClick: () => void policyMemberships.refetch() }} />
-          ) : policyQuery.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading review queue…</p> : policyQuery.isError ? (
+          {workspaceLookupError ?? (policyQuery.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading review queue…</p> : policyQuery.isError ? (
             <ErrorNotice title="Review settings could not be loaded" action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} />
           ) : <ScheduledReviews
             canManage={canFileDisputes && verifiedPolicy}
             canEdit={canWritePolicyWorkspace}
             enabled={visiblePolicy?.capabilities?.scheduling === true}
-          />}
+          />)}
         </PageTabContent>
 
         <PageTabContent value="reviews">
@@ -1756,6 +1768,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
           </PageTabContent>
 
           <PageTabContent value="policy">
+            {workspaceLookupError}
             {repositoryScopeAvailable ? <div className="mb-4 max-w-sm space-y-1">
               <p className="text-sm font-medium">Policy scope</p>
               <PolicySelect label="Policy scope" value={policyRepositoryID ?? "organization"} options={policyRepositoryOptions}
@@ -1803,11 +1816,11 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
               {policyQuery.isError ? <ErrorNotice title={config ? "Review policy could not be refreshed" : "Review policy could not be loaded"}
                 description={config ? "Showing the last loaded policy. Editing resumes after a successful refresh." : undefined}
                 action={{ label: "Retry", onClick: () => void policyQuery.refetch() }} /> : null}
-              {!canManageOrganizationPolicy ? (
+              {!workspaceLookupError && (!canManageOrganizationPolicy ? (
               <p className="text-sm text-muted-foreground">You have view-only access to this policy. An organization administrator can change review behavior and GitHub setup.</p>
               ) : config && !verifiedPolicy && !policyQuery.isError ? (
                 <p className="text-sm text-muted-foreground">Policy editing is unavailable until the server verifies this workspace.</p>
-              ) : null}
+              ) : null)}
               {canManageOrganizationPolicy && organizationDraftError ? <div className="space-y-2">
                 {organizationDraftError.error.code === "CODE_REVIEW_POLICY_INHERITANCE_CONFLICT"
                   ? <PolicyInheritanceConflict error={organizationDraftError.error} organizationID={policyDraftOrg} repositoryName={policyRepositoryName}
