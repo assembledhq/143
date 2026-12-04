@@ -49,7 +49,7 @@ func run(logger zerolog.Logger) error {
 	cfg.Dialer = sandboxegress.HostDialer{
 		StaticMark:      cfg.staticMark,
 		StaticInterface: cfg.staticInterface,
-		StaticConfig:    staticEgressConfig(os.Getenv, cfg.staticMark, cfg.staticInterface),
+		StaticConfig:    staticEgressConfig(os.Getenv, cfg.staticMark, cfg.staticInterface, logger),
 	}
 	cfg.Resolver = net.DefaultResolver
 	cfg.OriginalDst = sandboxegress.OriginalDst
@@ -182,11 +182,11 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 	cfg.ClientsFile = envOr2(getenv, "SANDBOX_EGRESS_CLIENTS_FILE", "/run/143/sandbox-egress/clients.tsv")
 	cfg.OrgHostsFile = envOr2(getenv, "SANDBOX_EGRESS_ORG_HOSTS_FILE", "/run/143/sandbox-egress/orgs/org-hosts.tsv")
 
-	mark, err := strconv.ParseInt(envOr2(getenv, "STATIC_EGRESS_FWMARK", "0x143"), 0, 32)
+	mark, err := parseFWMark(envOr2(getenv, "STATIC_EGRESS_FWMARK", "0x143"))
 	if err != nil {
 		return cfg, fmt.Errorf("STATIC_EGRESS_FWMARK: %w", err)
 	}
-	cfg.staticMark = int(mark)
+	cfg.staticMark = mark
 	cfg.staticInterface = envOr2(getenv, "STATIC_EGRESS_WG_INTERFACE", "wg-egress")
 	return cfg, nil
 }
@@ -218,12 +218,26 @@ func envOr2(getenv func(string) string, key, def string) string {
 // install-static-egress-worker.sh recorded in SANDBOX_EGRESS_STATIC_FILE
 // (re-read at most every 5s, so a re-install needs no proxy restart); otherwise
 // the defaults.
-func staticEgressConfig(getenv func(string) string, defMark int, defIface string) func() (int, string) {
+// parseFWMark parses a netfilter mark: an unsigned 32-bit value, decimal or
+// 0x-prefixed hex (iptables and `ip rule` accept the full range), not zero.
+func parseFWMark(s string) (int, error) {
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 0, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid fwmark %q: %w", s, err)
+	}
+	if v == 0 {
+		return 0, fmt.Errorf("invalid fwmark %q: must not be zero", s)
+	}
+	return int(v), nil // SO_MARK takes the same 32 bits
+}
+
+func staticEgressConfig(getenv func(string) string, defMark int, defIface string, log zerolog.Logger) func() (int, string) {
 	path := envOr2(getenv, "SANDBOX_EGRESS_STATIC_FILE", "/etc/143/sandbox-egress/static-egress.env")
 	envMark := strings.TrimSpace(getenv("STATIC_EGRESS_FWMARK"))
 	envIface := strings.TrimSpace(getenv("STATIC_EGRESS_WG_INTERFACE"))
 	var mu sync.Mutex
 	var checked time.Time
+	warned := false
 	mark, iface := defMark, defIface
 	return func() (int, string) {
 		mu.Lock()
@@ -241,8 +255,11 @@ func staticEgressConfig(getenv func(string) string, defMark int, defIface string
 				}
 				switch key {
 				case "STATIC_EGRESS_FWMARK":
-					if v, err := strconv.ParseInt(strings.TrimSpace(value), 0, 32); err == nil && v > 0 {
-						mark = int(v)
+					if v, err := parseFWMark(value); err == nil {
+						mark = v
+					} else if !warned {
+						warned = true
+						log.Warn().Err(err).Str("path", path).Msg("sandbox egress: ignoring the invalid recorded static-egress mark; using the default")
 					}
 				case "STATIC_EGRESS_WG_INTERFACE":
 					if v := strings.TrimSpace(value); v != "" {

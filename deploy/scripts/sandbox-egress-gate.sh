@@ -37,7 +37,7 @@ egress_mode() {
   # enforcement on). A file that exists but can't be read, or holds an
   # unknown value, fails closed to "enforce": the proxy reads it the same way.
   [ -e "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
-  if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
+  if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
     echo enforce
     return 0
   fi

@@ -29,9 +29,14 @@ const (
 // value, fails closed to ModeEnforce (sandbox-firewall.sh does the same).
 const DefaultMode = ModeLog
 
-// ParseMode parses a mode name.
+// modeSpace is the whitespace trimmed around a mode value: POSIX [[:space:]]
+// in the C locale, which is what the shell readers trim, so the proxy and
+// sandbox-firewall.sh always agree on the mode.
+const modeSpace = " \t\n\v\f\r"
+
+// ParseMode parses a mode name. Only surrounding whitespace is ignored.
 func ParseMode(s string) (Mode, error) {
-	switch m := Mode(strings.TrimSpace(s)); m {
+	switch m := Mode(strings.Trim(s, modeSpace)); m {
 	case ModeOff, ModeLog, ModeEnforce:
 		return m, nil
 	default:
@@ -42,7 +47,7 @@ func ParseMode(s string) (Mode, error) {
 func parseModeFile(r io.Reader) Mode {
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.Trim(sc.Text(), modeSpace)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

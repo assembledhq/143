@@ -1234,6 +1234,7 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 		{name: "enforce with proxy", modeFile: true, mode: "enforce", listen: proxyUp, wantRedirect: true},
 		{name: "off", modeFile: true, mode: "off", listen: proxyUp, wantRedirect: false},
 		{name: "unknown value fails closed to enforce", modeFile: true, mode: "enforec", listen: proxyUp, wantRedirect: true},
+		{name: "internal whitespace isn't collapsed (fails closed)", modeFile: true, mode: "o f f", listen: proxyUp, wantRedirect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1252,7 +1253,7 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 			chain := sandboxChainBase(t, sandboxNet)
 			tag := "143-sandbox-egress-" + sandboxNet
 			effective := tc.mode
-			if effective == "enforec" {
+			if effective == "enforec" || effective == "o f f" {
 				effective = "enforce"
 			}
 			egress, input, nat := expectedEgressChains(sandboxNet, "172.30.0", effective, tc.wantRedirect)
