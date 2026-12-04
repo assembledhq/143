@@ -718,7 +718,7 @@ func resumeStagedFullAssessment(ctx context.Context, stores *Stores, services *S
 	if err := completeFullAssessment(ctx, stores.ThreadSendTx, assessment, legacy, assessment.StructuredOutcome, assessment.CoverageComplete, *assessment.RenderedBody); err != nil {
 		return err
 	}
-	logCodeReviewFirstReviewerStart(ctx, stores, logger, job, metadata.CreatedAt)
+	logCodeReviewFirstSandboxStart(ctx, stores, logger, job, metadata.CreatedAt)
 	return nil
 }
 

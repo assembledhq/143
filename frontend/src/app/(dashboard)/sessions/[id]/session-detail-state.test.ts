@@ -17,6 +17,8 @@ import {
   mergeSessionDetailStatusUpdate,
   mergePendingMessages,
   messageReconciliationKey,
+  sessionTimingStart,
+  shouldRefreshCodeReviewTiming,
   statusConfig,
   trackInFlightAgentUpdate,
   shouldInvalidateForActivityLifecycleEvent,
@@ -147,6 +149,74 @@ const baseHealth: PullRequestHealthResponse = {
   failing_test_detail_available: false,
   merge_when_ready: { state: "off" },
 };
+
+describe("sessionTimingStart", () => {
+  it.each([
+    {
+      name: "code review timing starts at the attempt's first sandbox",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:02:00Z",
+    },
+    {
+      name: "code review without a recorded sandbox falls back to started_at",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "other sessions keep the current run's start",
+      session: { origin: "manual", started_at: "2026-02-17T07:33:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "a completed review keeps its own start when a recheck's sandbox start races the read",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", completed_at: "2026-02-17T07:40:00Z", first_sandbox_started_at: "2026-02-17T07:45:00Z" },
+      expected: "2026-02-17T07:33:00Z",
+    },
+    {
+      name: "a completed review uses its first sandbox start",
+      session: { origin: "code_review", started_at: "2026-02-17T07:33:00Z", completed_at: "2026-02-17T07:40:00Z", first_sandbox_started_at: "2026-02-17T07:02:00Z" },
+      expected: "2026-02-17T07:02:00Z",
+    },
+    {
+      name: "a session that has not started has no timing start",
+      session: { origin: "code_review" },
+      expected: undefined,
+    },
+  ])("$name", ({ session, expected }) => {
+    expect(sessionTimingStart(session)).toBe(expected);
+  });
+});
+
+describe("shouldRefreshCodeReviewTiming", () => {
+  it.each([
+    {
+      name: "a code review turn settling refreshes the timing",
+      existing: { origin: "code_review", status: "running" as const },
+      updated: { origin: "code_review", status: "idle" as const },
+      expected: true,
+    },
+    {
+      name: "a reused code review session starting a new turn refreshes the timing",
+      existing: { origin: "code_review", status: "idle" as const },
+      updated: { status: "running" as const },
+      expected: true,
+    },
+    {
+      name: "a repeated status for the same turn does not refetch",
+      existing: { origin: "code_review", status: "running" as const },
+      updated: { origin: "code_review", status: "running" as const },
+      expected: false,
+    },
+    {
+      name: "other sessions keep their per-run timing without a refetch",
+      existing: { origin: "manual", status: "running" as const },
+      updated: { origin: "manual", status: "idle" as const },
+      expected: false,
+    },
+  ])("$name", ({ existing, updated, expected }) => {
+    expect(shouldRefreshCodeReviewTiming(existing, updated)).toBe(expected);
+  });
+});
 
 describe("formatDuration", () => {
   afterEach(() => {
@@ -432,6 +502,22 @@ describe("mergeSessionDetailStatusUpdate", () => {
 
     expect(next.data.status).toBe("idle");
     expect(next.data.threads).toEqual([{ ...baseThread, status: "idle" }]);
+  });
+
+  it("keeps the review's first sandbox start when a status payload omits it", () => {
+    // Status streams carry the session row, which has no first sandbox start.
+    const statusPayload: SessionDetail = {
+      ...baseDetail,
+      origin: "code_review",
+      started_at: "2026-01-01T00:30:00.000Z",
+    };
+    const next = mergeSessionDetailStatusUpdate(
+      { data: { ...baseDetail, origin: "code_review", first_sandbox_started_at: "2026-01-01T00:02:00.000Z" } },
+      statusPayload,
+    );
+
+    expect(next.data.started_at).toBe("2026-01-01T00:30:00.000Z");
+    expect(next.data.first_sandbox_started_at).toBe("2026-01-01T00:02:00.000Z");
   });
 });
 

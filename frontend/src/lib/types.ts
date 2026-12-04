@@ -1851,6 +1851,8 @@ export interface ForkResult {
 }
 
 export interface SessionDetail extends Session {
+  /** First agent sandbox start of a code review session's current attempt. */
+  first_sandbox_started_at?: string;
   threads: SessionThread[];
   changesets: ChangesetSummary[];
   publications?: SessionPublication[];
