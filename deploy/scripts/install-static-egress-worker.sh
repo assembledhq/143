@@ -127,7 +127,9 @@ egress_mode() {
   # A missing file means "log" (nothing blocked until an operator turns
   # enforcement on). A file that exists but can't be read, or holds an
   # unknown value, fails closed to "enforce": the proxy reads it the same way.
-  [ -e "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
+  # A symlink whose target doesn't resolve is an entry that can't be read,
+  # not a missing file.
+  [ -e "$EGRESS_MODE_FILE" ] || [ -L "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
   if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
     echo enforce
     return 0

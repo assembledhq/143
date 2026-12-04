@@ -1285,6 +1285,23 @@ func TestSandboxFirewallEgressModes(t *testing.T) {
 	}
 }
 
+// A mode entry that doesn't resolve (a symlink to a missing target) fails
+// closed to enforce, as the proxy reads it, instead of counting as missing.
+func TestSandboxFirewallEgressModeDanglingSymlinkEnforces(t *testing.T) {
+	t.Parallel()
+	f := newSandboxNetFixture(t)
+	f.addNetwork(sandboxNet, "172.30.0.0/24", sandboxNetID, map[string]string{"dns": "172.30.0.2"})
+	f.addContainer(fakeContainer{id: "dns", name: "143-sandbox-dns-1", composeService: "sandbox-dns"})
+	modeFile := filepath.Join(f.root, "etc", "143", "sandbox-egress", "mode")
+	require.NoError(t, os.MkdirAll(filepath.Dir(modeFile), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(f.root, "elsewhere", "mode"), modeFile))
+	out, err := f.run("sandbox-firewall.sh", nil, sandboxNet)
+	require.NoError(t, err, out)
+	chain := sandboxChainBase(t, sandboxNet)
+	_, _, nat := expectedEgressChains(sandboxNet, "172.30.0", "enforce", true)
+	require.Equal(t, nat, f.chain("v4-nat", chain+"-N"), "enforce redirects even with the proxy down")
+}
+
 // TestSandboxFirewallEgressRedirectFollowsProxy covers the first rollout: the
 // firewall runs (log mode) before the proxy container exists, so no redirect
 // is installed; once the proxy listens, --verify reports the missing redirect

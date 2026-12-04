@@ -727,6 +727,24 @@ func TestServerModeFileUnreadableFailsClosed(t *testing.T) {
 	assert.Equal(t, ModeLog, e.srv.mode.fresh(time.Now()), "missing means log")
 }
 
+// A mode entry the proxy can't resolve (a symlink to a path outside its
+// mount, which the host firewall may still follow) fails closed, like an
+// unreadable file; a symlink that resolves is followed.
+func TestServerModeFileDanglingSymlinkFailsClosed(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeLog, false)
+	modeFile := filepath.Join(e.dir, "mode")
+	require.NoError(t, os.Remove(modeFile))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "not-mounted", "mode"), modeFile))
+	assert.Equal(t, ModeEnforce, e.srv.mode.fresh(time.Now()), "an unresolved entry means enforce, not a missing file")
+
+	target := filepath.Join(t.TempDir(), "mode")
+	require.NoError(t, os.WriteFile(target, []byte("off\n"), 0o644))
+	require.NoError(t, os.Remove(modeFile))
+	require.NoError(t, os.Symlink(target, modeFile))
+	assert.Equal(t, ModeOff, e.srv.mode.fresh(time.Now()), "a symlink that resolves is followed")
+}
+
 // pipeDialer hands the proxy an upstream that never reads, so the proxy's
 // writes block (sustained backpressure).
 type pipeDialer struct{ held chan net.Conn }

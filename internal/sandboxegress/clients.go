@@ -125,6 +125,18 @@ func (c *fileCache[T]) getWithModTime(now time.Time) (T, time.Time) {
 	return c.refresh(now), c.modTime
 }
 
+// absent reports whether err means there is no entry at the path at all. A
+// symlink whose target doesn't resolve here (for example one pointing
+// outside the directory mounted into the proxy, which the host can still
+// follow) is an entry that can't be read, not a missing one.
+func (c *fileCache[T]) absent(err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	_, lerr := os.Lstat(c.path)
+	return errors.Is(lerr, fs.ErrNotExist)
+}
+
 func (c *fileCache[T]) refresh(now time.Time) T {
 	if c.loaded && now.Sub(c.checked) < c.interval {
 		return c.value
@@ -133,7 +145,7 @@ func (c *fileCache[T]) refresh(now time.Time) T {
 	st, err := os.Stat(c.path)
 	if err != nil {
 		c.value, c.loaded, c.modTime = c.unreadable, true, time.Time{}
-		if errors.Is(err, fs.ErrNotExist) {
+		if c.absent(err) {
 			c.value = c.missing
 		}
 		return c.value
@@ -146,7 +158,7 @@ func (c *fileCache[T]) refresh(now time.Time) T {
 	f, err := os.Open(c.path)
 	if err != nil {
 		c.value, c.loaded, c.modTime = c.unreadable, true, time.Time{}
-		if errors.Is(err, fs.ErrNotExist) {
+		if c.absent(err) {
 			c.value = c.missing
 		}
 		return c.value
