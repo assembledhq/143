@@ -17,6 +17,7 @@ type reviewTimingBoundary struct {
 	minutes      int
 	status       string
 	resultOrigin *string
+	dispatched   bool
 }
 
 // Review timing must come from append-only sandbox start events bounded to the
@@ -40,8 +41,9 @@ func TestCodeReviewFirstSandboxStartPostgres(t *testing.T) {
 	})
 	_, err = admin.Exec(ctx, `
  CREATE TABLE `+schema+`.code_review_session_metadata(org_id uuid NOT NULL,session_id uuid NOT NULL,status text NOT NULL,created_at timestamptz NOT NULL);
- CREATE TABLE `+schema+`.code_review_revision_assessments(org_id uuid NOT NULL,session_id uuid NOT NULL,status text NOT NULL,result_origin text,created_at timestamptz NOT NULL);
- CREATE TABLE `+schema+`.container_usage_events(org_id uuid NOT NULL,session_id uuid NOT NULL,started_at timestamptz NOT NULL);`)
+ CREATE TABLE `+schema+`.code_review_revision_assessments(id uuid NOT NULL,org_id uuid NOT NULL,session_id uuid NOT NULL,status text NOT NULL,result_origin text,created_at timestamptz NOT NULL);
+ CREATE TABLE `+schema+`.code_review_recheck_dispatches(org_id uuid NOT NULL,assessment_id uuid NOT NULL);
+ CREATE TABLE `+schema+`.container_usage_events(org_id uuid NOT NULL,session_id uuid NOT NULL,started_at timestamptz NOT NULL,created_at timestamptz NOT NULL);`)
 	require.NoError(t, err, "create the table shapes the timing queries read")
 	cfg, err := pgxpool.ParseConfig(url)
 	require.NoError(t, err, "parse test database URL")
@@ -56,7 +58,7 @@ func TestCodeReviewFirstSandboxStartPostgres(t *testing.T) {
 		value := base.Add(time.Duration(minutes) * time.Minute)
 		return &value
 	}
-	executed, reused := "executed", "reused"
+	executed, reused, evidenceOnly := "executed", "reused", "evidence_only"
 	org, otherOrg := uuid.New(), uuid.New()
 	tests := []struct {
 		name        string
@@ -64,6 +66,9 @@ func TestCodeReviewFirstSandboxStartPostgres(t *testing.T) {
 		assessments []reviewTimingBoundary
 		sandboxesAt []int
 		otherOrgAt  []int
+		// workerLag is how far the worker clock that stamps started_at runs
+		// behind the database clock that stamps created_at.
+		workerLag   time.Duration
 		wantReview  *time.Time
 		wantAttempt *time.Time
 	}{
@@ -114,6 +119,47 @@ func TestCodeReviewFirstSandboxStartPostgres(t *testing.T) {
 			wantAttempt: at(2),
 		},
 		{
+			name:   "evidence recheck whose sandbox start was not recorded has no start",
+			review: reviewTimingBoundary{minutes: 0, status: "completed"},
+			assessments: []reviewTimingBoundary{
+				{minutes: 1, status: "completed", resultOrigin: &executed},
+				{minutes: 60, status: "completed", resultOrigin: &evidenceOnly, dispatched: true},
+			},
+			sandboxesAt: []int{2},
+			wantReview:  at(2),
+			wantAttempt: nil,
+		},
+		{
+			name:   "dispatched recheck that failed before a sandbox has no start",
+			review: reviewTimingBoundary{minutes: 0, status: "completed"},
+			assessments: []reviewTimingBoundary{
+				{minutes: 1, status: "completed", resultOrigin: &executed},
+				{minutes: 60, status: "failed", dispatched: true},
+			},
+			sandboxesAt: []int{2},
+			wantReview:  at(2),
+			wantAttempt: nil,
+		},
+		{
+			name:   "recheck that failed before dispatch keeps the executed attempt's timing",
+			review: reviewTimingBoundary{minutes: 0, status: "completed"},
+			assessments: []reviewTimingBoundary{
+				{minutes: 1, status: "completed", resultOrigin: &executed},
+				{minutes: 60, status: "failed"},
+			},
+			sandboxesAt: []int{2},
+			wantReview:  at(2),
+			wantAttempt: at(2),
+		},
+		{
+			name:        "a lagging worker clock does not drop the first sandbox",
+			review:      reviewTimingBoundary{minutes: 0, status: "completed"},
+			sandboxesAt: []int{2},
+			workerLag:   5 * time.Minute,
+			wantReview:  at(2),
+			wantAttempt: at(2),
+		},
+		{
 			name:        "another organization's sandbox is not counted",
 			review:      reviewTimingBoundary{minutes: 0, status: "completed"},
 			otherOrgAt:  []int{1},
@@ -129,15 +175,20 @@ func TestCodeReviewFirstSandboxStartPostgres(t *testing.T) {
 			_, err := pool.Exec(ctx, `INSERT INTO code_review_session_metadata VALUES($1,$2,$3,$4)`, org, session, tt.review.status, *at(tt.review.minutes))
 			require.NoError(t, err, "seed review metadata")
 			for _, assessment := range tt.assessments {
-				_, err = pool.Exec(ctx, `INSERT INTO code_review_revision_assessments VALUES($1,$2,$3,$4,$5)`, org, session, assessment.status, assessment.resultOrigin, *at(assessment.minutes))
+				id := uuid.New()
+				_, err = pool.Exec(ctx, `INSERT INTO code_review_revision_assessments VALUES($1,$2,$3,$4,$5,$6)`, id, org, session, assessment.status, assessment.resultOrigin, *at(assessment.minutes))
 				require.NoError(t, err, "seed review assessment")
+				if assessment.dispatched {
+					_, err = pool.Exec(ctx, `INSERT INTO code_review_recheck_dispatches VALUES($1,$2)`, org, id)
+					require.NoError(t, err, "seed recheck dispatch")
+				}
 			}
 			for _, minutes := range tt.sandboxesAt {
-				_, err = pool.Exec(ctx, `INSERT INTO container_usage_events VALUES($1,$2,$3)`, org, session, *at(minutes))
+				_, err = pool.Exec(ctx, `INSERT INTO container_usage_events VALUES($1,$2,$3,$4)`, org, session, at(minutes).Add(-tt.workerLag), *at(minutes))
 				require.NoError(t, err, "seed sandbox start")
 			}
 			for _, minutes := range tt.otherOrgAt {
-				_, err = pool.Exec(ctx, `INSERT INTO container_usage_events VALUES($1,$2,$3)`, otherOrg, session, *at(minutes))
+				_, err = pool.Exec(ctx, `INSERT INTO container_usage_events VALUES($1,$2,$3,$4)`, otherOrg, session, *at(minutes), *at(minutes))
 				require.NoError(t, err, "seed another organization's sandbox start")
 			}
 

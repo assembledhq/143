@@ -890,7 +890,7 @@ func TestCodeReviewStore_FirstSandboxStartedAt(t *testing.T) {
 			require.NoError(t, err, "create a fresh review timing database mock")
 			defer mock.Close()
 			orgID, sessionID := uuid.New(), uuid.New()
-			mock.ExpectQuery(`SELECT MIN\(started_at\)\s+FROM container_usage_events`).WithArgs(orgID, sessionID, created).
+			mock.ExpectQuery(`SELECT MIN\(created_at\)\s+FROM container_usage_events\s+WHERE org_id = \$1 AND session_id = \$2\s+AND created_at >= \$3`).WithArgs(orgID, sessionID, created).
 				WillReturnRows(pgxmock.NewRows([]string{"min"}).AddRow(tt.started))
 			actual, err := NewCodeReviewStore(mock).FirstSandboxStartedAt(context.Background(), orgID, sessionID, created)
 			require.NoError(t, err, "review timing query should return the tenant's first sandbox start")

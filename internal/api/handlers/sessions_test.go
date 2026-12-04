@@ -2017,7 +2017,7 @@ func TestSessionHandler_Get_CodeReviewTimingUsesFirstSandboxStart(t *testing.T) 
 				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnRows(pgxmock.NewRows(sessionColumns).AddRow(row...))
 			if tt.origin == models.SessionOriginCodeReview {
-				timing := mock.ExpectQuery(`(?s)SELECT MIN\(e\.started_at\)\s+FROM container_usage_events e`).WithArgs(orgID, runID)
+				timing := mock.ExpectQuery(`(?s)SELECT MIN\(e\.created_at\)\s+FROM container_usage_events e`).WithArgs(orgID, runID)
 				if tt.timingErr != nil {
 					timing.WillReturnError(tt.timingErr)
 				} else {

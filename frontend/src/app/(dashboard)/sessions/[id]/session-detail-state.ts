@@ -153,6 +153,17 @@ export function sessionTimingStart(
   return session.started_at;
 }
 
+// Live status payloads omit first_sandbox_started_at, so a code review's
+// Overview timing goes stale when a turn starts or settles. Refetch the detail
+// on each status change so it follows the current attempt.
+export function shouldRefreshCodeReviewTiming(
+  existing: Pick<SessionDetail, "origin" | "status"> | undefined,
+  updated: Pick<SessionDetail, "origin" | "status">,
+): boolean {
+  if ((updated.origin ?? existing?.origin) !== "code_review") return false;
+  return existing?.status !== updated.status;
+}
+
 export function hasMeaningfulDuration(startedAt?: string, completedAt?: string): boolean {
   if (!startedAt || !completedAt) return false;
   return new Date(completedAt).getTime() - new Date(startedAt).getTime() >= 1000;

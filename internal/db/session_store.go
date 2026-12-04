@@ -665,33 +665,43 @@ func scanMessageAppendStateFromRow(row pgx.Row) (SessionMessageAppendState, erro
 //
 // An attempt begins at the review's creation or at a later assessment (a
 // recheck reuses the session). The current attempt is the latest one that is
-// still in flight or that started a sandbox; an assessment settled by reusing
-// an earlier result runs no agent and keeps the earlier attempt's timing. Nil
-// when the current attempt has not started a sandbox yet.
+// in flight, ran or was dispatched an agent, or started a sandbox. An
+// assessment settled by reusing an earlier result runs no agent and keeps the
+// earlier attempt's timing. Nil when the current attempt has no recorded
+// sandbox start, including when its best-effort usage write failed.
+//
+// Boundaries are stamped by PostgreSQL, so sandbox starts are compared and
+// reported by the event's database-stamped created_at rather than the
+// worker-stamped started_at that usage billing keeps.
 func (s *SessionStore) CodeReviewAttemptFirstSandboxStartedAt(ctx context.Context, orgID, sessionID uuid.UUID) (*time.Time, error) {
 	var startedAt *time.Time
 	err := s.db.QueryRow(ctx, `
 		WITH boundaries AS (
-			SELECT m.created_at AS started_at, m.status IN ('queued', 'running') AS in_flight
+			SELECT m.created_at AS started_at, m.status IN ('queued', 'running') AS agent_attempt
 			FROM code_review_session_metadata m
 			WHERE m.org_id = $1 AND m.session_id = $2
 			UNION ALL
-			SELECT a.created_at, a.status IN ('reserved', 'running') AND a.result_origin IS NULL
+			SELECT a.created_at,
+				(a.status IN ('reserved', 'running') AND a.result_origin IS NULL)
+				OR a.result_origin IN ('executed', 'evidence_only')
+				OR EXISTS (
+					SELECT 1 FROM code_review_recheck_dispatches d
+					WHERE d.org_id = a.org_id AND d.assessment_id = a.id)
 			FROM code_review_revision_assessments a
 			WHERE a.org_id = $1 AND a.session_id = $2
 		), attempt AS (
 			SELECT b.started_at
 			FROM boundaries b
-			WHERE b.in_flight OR EXISTS (
+			WHERE b.agent_attempt OR EXISTS (
 				SELECT 1 FROM container_usage_events e
-				WHERE e.org_id = $1 AND e.session_id = $2 AND e.started_at >= b.started_at)
+				WHERE e.org_id = $1 AND e.session_id = $2 AND e.created_at >= b.started_at)
 			ORDER BY b.started_at DESC
 			LIMIT 1
 		)
-		SELECT MIN(e.started_at)
+		SELECT MIN(e.created_at)
 		FROM container_usage_events e, attempt
 		WHERE e.org_id = $1 AND e.session_id = $2
-		  AND e.started_at >= attempt.started_at`, orgID, sessionID).Scan(&startedAt)
+		  AND e.created_at >= attempt.started_at`, orgID, sessionID).Scan(&startedAt)
 	if err != nil {
 		return nil, fmt.Errorf("first code review attempt sandbox start: %w", err)
 	}

@@ -219,6 +219,7 @@ import {
   mergeSessionDetailStatusUpdate,
   mergeSessionLogListResponse,
   sessionTimingStart,
+  shouldRefreshCodeReviewTiming,
   statusConfig,
   shouldInvalidateForActivityLifecycleEvent,
   trackInFlightAgentUpdate,
@@ -3032,10 +3033,14 @@ function ChatPanel({
   }, [activeThreadId, queryClient, sessionId]);
 
   const mergeSessionStatusUpdate = useCallback((updated: SessionDetail) => {
+    const previous = queryClient.getQueryData<SingleResponse<SessionDetail>>(["session", sessionId]);
     queryClient.setQueryData<SingleResponse<SessionDetail>>(["session", sessionId], (existing) => {
       return mergeSessionDetailStatusUpdate(existing, updated);
     });
     applySessionDetailToSessionListCaches(queryClient, updated);
+    if (shouldRefreshCodeReviewTiming(previous?.data, updated)) {
+      queryClient.invalidateQueries({ queryKey: ["session", sessionId], exact: true });
+    }
   }, [queryClient, sessionId]);
 
   const mergeThreadInboxUpdate = useCallback((event: ThreadInboxEvent) => {

@@ -18,6 +18,7 @@ import {
   mergePendingMessages,
   messageReconciliationKey,
   sessionTimingStart,
+  shouldRefreshCodeReviewTiming,
   statusConfig,
   trackInFlightAgentUpdate,
   shouldInvalidateForActivityLifecycleEvent,
@@ -173,6 +174,37 @@ describe("sessionTimingStart", () => {
     },
   ])("$name", ({ session, expected }) => {
     expect(sessionTimingStart(session)).toBe(expected);
+  });
+});
+
+describe("shouldRefreshCodeReviewTiming", () => {
+  it.each([
+    {
+      name: "a code review turn settling refreshes the timing",
+      existing: { origin: "code_review", status: "running" as const },
+      updated: { origin: "code_review", status: "idle" as const },
+      expected: true,
+    },
+    {
+      name: "a reused code review session starting a new turn refreshes the timing",
+      existing: { origin: "code_review", status: "idle" as const },
+      updated: { status: "running" as const },
+      expected: true,
+    },
+    {
+      name: "a repeated status for the same turn does not refetch",
+      existing: { origin: "code_review", status: "running" as const },
+      updated: { origin: "code_review", status: "running" as const },
+      expected: false,
+    },
+    {
+      name: "other sessions keep their per-run timing without a refetch",
+      existing: { origin: "manual", status: "running" as const },
+      updated: { origin: "manual", status: "idle" as const },
+      expected: false,
+    },
+  ])("$name", ({ existing, updated, expected }) => {
+    expect(shouldRefreshCodeReviewTiming(existing, updated)).toBe(expected);
   });
 });
 
