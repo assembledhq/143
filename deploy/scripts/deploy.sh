@@ -2480,9 +2480,30 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   # restart can't cut a proxied download or model response, and before the
   # new worker starts, so no sandbox is created while it's down.
   recreate_sandbox_egress_proxy() {
-    echo "Replacing sandbox-egress-proxy after the drain..."
-    docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    if [ "$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)" = off ]; then
+      # Nothing goes through the proxy; the release may not even ship it.
+      echo "Sandbox egress is off; leaving sandbox-egress-proxy as it is."
+    else
+      echo "Replacing sandbox-egress-proxy after the drain..."
+      docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    fi
     DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh
+  }
+
+  # check_sandbox_egress_proxy_image refuses, before anything is drained, a
+  # release image without the proxy when sandbox egress needs it: the drain
+  # would stop the old worker and the proxy could then not start.
+  check_sandbox_egress_proxy_image() {
+    local mode image="ghcr.io/assembledhq/143-server:${IMAGE_TAG:-latest}"
+    mode="$(/opt/143/deploy/scripts/sandbox-egress-gate.sh --mode)"
+    if [ "$mode" = off ]; then
+      return 0
+    fi
+    if ! docker run --rm --pull never --entrypoint /bin/sh "$image" -c 'test -x /bin/sandbox-egress-proxy' < /dev/null; then
+      echo "ERROR: sandbox egress is in $mode mode, but $image has no sandbox-egress-proxy. Not draining the worker." >&2
+      echo "  Deploy a release that includes it, or write 'off' to /etc/143/sandbox-egress/mode first." >&2
+      return 1
+    fi
   }
 
   deploy_worker_blue_green() {
@@ -2509,6 +2530,7 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     deploy_id="$WORKER_ROLLOUT_ATTEMPT"
 
     if [ "$deploy_mode" = "maintenance" ]; then
+      check_sandbox_egress_proxy_image || return 1
       if [ -n "$old_containers" ]; then
         drain_worker_containers_blocking "$old_containers" "$deploy_id" "${IMAGE_TAG:-}"
       else

@@ -67,24 +67,36 @@ proxy_listening() {
   done
 }
 
+# --mode: print the host's egress mode (off, log or enforce) and exit, so
+# deploy.sh reads it the same way without its own copy of the parsing.
+if [ "${1:-}" = --mode ]; then
+  egress_mode
+  exit 0
+fi
+
 # The deploy's request to defer the proxy-dependent probe has done its job:
 # any deferred probe runs below, through the running proxy.
 rm -f "${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"
 
-if [ "$(egress_mode)" = off ] && [ ! -e "$PROBE_DEFERRED_MARKER" ]; then
+mode="$(egress_mode)"
+if [ "$mode" = off ] && [ ! -e "$PROBE_DEFERRED_MARKER" ]; then
   exit 0
 fi
 
-deadline=$((SECONDS + TIMEOUT_SECONDS))
-until proxy_listening; do
-  if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "ERROR: sandbox-egress-proxy isn't listening on both sandbox bridges after ${TIMEOUT_SECONDS}s; not starting the worker." >&2
-    echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
-    exit 1
-  fi
-  sleep 1
-done
-echo "sandbox-egress-proxy is listening on both sandbox bridges."
+# With egress off nothing goes through the proxy (it may not even run), and
+# a pending static-egress probe takes the direct route.
+if [ "$mode" != off ]; then
+  deadline=$((SECONDS + TIMEOUT_SECONDS))
+  until proxy_listening; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "ERROR: sandbox-egress-proxy isn't listening on both sandbox bridges after ${TIMEOUT_SECONDS}s; not starting the worker." >&2
+      echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "sandbox-egress-proxy is listening on both sandbox bridges."
+fi
 
 if [ ! -e "$PROBE_DEFERRED_MARKER" ]; then
   exit 0 # no deferred static-egress probe

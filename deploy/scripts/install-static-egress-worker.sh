@@ -156,13 +156,15 @@ defer_requested() {
   [[ "$ts" =~ ^[0-9]+$ ]] || return 1
   [ $(( $(date +%s) - ts )) -le 7200 ] # ignore a request left by a deploy that died
 }
+EGRESS_MODE="$(egress_mode)"
 PROBE_VIA_PROXY=false
-[ "$(egress_mode)" != off ] && PROBE_VIA_PROXY=true
+[ "$EGRESS_MODE" != off ] && PROBE_VIA_PROXY=true
 PROBE_DEFERRED=false
-# PROBE_MAY_DEFER: the proxy is about to be replaced (a maintenance deploy),
-# but the current one is up. Probe through it now, so a deploy the session
-# guard later refuses leaves the capability published while that path
-# works; if the probe fails, defer to the replacement instead of failing.
+# PROBE_MAY_DEFER: the proxied route will be verified later by the egress
+# gate (a maintenance deploy replaces the proxy after its drain, or in log
+# mode the proxy isn't up yet). Probe the route sandboxes use now, so a
+# deploy the session guard later refuses leaves the capability published
+# while that route works; if the probe fails, defer instead of failing.
 PROBE_MAY_DEFER=false
 defer_probe() {
   echo "WARNING: $1; deferring the static egress probe until the new sandbox-egress-proxy is up." >&2
@@ -172,7 +174,17 @@ defer_probe() {
 }
 if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_VIA_PROXY" = true ]; then
   if ! egress_proxy_listening; then
-    defer_probe "sandbox egress goes through sandbox-egress-proxy, which isn't listening yet"
+    if [ "$EGRESS_MODE" = enforce ]; then
+      # The firewall redirects web traffic even with the proxy down, so
+      # sandboxes have no route out until it is up.
+      defer_probe "sandbox egress goes through sandbox-egress-proxy, which isn't listening yet"
+    else
+      # In log mode the firewall redirects only while the proxy listens:
+      # sandboxes use the direct tunnel route now, so verify that, and keep
+      # the marker so the proxied route is verified once the proxy is up.
+      PROBE_VIA_PROXY=false
+      PROBE_MAY_DEFER=true
+    fi
   elif defer_requested; then
     PROBE_MAY_DEFER=true
   fi
@@ -212,7 +224,7 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" !=
     /bin/sh -c 'url="$2"; host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"; getent hosts "$host" >/dev/null || { echo "static egress probe: sandbox DNS lookup of $host failed" >&2; exit 1; }; curl -fsS --max-time "$1" ${PROBE_CONNECT_TO:+--connect-to "$host:443:$PROBE_CONNECT_TO"} "$2" | tr -d "[:space:]"' \
     sh "$PROBE_TIMEOUT" "$PROBE_URL")"; then
     if [ "$PROBE_MAY_DEFER" = true ]; then
-      defer_probe "the static egress probe through the current sandbox-egress-proxy failed"
+      defer_probe "the static egress probe through the current route failed"
     else
       echo "ERROR: static egress probe container failed on network '$STATIC_EGRESS_NETWORK' using image '$PROBE_IMAGE'." >&2
       echo "       Ensure the probe image is present locally or set STATIC_EGRESS_PROBE_IMAGE." >&2
@@ -220,7 +232,7 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" !=
     fi
   elif [ "$observed_ip" != "$PUBLIC_IP" ]; then
     if [ "$PROBE_MAY_DEFER" = true ]; then
-      defer_probe "the static egress probe through the current sandbox-egress-proxy returned '$observed_ip', expected '$PUBLIC_IP'"
+      defer_probe "the static egress probe through the current route returned '$observed_ip', expected '$PUBLIC_IP'"
     else
       echo "ERROR: static egress probe returned '$observed_ip', expected '$PUBLIC_IP'." >&2
       exit 1
@@ -234,8 +246,9 @@ if [ "$PROBE_DEFERRED" = true ]; then
 fi
 
 if [ "$PROBE_MAY_DEFER" = true ]; then
-  # Verified through the current proxy; keep the marker so the egress gate
-  # probes again through its replacement before the new worker starts.
+  # Verified through the current route; keep the marker so the egress gate
+  # probes again through the (replacement) proxy before the new worker
+  # starts.
   mkdir -p "$(dirname "$PROBE_DEFERRED_MARKER")"
   touch "$PROBE_DEFERRED_MARKER"
 else
