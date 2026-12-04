@@ -190,8 +190,9 @@ func TestCodeReviewRepositoryPolicyPostgresLifecycle(t *testing.T) {
 	var stale *CodeReviewRepositoryPolicyConflict
 	require.ErrorAs(t, err, &stale, "autosave captured before reset should conflict")
 	require.Equal(t, reset.Revision, stale.Revision, "conflict should return the current revision")
-	history, err := store.ListRepositoryReviewPolicyVersions(ctx, orgID, repoA, nil, 3)
+	history, more, err := store.ListRepositoryReviewPolicyVersions(ctx, orgID, repoA, nil, 3)
 	require.NoError(t, err, "read modern revision history")
+	require.False(t, more, "exactly three modern revisions fit on a three-record page")
 	require.Equal(t, []int{11, 10, 9}, []int{history[0].Version, history[1].Version, history[2].Version}, "history should contain edits, fanout and reset, excluding legacy")
 	resetKind := models.CodeReviewRepositoryPolicyReset
 	require.Equal(t, &resetKind, reset.EditChangeKind, "PATCH must return the committed reset kind for its audit event")
