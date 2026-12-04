@@ -1320,6 +1320,44 @@ func TestSandboxFirewallEgressRedirectFollowsProxy(t *testing.T) {
 	require.Empty(t, f.chain("v4-nat", chain+"-N"), "log mode removes the redirect when the proxy stops")
 }
 
+// TestStaticEgressProbeRequiresSandboxLookup runs the probe container's
+// command with fake getent and curl: a failed sandbox DNS lookup must fail
+// the probe even though --connect-to lets curl skip resolution.
+func TestStaticEgressProbeRequiresSandboxLookup(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("scripts/install-static-egress-worker.sh")
+	require.NoError(t, err)
+	src := string(data)
+	start := strings.Index(src, "/bin/sh -c '")
+	require.Positive(t, start)
+	start += len("/bin/sh -c '")
+	end := strings.Index(src[start:], "' \\\n")
+	require.Positive(t, end)
+	probe := src[start : start+end]
+
+	run := func(t *testing.T, getentExit int) (string, error) {
+		bin := t.TempDir()
+		for name, body := range map[string]string{
+			"getent": fmt.Sprintf("#!/bin/sh\nexit %d\n", getentExit),
+			"curl":   "#!/bin/sh\necho ' 203.0.113.9 '\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755))
+		}
+		cmd := exec.Command("/bin/sh", "-c", probe, "sh", "5", "https://ip.example.test/")
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "PROBE_CONNECT_TO=172.31.0.1:3130"}
+		out, err := cmd.Output()
+		return string(out), err
+	}
+
+	out, err := run(t, 0)
+	require.NoError(t, err)
+	require.Equal(t, "203.0.113.9", out)
+
+	out, err = run(t, 2)
+	require.Error(t, err, "a failed sandbox lookup must fail the probe")
+	require.Empty(t, out)
+}
+
 // TestReconcileEnsureBridgePinsGateway: the egress proxy, the redirect, the
 // gate and the static-egress probe all assume the subnet's first host address
 // is the bridge gateway, so reconciliation creates bridges with it and
@@ -1647,4 +1685,12 @@ func TestSingleNodeUpGatesOnEgressProxy(t *testing.T) {
 	require.Positive(t, gate)
 	require.Less(t, proxyUp, gate)
 	require.Less(t, gate, fullUp, "the API/worker start only after the gate passes")
+
+	// Every startup instruction points at the gated target.
+	for _, path := range []string{"scripts/prepare-single-node.sh", "../docker-compose.single-node.yml", "../.env.single-node.example"} {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Contains(t, string(data), "make single-node-up", path)
+		require.NotContains(t, string(data), "single-node.yml up -d", "%s should not tell operators to skip the egress gate", path)
+	}
 }

@@ -178,7 +178,9 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" !=
     fi
   fi
   # Through the proxy when sandbox egress uses it (connect straight to its
-  # TLS listener on this bridge's gateway), otherwise the direct route.
+  # TLS listener on this bridge's gateway), otherwise the direct route. The
+  # sandbox-side lookup must succeed on its own: with --connect-to, curl
+  # doesn't resolve the host, so it can't prove sandbox DNS works.
   probe_connect_to=""
   if [ "$PROBE_VIA_PROXY" = true ]; then
     probe_connect_to="${EGRESS_GATEWAY}:3130"
@@ -191,7 +193,7 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" !=
     --security-opt no-new-privileges \
     -e PROBE_CONNECT_TO="$probe_connect_to" \
     "$PROBE_IMAGE" \
-    /bin/sh -c 'url="$2"; host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"; getent hosts "$host" >/dev/null; curl -fsS --max-time "$1" ${PROBE_CONNECT_TO:+--connect-to "$host:443:$PROBE_CONNECT_TO"} "$2" | tr -d "[:space:]"' \
+    /bin/sh -c 'url="$2"; host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"; getent hosts "$host" >/dev/null || { echo "static egress probe: sandbox DNS lookup of $host failed" >&2; exit 1; }; curl -fsS --max-time "$1" ${PROBE_CONNECT_TO:+--connect-to "$host:443:$PROBE_CONNECT_TO"} "$2" | tr -d "[:space:]"' \
     sh "$PROBE_TIMEOUT" "$PROBE_URL")"; then
     echo "ERROR: static egress probe container failed on network '$STATIC_EGRESS_NETWORK' using image '$PROBE_IMAGE'." >&2
     echo "       Ensure the probe image is present locally or set STATIC_EGRESS_PROBE_IMAGE." >&2

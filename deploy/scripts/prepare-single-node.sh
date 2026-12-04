@@ -100,6 +100,6 @@ DOCKER_GID=$docker_gid
 Prepared data directory:
 SINGLE_NODE_DATA_DIR=$data_dir
 
-Then start the stack with:
-docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d
+Then start the stack with (it checks the sandbox egress proxy first):
+make single-node-up
 EOF

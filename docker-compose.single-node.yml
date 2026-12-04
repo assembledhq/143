@@ -5,7 +5,11 @@
 #
 # Then:
 #   cp .env.single-node.example .env.single-node
-#   docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d
+#   make single-node-up
+#
+# Don't start the stack with a bare `docker compose up`: make single-node-up
+# starts sandbox-egress-proxy first and refuses to start the API and worker
+# until it listens, since sandbox web traffic is redirected to it.
 
 services:
   caddy:
