@@ -135,6 +135,9 @@ sandbox_chain_base() {
 }
 ISOLATION_CHAIN="$(sandbox_chain_base "$NETWORK")"
 ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
+# sandbox-netpolicy.sh keeps sandbox-dns's upstream-DNS exception here,
+# bound to its current address and MAC.
+RESOLVER_CHAIN="${ISOLATION_CHAIN}-R"
 # Internet egress policy (VIR-259): EGRESS_CHAIN (filter, from DOCKER-USER)
 # decides traffic leaving the bridge, INPUT_CHAIN what the bridge may reach on
 # the host, REDIRECT_CHAIN (nat PREROUTING) sends TCP 443/80 to the egress
@@ -303,8 +306,7 @@ docker_user_rules() {
 # dropped. Empty in off mode.
 egress_rules() {
   [ "$EGRESS_MODE" = off ] && return 0
-  echo "-s $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j RETURN"
-  echo "-s $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j RETURN"
+  echo "-m comment --comment $COMMENT_TAG -j $RESOLVER_CHAIN"
   echo "-m limit --limit 6/min --limit-burst 20 -m comment --comment $COMMENT_TAG -j LOG --log-prefix \"$EGRESS_LOG_PREFIX\""
   if [ "$EGRESS_MODE" = enforce ]; then
     echo "-m comment --comment $COMMENT_TAG -j DROP"
@@ -495,7 +497,7 @@ fi
 strip_saved_allow_lists() {
   local saved="${SAVED_RULES_V4:-/etc/iptables/rules.v4}"
   if [ -f "$saved" ]; then
-    sed -E '/^-A 143SBX-[0-9]+-A /d' "$saved" > "$saved.tmp"
+    sed -E '/^-A 143SBX-[0-9]+-[AR] /d' "$saved" > "$saved.tmp"
     chmod --reference="$saved" "$saved.tmp" 2>/dev/null || true
     mv -f "$saved.tmp" "$saved"
   fi
@@ -537,6 +539,7 @@ fi
 # entries saved for the previous boot's addresses must not apply to whatever
 # gets those addresses now.
 iptables -N "$ALLOW_CHAIN" 2>/dev/null || true
+iptables -N "$RESOLVER_CHAIN" 2>/dev/null || true
 if [ "$BOOT" -eq 0 ]; then
   "$NETPOLICY_SCRIPT" sync "$NETWORK"
 fi
@@ -582,6 +585,7 @@ OLD_PREROUTING_RULES="$(iptables -t nat -S PREROUTING | rules_with_tag "$COMMENT
   fi
   if [ "$BOOT" -eq 1 ]; then
     echo ":$ALLOW_CHAIN - [0:0]"
+    echo ":$RESOLVER_CHAIN - [0:0]"
   fi
   echo ":$ISOLATION_CHAIN - [0:0]"
   isolation_rules | sed "s/^/-A $ISOLATION_CHAIN /"

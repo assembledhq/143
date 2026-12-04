@@ -113,8 +113,9 @@ inspect_format() {
 # state.
 render_chain() {
   local network="$1"
-  local allow_chain members ids attrs
+  local allow_chain resolver_chain members ids attrs
   allow_chain="$(sandbox_chain_base "$network")-A"
+  resolver_chain="$(sandbox_chain_base "$network")-R"
 
   if ! members="$(docker network inspect "$network" \
       -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}} {{$c.MacAddress}}{{"\n"}}{{end}}' 2>/dev/null)"; then
@@ -142,10 +143,15 @@ render_chain() {
 
   echo "*filter"
   echo ":$allow_chain - [0:0]"
+  # The resolver chain: sandbox-dns may send DNS upstream in enforce mode,
+  # matched by its current address and MAC so an address Docker hands to
+  # another container while sandbox-dns is being recreated gets nothing.
+  # Empty while sandbox-dns isn't on the bridge.
+  echo ":$resolver_chain - [0:0]"
   {
     printf '%s\n' "$members" | sed 's/^/M /'
     printf '%s\n' "$attrs" | sed 's/^/A|/'
-  } | awk -v chain="$allow_chain" -v trusted_services=" $TRUSTED_COMPOSE_SERVICES " '
+  } | awk -v chain="$allow_chain" -v resolver_chain="$resolver_chain" -v trusted_services=" $TRUSTED_COMPOSE_SERVICES " '
     function valid_ip(ip) {
       return ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
     }
@@ -173,6 +179,7 @@ render_chain() {
       service = f[4]; managed = f[5]; type = f[6]; legacy = f[7]
       session = f[8] != "" ? f[8] : f[9]
       if (service != "" && index(trusted_services, " " service " ")) trusted[id] = 1
+      if (service == "sandbox-dns") resolver[id] = 1
       if ((managed == "true" && type == "sandbox") || legacy == "true") {
         sandbox[id] = 1
         sandbox_session[id] = session
@@ -218,6 +225,12 @@ render_chain() {
       }
     }
     END {
+      for (id in resolver) {
+        for (p = 1; p <= 2; p++) {
+          proto = p == 1 ? "udp" : "tcp"
+          printf "-A %s -s %s/32 -m mac --mac-source %s -p %s -m %s --dport 53 -m comment --comment 143-netpolicy-resolver -j ACCEPT\n", resolver_chain, member_ip[id], member_mac[id], proto, proto
+        }
+      }
       for (id in trusted) allow(id, "", "143-netpolicy-trusted")
       for (i in infra) {
         for (s in sandbox) {

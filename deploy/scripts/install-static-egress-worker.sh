@@ -91,7 +91,7 @@ netfilter-persistent save >/dev/null
 # Saved sandbox allow-list entries name live containers; a later restore must
 # not revive them for reassigned addresses (see sandbox-firewall.sh).
 if [ -f /etc/iptables/rules.v4 ]; then
-  sed -i -E '/^-A 143SBX-[0-9]+-A /d' /etc/iptables/rules.v4
+  sed -i -E '/^-A 143SBX-[0-9]+-[AR] /d' /etc/iptables/rules.v4
 fi
 
 ip link show "$WG_INTERFACE" >/dev/null

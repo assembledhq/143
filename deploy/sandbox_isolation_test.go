@@ -677,12 +677,23 @@ func TestSandboxNetpolicyAllowsOnlyOwnSessionPreviewInfra(t *testing.T) {
 	require.NoError(t, err, "render should succeed: %s", out)
 
 	chain := sandboxChainBase(t, sandboxNet) + "-A"
-	var rules []string
+	resolverChain := sandboxChainBase(t, sandboxNet) + "-R"
+	var rules, resolverRules []string
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if strings.HasPrefix(line, "-A ") {
+		switch {
+		case strings.HasPrefix(line, "-A "+chain+" "):
 			rules = append(rules, strings.TrimPrefix(line, "-A "+chain+" "))
+		case strings.HasPrefix(line, "-A "+resolverChain+" "):
+			resolverRules = append(resolverRules, strings.TrimPrefix(line, "-A "+resolverChain+" "))
+		case strings.HasPrefix(line, "-A "):
+			t.Fatalf("unexpected rule for another chain: %s", line)
 		}
 	}
+	require.ElementsMatch(t, []string{
+		"-s 172.30.0.2/32 -m mac --mac-source " + macFor("172.30.0.2") + " -p udp -m udp --dport 53 -m comment --comment 143-netpolicy-resolver -j ACCEPT",
+		"-s 172.30.0.2/32 -m mac --mac-source " + macFor("172.30.0.2") + " -p tcp -m tcp --dport 53 -m comment --comment 143-netpolicy-resolver -j ACCEPT",
+	}, resolverRules, "sandbox-dns may send DNS upstream, bound to its current address and MAC")
+	require.Contains(t, out, ":"+resolverChain+" - [0:0]\n", "the resolver chain is replaced in the same transaction")
 	require.ElementsMatch(t, concatRules(
 		trustedRules("172.30.0.3"),
 		trustedRules("172.30.0.4"),
@@ -1167,12 +1178,16 @@ func TestSandboxIsolationOnEveryWorkerPath(t *testing.T) {
 // proxy redirect on or off.
 func expectedEgressChains(network, subnetPrefix, mode string, redirect bool) (egress, input, nat []string) {
 	tag := "143-sandbox-egress-" + network
+	out, err := exec.Command("bash", "-c", `printf '143SBX-%s' "$(printf '%s' "$1" | cksum | awk '{print $1}')"`, "_", network).Output()
+	if err != nil {
+		panic(err)
+	}
+	resolverChain := string(out) + "-R"
 	dns, gw := subnetPrefix+".2", subnetPrefix+".1"
 	logRule := "-m limit --limit 6/min --limit-burst 20 -m comment --comment " + tag + ` -j LOG --log-prefix "143-sandbox-egress: "`
 	if mode != "off" {
 		egress = []string{
-			"-s " + dns + "/32 -p udp -m udp --dport 53 -m comment --comment " + tag + " -j RETURN",
-			"-s " + dns + "/32 -p tcp -m tcp --dport 53 -m comment --comment " + tag + " -j RETURN",
+			"-m comment --comment " + tag + " -j " + resolverChain,
 			logRule,
 		}
 		input = []string{
@@ -1309,6 +1324,7 @@ func TestSandboxFirewallBootModeKeepsEgressPolicy(t *testing.T) {
 			require.Equal(t, egress, f.chain("v4", chain+"-E"))
 			require.Equal(t, input, f.chain("v4", chain+"-I"))
 			require.Equal(t, nat, f.chain("v4-nat", chain+"-N"))
+			require.Empty(t, f.chain("v4", chain+"-R"), "boot empties the resolver exception: its MAC is from before the reboot")
 		})
 	}
 }
