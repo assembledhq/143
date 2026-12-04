@@ -2631,9 +2631,10 @@ func TestListRepositoryReviewPolicyVersionsBoundsLimit(t *testing.T) {
 			mock.ExpectQuery("LIMIT").
 				WithArgs(orgID, repoID, (*int)(nil), tt.query).
 				WillReturnRows(pgxmock.NewRows([]string{"id"}))
-			history, err := NewCodeReviewStore(mock).ListRepositoryReviewPolicyVersions(context.Background(), orgID, repoID, nil, tt.requested)
+			history, more, err := NewCodeReviewStore(mock).ListRepositoryReviewPolicyVersions(context.Background(), orgID, repoID, nil, tt.requested)
 			require.NoError(t, err, "history should use a bounded query with one lookahead row")
 			require.Empty(t, history, "an empty repository history remains empty")
+			require.False(t, more, "a page with no results cannot have a cursor")
 			require.NoError(t, mock.ExpectationsWereMet(), "history uses tenant and repository scope with the exact query limit")
 		})
 	}

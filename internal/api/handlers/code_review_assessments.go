@@ -9,6 +9,7 @@ import (
 	"github.com/assembledhq/143/internal/api/middleware"
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
+	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -52,12 +53,18 @@ func (h *CodeReviewHandler) GetAssessment(w http.ResponseWriter, r *http.Request
 		writeError(w, r, 500, "CODE_REVIEW_ASSESSMENT_FAILED", "failed to load assessment target", err)
 		return
 	}
+	snapshot, err := codereviewsvc.LoadDecisionPolicySnapshot(r.Context(), h.store, assessment.OrgID, assessment.RepositoryID, assessment.PolicyID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load the assessment's policy snapshot", err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"data": struct {
 		models.CodeReviewAssessment
-		GitHubRepo       string `json:"github_repo"`
-		GitHubPRNumber   int    `json:"github_pr_number"`
-		PullRequestTitle string `json:"pull_request_title"`
-	}{assessment, pr.GitHubRepo, pr.GitHubPRNumber, pr.Title}})
+		GitHubRepo       string                                  `json:"github_repo"`
+		GitHubPRNumber   int                                     `json:"github_pr_number"`
+		PullRequestTitle string                                  `json:"pull_request_title"`
+		PolicySnapshot   models.CodeReviewDecisionPolicySnapshot `json:"policy_snapshot"`
+	}{assessment, pr.GitHubRepo, pr.GitHubPRNumber, pr.Title, snapshot}})
 }
 
 func (h *CodeReviewHandler) AssessmentEvidence(w http.ResponseWriter, r *http.Request) {

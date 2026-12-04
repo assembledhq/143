@@ -11,11 +11,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/assembledhq/143/internal/api/middleware"
 	"github.com/assembledhq/143/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog"
 )
+
+// Authentication may fall back to a different membership when the selected
+// workspace is no longer accessible. Bind explicit write intent to that scope.
+func activeOrgHeaderMatches(r *http.Request, orgID uuid.UUID) bool {
+	requested := r.Header.Values(middleware.ActiveOrgHeader)
+	return len(requested) == 0 ||
+		(len(requested) == 1 && orgID != uuid.Nil && strings.EqualFold(strings.TrimSpace(requested[0]), orgID.String()))
+}
 
 type browserOperationStartContextKey struct{}
 

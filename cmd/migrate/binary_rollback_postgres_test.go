@@ -197,7 +197,7 @@ func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
 	require.NoError(t, err, "retain the override and reset as inactive history")
 
 	rawURL := conn.Config().ConnString()
-	require.ErrorContains(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "retained repository review policy revisions", "the schema-only runtime must refuse retained repository history at clean schema 399")
+	require.NoError(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "the repository-aware runtime must accept retained history at clean schema 399")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "expected clean migration 393", "the older binary procedure must refuse schema 399")
 	require.NoError(t, migration.Force(393), "simulate an inconsistent legacy ledger in the isolated fixture")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "retained repository review policy revisions", "a misleading legacy ledger must not bypass the history guard")

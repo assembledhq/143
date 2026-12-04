@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/assembledhq/143/internal/api/handlers"
 	"github.com/assembledhq/143/internal/api/middleware"
 	"github.com/assembledhq/143/internal/cache"
 	"github.com/assembledhq/143/internal/config"
@@ -24,6 +25,7 @@ import (
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
 	"github.com/assembledhq/143/internal/services/codexauth"
 	githubratelimit "github.com/assembledhq/143/internal/services/github/ratelimit"
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/pashagolub/pgxmock/v4"
 	"github.com/rs/zerolog"
@@ -823,6 +825,47 @@ func TestRouterReportsOnlyConfiguredAdmissionWriter(t *testing.T) {
 			var actual models.CodeReviewAdmissionProcessEvidence
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &actual), "read process evidence from the actual routed health endpoint")
 			require.Equal(t, models.CodeReviewAdmissionProcessEvidence{InstanceID: evidence.Evidence().InstanceID, BuildSHA: "synthetic-build", ContractVersion: tt.want}, actual, "router must report actual gate wiring rather than a compiled capability flag")
+		})
+	}
+}
+
+func TestMountRepositoryReviewPolicyRoutesEnforcesActiveOrgRole(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, role, method, suffix string
+		status                     int
+	}{
+		{name: "viewer reads effective policy", role: "viewer", method: http.MethodGet, status: http.StatusOK},
+		{name: "viewer cannot patch", role: "viewer", method: http.MethodPatch, status: http.StatusForbidden},
+		{name: "viewer cannot reset", role: "viewer", method: http.MethodPost, suffix: "/reset", status: http.StatusForbidden},
+		{name: "viewer cannot list arbitrary versions", role: "viewer", method: http.MethodGet, suffix: "/versions", status: http.StatusForbidden},
+		{name: "viewer cannot compare arbitrary versions", role: "viewer", method: http.MethodGet, suffix: "/compare", status: http.StatusForbidden},
+		{name: "viewer cannot preview a reset", role: "viewer", method: http.MethodPost, suffix: "/reset/preview", status: http.StatusForbidden},
+		{name: "viewer cannot restore an arbitrary version", role: "viewer", method: http.MethodPost, suffix: "/versions/" + uuid.NewString() + "/restore", status: http.StatusForbidden},
+		{name: "admin reaches rollout write gate", role: "admin", method: http.MethodPatch, status: http.StatusConflict},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			orgID, repoID := uuid.New(), uuid.New()
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "initialize a scoped policy store fixture")
+			t.Cleanup(mock.Close)
+			if tt.status != http.StatusForbidden {
+				mock.ExpectQuery("FROM repositories r").WithArgs(orgID, repoID).
+					WillReturnRows(pgxmock.NewRows([]string{"org", "repo", "repo_revision", "max_repo_version", "org_revision"}).AddRow(nil, nil, 0, 0, 0))
+			}
+			r := chi.NewRouter()
+			mountRepositoryReviewPolicyRoutes(r, handlers.NewCodeReviewHandler(db.NewCodeReviewStore(mock), nil))
+			req := httptest.NewRequest(tt.method, "/api/v1/repositories/"+repoID.String()+"/code-review-policy"+tt.suffix, nil)
+			ctx := middleware.WithOrgID(req.Context(), orgID)
+			ctx = middleware.WithActiveRole(ctx, tt.role)
+			// The old primary-organization role must not grant rights here.
+			req = req.WithContext(middleware.WithUser(ctx, &models.User{ID: uuid.New(), Role: models.RoleAdmin}))
+			out := httptest.NewRecorder()
+			r.ServeHTTP(out, req)
+			require.Equal(t, tt.status, out.Code, "the endpoint should gate by the authenticated active organization's role: %s", out.Body.String())
+			require.NoError(t, mock.ExpectationsWereMet(), "forbidden routes must stop before storage")
 		})
 	}
 }
