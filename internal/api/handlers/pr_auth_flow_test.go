@@ -88,14 +88,14 @@ func TestPRAuthResumeTokenRoundTripAndFailures(t *testing.T) {
 	parsed, err := parsePRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), token, now)
 	require.NoError(t, err, "parsePRAuthResumeToken should accept a valid token")
 	require.Equal(t, claims.SessionID, parsed.SessionID, "parsed token should preserve the session id")
-	require.Nil(t, parsed.ChangesetID, "a token without a changeset claim should parse as primary-bound")
+	require.Nil(t, parsed.ChangesetID, "a token without a changeset claim should parse without a binding")
 
 	changesetID := uuid.New()
 	claims.ChangesetID = &changesetID
-	splitToken, err := signPRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), claims)
-	require.NoError(t, err, "signPRAuthResumeToken should sign claims bound to a split changeset")
-	parsed, err = parsePRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), splitToken, now)
-	require.NoError(t, err, "parsePRAuthResumeToken should accept a split-bound token")
+	boundToken, err := signPRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), claims)
+	require.NoError(t, err, "signPRAuthResumeToken should sign claims bound to a changeset")
+	parsed, err = parsePRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), boundToken, now)
+	require.NoError(t, err, "parsePRAuthResumeToken should accept a changeset-bound token")
 	require.Equal(t, &changesetID, parsed.ChangesetID, "parsed token should preserve the changeset claim")
 
 	_, err = signPRAuthResumeToken(nil, claims)
@@ -144,6 +144,7 @@ func TestResumeChangesetMatches(t *testing.T) {
 	split := models.SessionChangeset{ID: uuid.New()}
 	otherSplit := models.SessionChangeset{ID: uuid.New()}
 	primary := models.SessionChangeset{ID: uuid.New(), IsPrimary: true}
+	promotedPrimary := models.SessionChangeset{ID: uuid.New(), IsPrimary: true}
 
 	tests := []struct {
 		name    string
@@ -151,9 +152,11 @@ func TestResumeChangesetMatches(t *testing.T) {
 		target  *models.SessionChangeset
 		want    bool
 	}{
-		{name: "unbound token on the primary", claimed: nil, target: &primary, want: true},
 		{name: "unbound token on an action without a changeset", claimed: nil, target: nil, want: true},
-		{name: "unbound token on a split", claimed: nil, target: &split, want: false},
+		{name: "unbound legacy token on the primary", claimed: nil, target: &primary, want: false},
+		{name: "unbound legacy token on a split", claimed: nil, target: &split, want: false},
+		{name: "primary token on the same primary", claimed: &primary.ID, target: &primary, want: true},
+		{name: "primary token after another changeset was promoted", claimed: &primary.ID, target: &promotedPrimary, want: false},
 		{name: "split token on the same split", claimed: &split.ID, target: &split, want: true},
 		{name: "split token on another split", claimed: &split.ID, target: &otherSplit, want: false},
 		{name: "split token on the primary", claimed: &split.ID, target: &primary, want: false},
@@ -179,6 +182,7 @@ func TestSessionHandler_RequirePRAuthOrIntercept_BindsResumeToChangeset(t *testi
 	split := models.SessionChangeset{ID: uuid.New(), SessionID: sessionID}
 	otherSplit := models.SessionChangeset{ID: uuid.New(), SessionID: sessionID}
 	primary := models.SessionChangeset{ID: uuid.New(), SessionID: sessionID, IsPrimary: true}
+	promotedPrimary := models.SessionChangeset{ID: uuid.New(), SessionID: sessionID, IsPrimary: true}
 
 	signResume := func(t *testing.T, changesetID *uuid.UUID) string {
 		t.Helper()
@@ -208,10 +212,14 @@ func TestSessionHandler_RequirePRAuthOrIntercept_BindsResumeToChangeset(t *testi
 		{name: "split-bound replay on the same split proceeds", hasCredential: true, resume: true, resumeBinding: &split.ID, target: &split, wantProceed: true},
 		{name: "split-bound replay on the primary is rejected", hasCredential: true, resume: true, resumeBinding: &split.ID, target: &primary, wantCode: "PR_RESUME_EXPIRED"},
 		{name: "split-bound replay on another split is rejected", hasCredential: true, resume: true, resumeBinding: &split.ID, target: &otherSplit, wantCode: "PR_RESUME_EXPIRED"},
-		{name: "unbound replay on the primary proceeds", hasCredential: true, resume: true, target: &primary, wantProceed: true},
-		{name: "unbound replay on a split is rejected", hasCredential: true, resume: true, target: &split, wantCode: "PR_RESUME_EXPIRED"},
+		{name: "primary-bound replay on the same primary proceeds", hasCredential: true, resume: true, resumeBinding: &primary.ID, target: &primary, wantProceed: true},
+		{name: "primary-bound replay after another changeset was promoted is rejected", hasCredential: true, resume: true, resumeBinding: &primary.ID, target: &promotedPrimary, wantCode: "PR_RESUME_EXPIRED"},
+		{name: "unbound legacy replay on the primary is rejected", hasCredential: true, resume: true, target: &primary, wantCode: "PR_RESUME_EXPIRED"},
+		{name: "unbound legacy replay on a split is rejected", hasCredential: true, resume: true, target: &split, wantCode: "PR_RESUME_EXPIRED"},
+		{name: "unbound replay on an action without a changeset proceeds", hasCredential: true, resume: true, wantProceed: true},
 		{name: "intercept for a split signs its changeset", target: &split, wantCode: "GITHUB_PR_AUTHORSHIP_REQUIRED", wantClaim: &split.ID},
-		{name: "intercept for the primary signs no changeset", target: &primary, wantCode: "GITHUB_PR_AUTHORSHIP_REQUIRED"},
+		{name: "intercept for the primary signs its changeset", target: &primary, wantCode: "GITHUB_PR_AUTHORSHIP_REQUIRED", wantClaim: &primary.ID},
+		{name: "intercept for an action without a changeset signs none", wantCode: "GITHUB_PR_AUTHORSHIP_REQUIRED"},
 	}
 
 	for _, tt := range tests {
@@ -265,7 +273,7 @@ func TestSessionHandler_RequirePRAuthOrIntercept_BindsResumeToChangeset(t *testi
 			require.True(t, ok, "auth intercept should include a resume token")
 			claims, err := parsePRAuthResumeToken([]byte(signingKey), token, time.Now())
 			require.NoError(t, err, "issued resume token should parse")
-			require.Equal(t, tt.wantClaim, claims.ChangesetID, "issued resume token should bind a split target and leave the primary unbound")
+			require.Equal(t, tt.wantClaim, claims.ChangesetID, "issued resume token should bind the target changeset, primary included")
 		})
 	}
 }

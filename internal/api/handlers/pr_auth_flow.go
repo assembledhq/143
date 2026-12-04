@@ -56,18 +56,20 @@ type prAuthResumeClaims struct {
 	// Empty for tokens signed before this field was added; readers should
 	// treat empty as "create_pr" for backward compatibility.
 	Action string `json:"action,omitempty"`
-	// ChangesetID binds the token to the split pull request the action
-	// targeted. It is nil for the primary, so tokens signed before this field
-	// existed keep working for the primary and can never authorize a split.
+	// ChangesetID binds the token to the pull request the action targeted,
+	// primary included: accepting a split can promote a different changeset
+	// to primary while the user is on GitHub. It is nil only for actions
+	// without a changeset (create_branch). Tokens signed before this field
+	// existed carry no binding, so a pull request replay rejects them and the
+	// user clicks again.
 	ChangesetID *uuid.UUID `json:"changeset_id,omitempty"`
 	ExpiresAt   int64      `json:"exp"`
 }
 
 // resumeChangesetClaim is the ChangesetID claim for an action on target: the
-// target's ID for a split pull request, nil for the primary or when the
-// action has no changeset (create_branch).
+// target's ID, or nil when the action has no changeset (create_branch).
 func resumeChangesetClaim(target *models.SessionChangeset) *uuid.UUID {
-	if target == nil || target.IsPrimary {
+	if target == nil {
 		return nil
 	}
 	id := target.ID
@@ -169,10 +171,11 @@ func parsePRAuthResumeToken(key []byte, token string, now time.Time) (prAuthResu
 //   - MergeWhenReady is preserved for the combined Create PR + auto-merge
 //     publish action so the OAuth round-trip does not downgrade it to a plain
 //     Create PR.
-//   - Changeset is the pull request the action resolved to. A split target is
-//     signed into the resume claims, and a replay must resolve to the same
-//     pull request; otherwise a replay that lost the selection would act on
-//     the primary. Leave nil for actions that have no changeset.
+//   - Changeset is the pull request the action resolved to. It is signed into
+//     the resume claims, and a replay must resolve to the same changeset ID;
+//     otherwise a replay that lost the selection, or that ran after another
+//     changeset was promoted to primary, would act on a pull request the user
+//     did not pick. Leave nil for actions that have no changeset.
 type prAuthInterceptParams struct {
 	SessionID            uuid.UUID
 	OrgID                uuid.UUID
