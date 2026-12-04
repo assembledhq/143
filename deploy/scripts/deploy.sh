@@ -2928,6 +2928,22 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       # It is now: reconcile again so the probe gates this deploy and
       # publishes the static-egress capability before the new worker starts.
       if [ -e /run/143/static-egress-probe-deferred ]; then
+        # Compose returns before the proxy listens: wait (bounded) for its
+        # static-bridge listener, then require that the probe really ran (it
+        # clears the marker) before the new worker starts.
+        proxy_ready=false
+        for _ in $(seq 1 60); do
+          if ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE '(172\.31\.0\.1|0\.0\.0\.0|\*):3130'; then
+            proxy_ready=true
+            break
+          fi
+          sleep 1
+        done
+        if [ "$proxy_ready" != true ]; then
+          echo "ERROR: sandbox-egress-proxy did not start listening within 60s; the static-egress probe can't run. Not starting the new worker." >&2
+          echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
+          exit 1
+        fi
         echo "Re-running worker host reconciliation for the deferred static-egress probe..."
         # Same mode handoff as run_worker_host_reconcile: sudo drops the env.
         printf '%s %s\n' "${DEPLOY_MODE:-maintenance}" "$(date +%s)" > /opt/143/.deploy-mode
@@ -2937,6 +2953,10 @@ SELECT COUNT(*) FROM endpoint_blockers;"
           exit 1
         fi
         rm -f /opt/143/.deploy-mode
+        if [ -e /run/143/static-egress-probe-deferred ]; then
+          echo "ERROR: the static-egress probe was deferred again; the capability isn't published. Not starting the new worker." >&2
+          exit 1
+        fi
       fi
     fi
   fi

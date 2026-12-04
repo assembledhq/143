@@ -99,8 +99,19 @@ func newFileCache[T any](path string, interval time.Duration, parse func(io.Read
 }
 
 func (c *fileCache[T]) get(now time.Time) T {
+	v, _ := c.getWithModTime(now)
+	return v
+}
+
+// getWithModTime also returns the file's modification time (zero when the
+// file is missing).
+func (c *fileCache[T]) getWithModTime(now time.Time) (T, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.refresh(now), c.modTime
+}
+
+func (c *fileCache[T]) refresh(now time.Time) T {
 	if c.loaded && now.Sub(c.checked) < c.interval {
 		return c.value
 	}

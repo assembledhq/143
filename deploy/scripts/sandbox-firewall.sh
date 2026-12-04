@@ -319,7 +319,10 @@ input_rules() {
   echo "-d $GATEWAY_IP/32 -p tcp -m tcp --dport $EGRESS_PROXY_TLS_PORT -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-d $GATEWAY_IP/32 -p tcp -m tcp --dport $EGRESS_PROXY_HTTP_PORT -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-p icmp -m comment --comment $COMMENT_TAG -j ACCEPT"
-  echo "-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment $COMMENT_TAG -j ACCEPT"
+  # Replies to connections the host opened only: a connection a sandbox
+  # opened to some other host port while in log mode must not survive the
+  # switch to enforce.
+  echo "-m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
   echo "-m limit --limit 6/min --limit-burst 20 -m comment --comment $COMMENT_TAG -j LOG --log-prefix \"$EGRESS_LOG_PREFIX\""
   if [ "$EGRESS_MODE" = enforce ]; then
     echo "-m comment --comment $COMMENT_TAG -j DROP"

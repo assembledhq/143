@@ -1179,7 +1179,7 @@ func expectedEgressChains(network, subnetPrefix, mode string, redirect bool) (eg
 			"-d " + gw + "/32 -p tcp -m tcp --dport 3130 -m comment --comment " + tag + " -j ACCEPT",
 			"-d " + gw + "/32 -p tcp -m tcp --dport 3129 -m comment --comment " + tag + " -j ACCEPT",
 			"-p icmp -m comment --comment " + tag + " -j ACCEPT",
-			"-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment " + tag + " -j ACCEPT",
+			"-m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment " + tag + " -j ACCEPT",
 			logRule,
 		}
 		if mode == "enforce" {
@@ -1420,4 +1420,6 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, rerun, rolling, "and before the worker rollout")
 	require.Contains(t, d[rerun:rolling], "sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox")
 	require.Contains(t, d[rerun:rolling], "exit 1", "a failing deferred probe stops the deploy")
+	require.Contains(t, d[rerun:rolling], "did not start listening within 60s", "waits (bounded) for the proxy before re-probing")
+	require.Contains(t, d[rerun:rolling], "was deferred again", "requires that the probe actually ran")
 }

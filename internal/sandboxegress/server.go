@@ -1,6 +1,7 @@
 package sandboxegress
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -70,6 +71,11 @@ type Config struct {
 	PolicyRecheck time.Duration
 	// ModeReload is how often the mode file may be re-read (default 2s).
 	ModeReload time.Duration
+	// MaxOrgHostsAge: org grants count only while the worker has
+	// re-published the org hosts file within this long (default 3m; it
+	// publishes every 30s). If the worker can't read the settings, a removed
+	// host can't stay allowed indefinitely.
+	MaxOrgHostsAge time.Duration
 }
 
 const (
@@ -114,6 +120,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.ModeReload <= 0 {
 		cfg.ModeReload = 2 * time.Second
+	}
+	if cfg.MaxOrgHostsAge <= 0 {
+		cfg.MaxOrgHostsAge = 3 * time.Minute
 	}
 	return &Server{
 		activeClient: map[netip.Addr]int{},
@@ -230,8 +239,14 @@ func (s *Server) Decide(clientIP netip.Addr, host string) (Decision, Client) {
 	if known && client.OrgID != "" {
 		// The org's current list, re-published by the worker, so a host
 		// removed from the settings stops working for running containers.
-		if rules := s.orgs.get(s.cfg.Now())[client.OrgID]; len(rules) > 0 {
+		now := s.cfg.Now()
+		orgs, published := s.orgs.getWithModTime(now)
+		if rules := orgs[client.OrgID]; len(rules) > 0 {
 			if org, err := NewAllowlist(rules); err == nil && org.Allows(host) {
+				if now.Sub(published) > s.cfg.MaxOrgHostsAge {
+					// Fail closed: the worker hasn't refreshed the list.
+					return Decision{Reason: "org_allowlist_stale"}, client
+				}
 				return Decision{Allowed: true, Reason: "org_allowlist"}, client
 			}
 		}
@@ -348,6 +363,27 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	if decision.Allowed {
 		ev.Debug().Str("decision", "allowed").Str("upstream", target.String()).Msg("sandbox egress allowed")
 	}
+	if l.Protocol == ProtocolHTTP && !passthrough {
+		// Plain HTTP can carry more requests on the same connection. Check
+		// each one (not only the first) before forwarding it.
+		if passthrough || decision.Reason != "base_allowlist" {
+			stop := make(chan struct{})
+			defer close(stop)
+			go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
+		}
+		spliceWith(conn, upstream, func() error {
+			return forwardHTTPRequests(upstream, io.MultiReader(bytes.NewReader(prefix), conn), func(reqHost string) string {
+				if h, err := NormalizeHostname(reqHost); err != nil || h != strings.ToLower(strings.TrimSuffix(host, ".")) {
+					return "host_changed"
+				}
+				if d, _ := s.Decide(clientIP, reqHost); !d.Allowed && s.mode.get(s.cfg.Now()) == ModeEnforce {
+					return d.Reason
+				}
+				return ""
+			}, ev)
+		})
+		return
+	}
 	if _, err := upstream.Write(prefix); err != nil {
 		return
 	}
@@ -408,6 +444,37 @@ func (s *Server) resolvePublic(ctx context.Context, host string) (netip.Addr, er
 		}
 	}
 	return netip.Addr{}, fmt.Errorf("%s has no public IPv4 address", host)
+}
+
+// spliceWith copies upstream to client raw and runs c2u for the client to
+// upstream direction.
+func spliceWith(client, upstream net.Conn, c2u func() error) {
+	done := make(chan struct{}, 2)
+	go func() {
+		buf := copyBuffers.Get().(*[]byte)
+		_, _ = io.CopyBuffer(client, upstream, *buf)
+		copyBuffers.Put(buf)
+		closeWrite(client)
+		done <- struct{}{}
+	}()
+	go func() {
+		// On a refused request nothing more is forwarded: half-close the
+		// upstream so responses to requests already sent still reach the
+		// client, then the connection ends.
+		_ = c2u()
+		closeWrite(upstream)
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+
+func closeWrite(c net.Conn) {
+	if tc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = tc.CloseWrite()
+	} else {
+		_ = c.Close()
+	}
 }
 
 // copyBuffers bounds per-connection memory: two 16 KiB buffers per stream.

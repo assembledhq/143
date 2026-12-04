@@ -513,3 +513,58 @@ func TestPublishOrgHostsKeepsFileOnLoadError(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "org-a\ta.example.com\n", string(data), "a failed load leaves the previous list")
 }
+
+// Enforce mode checks every HTTP request on a connection, not only the first.
+func TestServerChecksEveryHTTPRequest(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+	send := func(t *testing.T, payload string) (string, error) {
+		t.Helper()
+		c, err := net.Dial("tcp", e.ln.Addr().String())
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.WriteString(c, payload)
+		require.NoError(t, err)
+		_ = c.(*net.TCPConn).CloseWrite()
+		out, err := io.ReadAll(c)
+		return string(out), err
+	}
+
+	out, _ := send(t, "GET /a HTTP/1.1\r\nHost: allowed.example.com\r\n\r\nGET /b HTTP/1.1\r\nHost: allowed.example.com\r\n\r\n")
+	assert.Contains(t, out, "upstream:GET /a HTTP/1.1\r\n")
+	assert.Contains(t, out, "upstream:GET /b HTTP/1.1\r\n", "same-host keep-alive requests are forwarded")
+
+	out, _ = send(t, "POST /a HTTP/1.1\r\nHost: allowed.example.com\r\nContent-Length: 6\r\n\r\nbody\r\nGET /b HTTP/1.1\r\nHost: other.example.com\r\n\r\n")
+	assert.Contains(t, out, "upstream:POST /a HTTP/1.1\r\n", "the allowed first request goes through")
+	assert.NotContains(t, out, "GET /b", "a second request for a denied host never reaches the upstream")
+
+	out, _ = send(t, "GET / HTTP/1.1\r\nHost: allowed.example.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
+	assert.Empty(t, out, "h2c upgrades are refused: the proxy couldn't see the multiplexed requests")
+}
+
+func TestForwardHTTPRequestsWebSocketThenRaw(t *testing.T) {
+	t.Parallel()
+	var dst strings.Builder
+	in := "GET /ws HTTP/1.1\r\nHost: a.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x05hello"
+	err := forwardHTTPRequests(&dst, strings.NewReader(in), func(string) string { return "" }, zerolog.Nop())
+	require.NoError(t, err)
+	assert.Equal(t, in, dst.String(), "the upgrade request and the frames after it are forwarded byte for byte")
+}
+
+func TestServerOrgGrantsExpireWhenNotRepublished(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, ModeEnforce, false)
+	writeIdentity(t, e.dir, "org-1\torg.example.com\n")
+	require.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
+		return d.Allowed
+	}, 3*time.Second, 50*time.Millisecond)
+
+	old := time.Now().Add(-10 * time.Minute)
+	require.NoError(t, os.Chtimes(filepath.Join(e.dir, "org-hosts.tsv"), old, old))
+	require.Eventually(t, func() bool {
+		d, _ := e.srv.Decide(netip.MustParseAddr("127.0.0.1"), "org.example.com")
+		return !d.Allowed && d.Reason == "org_allowlist_stale"
+	}, 3*time.Second, 50*time.Millisecond, "a list the worker stopped refreshing no longer grants anything")
+}
