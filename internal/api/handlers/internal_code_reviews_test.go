@@ -501,6 +501,39 @@ func TestInternalCodeReviewHandler_WriteGrantAlsoReadsPolicyButNotHistory(t *tes
 	require.NoError(t, fx.mock.ExpectationsWereMet(), "only the policy read should reach the database")
 }
 
+func TestInternalUpdatePolicyScopesInheritanceConflicts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		ownConflict bool
+	}{
+		{name: "a sibling conflict reveals no repository details"},
+		{name: "a mixed conflict includes only the session repository", ownConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newInternalCodeReviewWriteFixture(t)
+			issues := []db.CodeReviewPolicyInheritanceIssue{{RepositoryID: uuid.New(), Field: "agent_roster.reviewer_count"}}
+			visible := []db.CodeReviewPolicyInheritanceIssue{}
+			if tc.ownConflict {
+				visible = append(visible, db.CodeReviewPolicyInheritanceIssue{RepositoryID: fx.repoID, Field: "automated_approval_policy"})
+				issues = append(issues, visible...)
+			}
+			fx.mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
+					AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Current instructions", "Current guidance")...))
+			fx.mock.ExpectBegin().WillReturnError(&db.CodeReviewPolicyInheritanceConflict{Repositories: issues})
+			rec := httptest.NewRecorder()
+			fx.handler.UpdatePolicy(rec, newUpdatePolicyRequest(t, fx, `{"config":{"enabled":true},"expected_version":2,"reason":"Adjust review settings"}`))
+			require.Equal(t, http.StatusConflict, rec.Code, "a conflict anywhere must reject the organization write")
+			want, err := json.Marshal(visible)
+			require.NoError(t, err, "encode visible conflicts")
+			require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_INHERITANCE_CONFLICT","message":"the organization policy would invalidate repository policies","details":{"repositories":`+string(want)+`}}}`, rec.Body.String(), "agent response should include only the bound repository")
+			require.NoError(t, fx.mock.ExpectationsWereMet(), "a rejected write should end at the store error")
+		})
+	}
+}
+
 func TestInternalCodeReviewHandler_UpdatePolicyVersionConflict(t *testing.T) {
 	t.Parallel()
 

@@ -471,7 +471,7 @@ func (h *InternalCodeReviewHandler) UpdatePolicy(w http.ResponseWriter, r *http.
 				map[string]int{"current_version": currentVersion}, err)
 			return
 		}
-		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err) {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, &claims.RepoID) {
 			return
 		}
 		var validationErr *models.CodeReviewPolicyValidationError
