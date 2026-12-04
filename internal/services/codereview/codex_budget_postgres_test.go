@@ -22,10 +22,15 @@ import (
 // first cooling credentials carry an active rate-limit cooldown.
 func seedCodexSubscriptions(t *testing.T, pool *pgxpool.Pool, org uuid.UUID, healthy, cooling int) {
 	t.Helper()
+	seedCodingCredentials(t, pool, org, "openai_subscription", healthy, cooling)
+}
+
+func seedCodingCredentials(t *testing.T, pool *pgxpool.Pool, org uuid.UUID, provider string, healthy, cooling int) {
+	t.Helper()
 	ctx := context.Background()
 	for i := range healthy + cooling {
 		id := uuid.New()
-		_, err := pool.Exec(ctx, `INSERT INTO coding_credentials(id,org_id,provider,label,config) VALUES($1,$2,'openai_subscription',$3,'\x00')`, id, org, fmt.Sprintf("subscription-%d", i))
+		_, err := pool.Exec(ctx, `INSERT INTO coding_credentials(id,org_id,provider,label,config) VALUES($1,$2,$3,$4,'\x00')`, id, org, provider, fmt.Sprintf("%s-%d", provider, i))
 		require.NoError(t, err, "seed a synthetic org subscription credential")
 		var until *time.Time
 		if i < cooling {
@@ -50,8 +55,15 @@ func seedInFlightReview(t *testing.T, pool *pgxpool.Pool, org, repo, pr, policy 
 	require.NoError(t, err, "seed in-flight review metadata")
 	payload, err := json.Marshal(map[string]string{"session_id": session.String(), "review_output_key": key})
 	require.NoError(t, err, "encode the review controller identity")
-	_, err = pool.Exec(ctx, `INSERT INTO jobs(org_id,queue,job_type,payload,run_at) VALUES($1,'default','run_code_review',$2,now()+interval '1 hour')`, org, payload)
+	var job uuid.UUID
+	err = pool.QueryRow(ctx, `INSERT INTO jobs(org_id,queue,job_type,payload,run_at) VALUES($1,'default','run_code_review',$2,now()+interval '1 hour') RETURNING id`, org, payload).Scan(&job)
 	require.NoError(t, err, "seed a runnable review controller")
+	// Fleet admission counts every org's runnable commitments, so later cases
+	// in the shared lifecycle database must not inherit these.
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), `DELETE FROM jobs WHERE org_id=$1 AND id=$2`, org, job)
+		require.NoError(t, err, "remove the seeded review controller")
+	})
 }
 
 func codexBudgetPolicy(usesCodex bool) models.CodeReviewPolicyConfig {
@@ -76,6 +88,7 @@ func testCodexCredentialBudget(t *testing.T, pool *pgxpool.Pool, _, repo, pr uui
 		usesCodex     bool
 		healthy       int
 		cooling       int
+		apiKeys       int
 		inFlight      int
 		otherInFlight int
 		want          db.CodeReviewCodexBudget
@@ -99,6 +112,10 @@ func testCodexCredentialBudget(t *testing.T, pool *pgxpool.Pool, _, repo, pr uui
 		{
 			name: "a roster without Codex is not paced", usesCodex: false, healthy: 1, inFlight: 9,
 			want: db.CodeReviewCodexBudget{UsesCodex: false, Credentials: 1, HealthyCredentials: 1, InFlight: 9},
+		},
+		{
+			name: "a pool with an OpenAI API key is not paced", usesCodex: true, healthy: 1, apiKeys: 1, inFlight: 9,
+			want: db.CodeReviewCodexBudget{UsesCodex: true, Credentials: 1, HealthyCredentials: 1, APIKeyCredentials: 1, InFlight: 9},
 		},
 		{
 			name: "no subscription credentials is not paced", usesCodex: true, inFlight: 9,
@@ -125,6 +142,7 @@ func testCodexCredentialBudget(t *testing.T, pool *pgxpool.Pool, _, repo, pr uui
 		t.Run(tt.name, func(t *testing.T) {
 			caseOrg, policy := seedOrg(t, tt.usesCodex)
 			seedCodexSubscriptions(t, pool, caseOrg, tt.healthy, tt.cooling)
+			seedCodingCredentials(t, pool, caseOrg, "openai", tt.apiKeys, 0)
 			for range tt.inFlight {
 				seedInFlightReview(t, pool, caseOrg, repo, pr, policy)
 			}

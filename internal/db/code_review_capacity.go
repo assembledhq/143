@@ -152,6 +152,10 @@ type CodeReviewCodexBudget struct {
 	// credentials, all and not currently rate limited.
 	Credentials        int
 	HealthyCredentials int
+	// APIKeyCredentials counts active org-scope OpenAI API keys. Codex picks
+	// from API keys and subscriptions together, and an API key's limits are
+	// not per subscription account, so a pool with one is not paced.
+	APIKeyCredentials int
 	// InFlight counts the org's reviews that hold or are about to hold a
 	// sandbox, by the same definition fleet admission uses.
 	InFlight int
@@ -166,11 +170,12 @@ func (b CodeReviewCodexBudget) Available() bool {
 
 // CodeReviewCodexCredentialBudget reads an org's Codex review budget. Reviews
 // run on org-scope credentials, and every review in the org shares one roster.
-// When that roster runs Codex on OpenAI subscriptions, at most perCredential
-// reviews may be in flight per healthy subscription, so a burst of reviews
-// cannot pile onto a few accounts and trip their rate limits. A pool whose
-// every credential is cooling still admits one credential's worth so reviews
-// keep moving (and can fall back to other credentials). Call it in the same
+// When that roster runs Codex on OpenAI subscriptions alone, at most
+// perCredential reviews may be in flight per healthy subscription, so a burst
+// of reviews cannot pile onto a few accounts and trip their rate limits. A
+// pool whose every subscription is cooling still admits one credential's
+// worth so reviews keep moving. A pool that also holds an OpenAI API key is
+// not paced: Codex can run on, or fall back to, that key. Call it in the same
 // transaction as CodeReviewSandboxAvailable so the admission lock covers it.
 // defaultUsesCodex describes the built-in roster for orgs without a policy.
 func CodeReviewCodexCredentialBudget(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, perCredential int, defaultUsesCodex bool) (CodeReviewCodexBudget, error) {
@@ -184,22 +189,23 @@ WITH policy AS (
  WHERE org_id=$1 AND active AND repository_id IS NULL
  ORDER BY created_at DESC, id DESC LIMIT 1
 ), pool AS (
- SELECT COUNT(*) AS total,
-   COUNT(*) FILTER (WHERE rt.rate_limited_until IS NULL OR rt.rate_limited_until<=clock_timestamp()) AS healthy
+ SELECT COUNT(*) FILTER (WHERE cc.provider=$3) AS total,
+   COUNT(*) FILTER (WHERE cc.provider=$3 AND (rt.rate_limited_until IS NULL OR rt.rate_limited_until<=clock_timestamp())) AS healthy,
+   COUNT(*) FILTER (WHERE cc.provider=$5) AS api_keys
  FROM coding_credentials cc
  JOIN coding_credential_runtime_state rt ON rt.org_id=cc.org_id AND rt.credential_id=cc.id AND rt.active
- WHERE cc.org_id=$1 AND cc.user_id IS NULL AND cc.active AND cc.provider=$3 AND rt.status='active'
+ WHERE cc.org_id=$1 AND cc.user_id IS NULL AND cc.active AND cc.provider IN ($3,$5) AND rt.status='active'
 ), runnable AS (
  SELECT * FROM jobs WHERE org_id=$1 AND (status='running' OR (status='pending' AND isfinite(run_at)))
 ), commitments AS (`+codeReviewCommitmentsSQL+`)
 SELECT COALESCE((SELECT agent_roster->>'orchestrator'=$4 OR COALESCE(agent_roster->'reviewers','[]'::jsonb) ? $4 FROM policy), $2),
-  pool.total, pool.healthy, (SELECT COUNT(*) FROM commitments WHERE org_id=$1)
-FROM pool`, orgID, defaultUsesCodex, string(models.ProviderOpenAISubscription), string(models.AgentTypeCodex)).
-		Scan(&budget.UsesCodex, &budget.Credentials, &budget.HealthyCredentials, &budget.InFlight)
+  pool.total, pool.healthy, pool.api_keys, (SELECT COUNT(*) FROM commitments WHERE org_id=$1)
+FROM pool`, orgID, defaultUsesCodex, string(models.ProviderOpenAISubscription), string(models.AgentTypeCodex), string(models.ProviderOpenAI)).
+		Scan(&budget.UsesCodex, &budget.Credentials, &budget.HealthyCredentials, &budget.APIKeyCredentials, &budget.InFlight)
 	if err != nil {
 		return CodeReviewCodexBudget{}, fmt.Errorf("read review codex credential budget: %w", err)
 	}
-	if budget.UsesCodex && budget.Credentials > 0 {
+	if budget.UsesCodex && budget.Credentials > 0 && budget.APIKeyCredentials == 0 {
 		budget.Limit = perCredential * max(budget.HealthyCredentials, 1)
 	}
 	return budget, nil
