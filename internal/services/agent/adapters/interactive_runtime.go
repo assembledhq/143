@@ -84,9 +84,13 @@ type InteractiveRunResult struct {
 	// command exited on its own.
 	Aborted bool
 	// AbortErr is the interrupt or force-stop failure observed while
-	// aborting. Adapters treat it as an unclean stop: the caller must not
-	// re-run the turn in the same sandbox.
+	// aborting, kept as diagnostic context.
 	AbortErr error
+	// ForceStopFailed reports that the abort escalated to a force-stop and
+	// the force-stop returned an error, so the command may have outlived the
+	// abort. Adapters must not let the caller re-run the turn in the same
+	// sandbox.
+	ForceStopFailed bool
 }
 
 const (
@@ -204,9 +208,10 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 
 	exited := make(chan struct{})
 	var (
-		abortWg  sync.WaitGroup
-		aborted  bool
-		abortErr error
+		abortWg         sync.WaitGroup
+		aborted         bool
+		abortErr        error
+		forceStopFailed bool
 	)
 	if spec.Abort != nil {
 		abortWg.Add(1)
@@ -215,7 +220,7 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 			select {
 			case <-spec.Abort:
 				aborted = true
-				abortErr = abortInteractiveCommand(ctx, handle, cancelSpec, spec.AbortGrace, exited)
+				forceStopFailed, abortErr = abortInteractiveCommand(ctx, handle, cancelSpec, spec.AbortGrace, exited)
 			case <-exited:
 			}
 		}()
@@ -233,7 +238,7 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	wg.Wait()
 	abortWg.Wait()
 
-	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr}
+	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr, ForceStopFailed: forceStopFailed}
 	switch {
 	case waitErr != nil:
 		return result, waitErr
@@ -248,7 +253,8 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 // abortInteractiveCommand delivers the graceful interrupt, then force-stops
 // the command if it has not exited within grace. Signals use a context that
 // survives the caller's cancellation so an abort racing shutdown still lands.
-func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveCommandHandle, spec agent.CancellationSpec, grace time.Duration, exited <-chan struct{}) error {
+// forceStopFailed reports a force-stop that returned an error.
+func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveCommandHandle, spec agent.CancellationSpec, grace time.Duration, exited <-chan struct{}) (forceStopFailed bool, err error) {
 	signalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
 	defer cancel()
 	interruptErr := handle.Interrupt(signalCtx, spec)
@@ -263,24 +269,24 @@ func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveComman
 		defer timer.Stop()
 		select {
 		case <-exited:
-			return nil
+			return false, nil
 		case <-timer.C:
 		}
 	}
 	select {
 	case <-exited:
-		return interruptErr
+		return false, interruptErr
 	default:
 	}
 	killCtx, killCancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
 	defer killCancel()
 	if err := handle.Kill(killCtx); err != nil {
-		return errors.Join(interruptErr, fmt.Errorf("force-stop aborted command: %w", err))
+		return true, errors.Join(interruptErr, fmt.Errorf("force-stop aborted command: %w", err))
 	}
 	if interruptErr != nil {
-		return fmt.Errorf("interrupt aborted command: %w", interruptErr)
+		return false, fmt.Errorf("interrupt aborted command: %w", interruptErr)
 	}
-	return nil
+	return false, nil
 }
 
 // streamLines reads from r and invokes handler for each newline-delimited

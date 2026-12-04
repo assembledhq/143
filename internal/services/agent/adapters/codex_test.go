@@ -1860,6 +1860,7 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 		stderr         []string
 		honorInterrupt bool
 		exitAfterWrite *int
+		interruptErr   error
 		killErr        error
 		wantStopped    bool
 		wantKilled     bool
@@ -1891,6 +1892,15 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			wantExit:       137,
 		},
 		{
+			name:           "failed interrupt escalates to a force-stop that still fails over",
+			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: true,
+			interruptErr:   errors.New("send sigint to tracked child: exec failed"),
+			wantStopped:    true,
+			wantKilled:     true,
+			wantExit:       137,
+		},
+		{
 			name:           "unconfirmed force-stop fails the attempt",
 			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
 			honorInterrupt: false,
@@ -1911,6 +1921,7 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 			t.Parallel()
 
 			handle := newScriptedInteractiveHandle(tt.stdout, tt.stderr, tt.honorInterrupt, tt.exitAfterWrite)
+			handle.interruptErr = tt.interruptErr
 			handle.killErr = tt.killErr
 			provider := testutil.NewMockSandboxProvider()
 			provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {

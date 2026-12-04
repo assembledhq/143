@@ -327,6 +327,8 @@ type scriptedInteractiveHandle struct {
 	stderrW *io.PipeWriter
 
 	honorInterrupt bool
+	// interruptErr is returned by Interrupt, which then delivers nothing.
+	interruptErr error
 	// killErr is returned by Kill after it closes the streams, like a
 	// force-stop whose signal failed but whose connection still closed.
 	killErr error
@@ -391,6 +393,9 @@ func (h *scriptedInteractiveHandle) Interrupt(context.Context, agent.Cancellatio
 	h.mu.Lock()
 	h.interrupts++
 	h.mu.Unlock()
+	if h.interruptErr != nil {
+		return h.interruptErr
+	}
 	if h.honorInterrupt {
 		h.finish(130)
 	}

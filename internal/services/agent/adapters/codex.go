@@ -228,10 +228,10 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 	if err != nil {
 		return nil, fmt.Errorf("exec codex CLI: %w", err)
 	}
-	if runResult.Aborted && runResult.AbortErr != nil {
-		// The stop was not clean, so Codex may still be running in this
-		// sandbox. Fail the attempt rather than report the rate limit: the
-		// orchestrator would re-run the turn here on a fallback credential.
+	if runResult.ForceStopFailed {
+		// Codex may still be running in this sandbox. Fail the attempt rather
+		// than report the rate limit: the orchestrator would re-run the turn
+		// here on a fallback credential.
 		return nil, fmt.Errorf("stop codex CLI after a rate-limited reconnect: %w", runResult.AbortErr)
 	}
 
@@ -244,13 +244,16 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 		// orchestrator sheds this credential and retries on another one.
 		setResultError(result, throttleMsg)
 		result.CredentialFailure = &agent.CredentialFailureSignal{RateLimited: true, Message: throttleMsg}
-		a.logger.Warn().
+		logEvent := a.logger.Warn().
 			Str("session_id", sandbox.SessionID).
 			Str("org_id", sandbox.OrgID).
 			Str("agent", "codex").
 			Bool("aborted", runResult.Aborted).
-			Int("exit_code", exitCode).
-			Msg("stopped codex CLI after a rate-limited reconnect")
+			Int("exit_code", exitCode)
+		if runResult.AbortErr != nil {
+			logEvent = logEvent.AnErr("abort_err", runResult.AbortErr)
+		}
+		logEvent.Msg("stopped codex CLI after a rate-limited reconnect")
 	}
 	if len(summaryParts) > 0 {
 		result.Summary = strings.Join(summaryParts, "\n")
