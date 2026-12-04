@@ -102,37 +102,26 @@ func repositorySetting[T any](get func(CodeReviewPolicyConfig) T, set func(*Code
 				return fmt.Errorf("expected a single JSON value")
 			}
 			if bytes.Contains(raw, []byte(`\u0000`)) {
-				var decoded any
-				if err := json.Unmarshal(raw, &decoded); err != nil {
-					return err
-				}
-				if policyValueContainsNUL(decoded) {
-					return fmt.Errorf("policy values must not contain NUL characters")
+				// A typed decode can hide an earlier value when object members
+				// repeat. Check the original strings before retaining raw JSONB.
+				tokens := json.NewDecoder(bytes.NewReader(raw))
+				tokens.UseNumber()
+				for {
+					token, err := tokens.Token()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return err
+					}
+					if value, ok := token.(string); ok && strings.ContainsRune(value, 0) {
+						return fmt.Errorf("policy values must not contain NUL characters")
+					}
 				}
 			}
 			return set(c, v)
 		},
 	}
-}
-
-func policyValueContainsNUL(value any) bool {
-	switch value := value.(type) {
-	case string:
-		return strings.ContainsRune(value, 0)
-	case []any:
-		for _, item := range value {
-			if policyValueContainsNUL(item) {
-				return true
-			}
-		}
-	case map[string]any:
-		for key, item := range value {
-			if strings.ContainsRune(key, 0) || policyValueContainsNUL(item) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func repositoryField[T any](field func(*CodeReviewPolicyConfig) *T) repositoryPolicySetting {

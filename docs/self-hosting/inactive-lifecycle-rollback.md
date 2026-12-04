@@ -138,14 +138,22 @@ receipts throughout recovery so pending and uncertain sends can be reconciled.
 
 ### Rolling back a release with repository code review policies
 
-Migration 399 acquires the repository table lock before locking review metadata
-and policy. It keeps those locks until the transaction commits. Repository
-writes and code review operations that use metadata or policy can wait while the
-migration validates constraints and builds indexes. Allow for this lock window
-when scheduling the rollout. The schema-only release refuses deployment once
-the database contains modern repository revisions or verified historical
-approvals. The scheduling runtime can process retained approval evidence at clean
-schema 399. Repository revisions also require the repository-aware management API.
+Migration 399 tries to lock the repository, review metadata, and policy tables
+as one set. It releases any partial set before retrying, for up to 30 seconds.
+After acquiring the locks it holds them through commit. Allow for the time
+to validate constraints and build policy indexes. The downgrade history scan
+has a separate 30-second statement timeout while it holds exclusive locks.
+
+The schema-only app release checks for retained repository revisions and verified
+historical approvals in its migration preflight. The normal fleet deploy runs
+that app check before rolling the workers. A worker-only deploy skips the app
+migrator, and its schema check does not establish runtime compatibility. Choose
+a worker image that understands the retained history before rolling back workers
+on their own. Record a compatible worker rollback target before activating
+repository writes or verified historical approval recovery.
+
+The scheduling runtime can process retained approval evidence at clean schema
+399. Repository revisions also require the repository-aware management API.
 
 Deploy schema 399 and the repository-policy-aware API and workers before enabling
 `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
@@ -235,11 +243,15 @@ and repository deletions can finish.
 #### Recovering a dirty ledger after a migration 399 refusal
 
 Use this procedure after migration 399 exhausts its lock attempts
-(`lock_not_available`, SQLSTATE `55P03`), or after down reports
+(`lock_not_available`, SQLSTATE `55P03`), after the down history guard exceeds its
+statement timeout (`query_canceled`, SQLSTATE `57014`), or when down reports
 `repository code review revisions are durable` or
-`verified historical code review approvals are durable`. The migration
-transaction rolls back, and the migration runner leaves its attempted target
-marked dirty. Address lock contention before retrying an upgrade.
+`verified historical code review approvals are durable`. Confirm that a
+`57014` error came from the guard's statement timeout before using this
+procedure. The migration rolls back its physical changes, and the migration
+runner leaves its attempted target marked dirty. Address lock contention before
+retrying an upgrade. Retain the compatible runtime after a timed-out downgrade
+guard until you can inspect the history.
 
 1. Pause migration and deployment jobs and wait for the failed migrator to exit.
    Confirm the failed command and initial clean schema version in the migration
@@ -260,8 +272,8 @@ marked dirty. Address lock contention before retrying an upgrade.
      schema 398. The prior `chk_code_review_policies_active_org_scope` constraint
      must be present. Every column, index and constraint introduced by 399 must
      be absent on both tables.
-   - **Down exhausted its lock attempts or refused to drop durable history.**
-     Expect dirty version 398 and physical schema 399. Verify the three added
+   - **Down exhausted its lock attempts, timed out during its history check, or refused to drop durable history.**
+     Expect dirty version 398 and unchanged physical schema 399. Verify the three added
      policy columns, four validated policy constraints, and two valid indexes.
      Confirm `chk_code_review_policies_active_org_scope` is absent. On the
      metadata table, confirm `provider_approval_verified`, its false default,

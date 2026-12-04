@@ -20,6 +20,11 @@ BEGIN
     END LOOP;
 END
 $acquire_review_policy_locks$;
+-- Metadata initially has no verified approvals. Bound the history scan while
+-- the downgrade holds exclusive locks without adding an upgrade-time scan.
+SELECT set_config('code_review.migration_399_previous_timeout', current_setting('statement_timeout'), true);
+SELECT set_config('statement_timeout', '30s', true)
+WHERE (SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout') NOT BETWEEN 1 AND 30000;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM code_review_policies WHERE repository_overrides IS NOT NULL) THEN
         RAISE EXCEPTION 'repository code review revisions are durable; roll back the application with the expanded schema';
@@ -28,6 +33,7 @@ DO $$ BEGIN
         RAISE EXCEPTION 'verified historical code review approvals are durable; roll back the application with the expanded schema';
     END IF;
 END $$;
+SELECT set_config('statement_timeout', current_setting('code_review.migration_399_previous_timeout'), true);
 
 DROP INDEX idx_code_review_policies_repo_active, idx_code_review_policies_repo_modern_version;
 ALTER TABLE code_review_policies

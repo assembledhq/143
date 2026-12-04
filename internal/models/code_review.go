@@ -40,11 +40,19 @@ const (
 
 func (s CodeReviewPolicyEditSource) Validate() error {
 	switch s {
-	case CodeReviewPolicyEditSourceManual, CodeReviewPolicyEditSourceExample, CodeReviewPolicyEditSourceReset, CodeReviewPolicyEditSourceMixed:
+	case CodeReviewPolicyEditSourceManual, CodeReviewPolicyEditSourceExample, CodeReviewPolicyEditSourceReset:
 		return nil
 	default:
 		return fmt.Errorf("invalid CodeReviewPolicyEditSource: %q", s)
 	}
+}
+
+// ValidateRepository also permits mixed provenance from a repository draft.
+func (s CodeReviewPolicyEditSource) ValidateRepository() error {
+	if s == CodeReviewPolicyEditSourceMixed {
+		return nil
+	}
+	return s.Validate()
 }
 
 type CodeReviewSessionStatus string
