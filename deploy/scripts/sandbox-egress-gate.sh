@@ -112,7 +112,13 @@ for var in ${SANDBOX_EGRESS_GATE_RECONCILE_ENV:-}; do
     reconcile_env+=("$var=${!var}")
   fi
 done
-if ! "${sudo_cmd[@]}" env "${reconcile_env[@]}" "$RECONCILE" 143-sandbox; then
+# Fleet workers' sudoers grant covers the reconciler command itself, so wrap
+# it in env only when there is something to hand over (single-node).
+reconcile_cmd=("$RECONCILE" 143-sandbox)
+if [ "${#reconcile_env[@]}" -gt 0 ]; then
+  reconcile_cmd=(env "${reconcile_env[@]}" "${reconcile_cmd[@]}")
+fi
+if ! "${sudo_cmd[@]}" "${reconcile_cmd[@]}"; then
   echo "ERROR: the static-egress probe through sandbox-egress-proxy failed; not starting the worker." >&2
   exit 1
 fi

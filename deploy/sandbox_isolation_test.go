@@ -1542,13 +1542,25 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	data, err := os.ReadFile("scripts/install-static-egress-worker.sh")
 	require.NoError(t, err)
 	script := string(data)
-	deferIdx := strings.Index(script, "  && { ! egress_proxy_listening || defer_requested; }; then")
+	deferIdx := strings.Index(script, "  if ! egress_proxy_listening; then\n    defer_probe ")
 	probeIdx := strings.Index(script, "if ! observed_ip=\"$(docker run --rm --network \"$STATIC_EGRESS_NETWORK\"")
 	earlyExit := strings.Index(script, "if [ \"$PROBE_DEFERRED\" = true ]; then")
 	capabilityIdx := strings.Index(script, "tmp_capability=\"${CAPABILITY_FILE}.tmp\"")
 	require.Positive(t, deferIdx)
 	require.Positive(t, probeIdx)
 	require.Less(t, deferIdx, probeIdx, "the deferral check runs before the probe")
+
+	// A maintenance deploy's defer request doesn't skip the probe while the
+	// current proxy is up: it probes through it (so a deploy the session
+	// guard refuses leaves the capability published), defers only on
+	// failure, and on success keeps the marker so the gate probes again
+	// through the replacement.
+	require.Contains(t, script, "  elif defer_requested; then\n    PROBE_MAY_DEFER=true\n  fi")
+	require.Equal(t, 2, strings.Count(script, "    if [ \"$PROBE_MAY_DEFER\" = true ]; then\n      defer_probe "), "both probe failures (container and address) defer instead of failing")
+	keep := strings.Index(script, "if [ \"$PROBE_MAY_DEFER\" = true ]; then\n  # Verified through the current proxy; keep the marker")
+	require.Positive(t, keep)
+	require.Less(t, earlyExit, keep)
+	require.Less(t, keep, capabilityIdx, "the capability is still published after a passing probe")
 	require.Contains(t, script, "[ \"$PROBE_DEFERRED\" != true ]", "the probe is skipped when deferred")
 	require.Positive(t, earlyExit)
 	require.Less(t, earlyExit, capabilityIdx, "a deferred probe exits before rewriting the capability file")
@@ -1707,47 +1719,69 @@ func TestSandboxEgressGate(t *testing.T) {
 }
 
 // sudo drops the environment, so the gate hands the variables it is told to
-// (file locations) to reconciliation explicitly, and nothing else.
+// (file locations) to reconciliation explicitly, and nothing else. Without
+// any (fleet workers), sudo runs the reconciler itself: the deploy user's
+// sudoers grant covers only that command.
 func TestSandboxEgressGateHandsVariablesThroughSudo(t *testing.T) {
 	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("the gate doesn't use sudo as root")
 	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	require.NoError(t, os.MkdirAll(bin, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "ss"), []byte(fakeSSScript), 0o755))
-	// A sudo that clears the environment, like the real one.
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "fakesudo"), []byte("#!/usr/bin/env bash\nexec env -i PATH=\"$PATH\" \"$@\"\n"), 0o755))
-	marker, capFile, seen := filepath.Join(dir, "deferred"), filepath.Join(dir, "capable"), filepath.Join(dir, "seen")
-	require.NoError(t, os.WriteFile(marker, nil, 0o644))
-	reconcile := filepath.Join(dir, "prepare.sh")
-	require.NoError(t, os.WriteFile(reconcile, []byte("#!/usr/bin/env bash\n"+
-		"printf '%s|%s|%s\\n' \"${SINGLE_NODE_COMPOSE_FILE:-}\" \"${STATIC_EGRESS_ENV_FILE:-}\" \"${UNLISTED:-}\" > \""+seen+"\"\n"+
-		"rm -f \""+marker+"\"; touch \""+capFile+"\"\n"), 0o755))
-	script, err := filepath.Abs("scripts/sandbox-egress-gate.sh")
-	require.NoError(t, err)
-	cmd := exec.Command("bash", script)
-	cmd.Env = append(os.Environ(),
-		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"FAKE_SS_LISTEN=172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129",
-		"SANDBOX_EGRESS_GATE_TIMEOUT_SECONDS=2",
-		"STATIC_EGRESS_PROBE_DEFERRED_MARKER="+marker,
-		"STATIC_EGRESS_CAPABILITY_FILE="+capFile,
-		"RECONCILE_WORKER_HOST="+reconcile,
-		"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
-		"EGRESS_MODE_FILE="+filepath.Join(dir, "mode"),
-		"SANDBOX_EGRESS_GATE_SUDO=fakesudo",
-		"SANDBOX_EGRESS_GATE_RECONCILE_ENV=SINGLE_NODE_COMPOSE_FILE STATIC_EGRESS_ENV_FILE SINGLE_NODE_DATA_DIR",
-		"SINGLE_NODE_COMPOSE_FILE=/srv/143/docker-compose.single-node.yml",
-		"STATIC_EGRESS_ENV_FILE=/srv/143/static-egress.env",
-		"UNLISTED=not-passed",
-	)
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
-	got, err := os.ReadFile(seen)
-	require.NoError(t, err)
-	require.Equal(t, "/srv/143/docker-compose.single-node.yml|/srv/143/static-egress.env|\n", string(got), "listed variables that are set reach reconciliation; others don't")
+	for _, tc := range []struct {
+		name, envList, wantSeen, wantFirstArg string
+	}{
+		{name: "single-node", envList: "SINGLE_NODE_COMPOSE_FILE STATIC_EGRESS_ENV_FILE SINGLE_NODE_DATA_DIR", wantSeen: "/srv/143/docker-compose.single-node.yml|/srv/143/static-egress.env|\n", wantFirstArg: "env"},
+		{name: "fleet", wantSeen: "||\n", wantFirstArg: "reconcile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			require.NoError(t, os.MkdirAll(bin, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "ss"), []byte(fakeSSScript), 0o755))
+			// A sudo that records its command and clears the environment,
+			// like the real one.
+			sudoArgs := filepath.Join(dir, "sudo-args")
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "fakesudo"), []byte("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \""+sudoArgs+"\"\nexec env -i PATH=\"$PATH\" \"$@\"\n"), 0o755))
+			marker, capFile, seen := filepath.Join(dir, "deferred"), filepath.Join(dir, "capable"), filepath.Join(dir, "seen")
+			require.NoError(t, os.WriteFile(marker, nil, 0o644))
+			reconcile := filepath.Join(dir, "reconcile")
+			require.NoError(t, os.WriteFile(reconcile, []byte("#!/usr/bin/env bash\n"+
+				"printf '%s|%s|%s\\n' \"${SINGLE_NODE_COMPOSE_FILE:-}\" \"${STATIC_EGRESS_ENV_FILE:-}\" \"${UNLISTED:-}\" > \""+seen+"\"\n"+
+				"rm -f \""+marker+"\"; touch \""+capFile+"\"\n"), 0o755))
+			script, err := filepath.Abs("scripts/sandbox-egress-gate.sh")
+			require.NoError(t, err)
+			cmd := exec.Command("bash", script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"FAKE_SS_LISTEN=172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129",
+				"SANDBOX_EGRESS_GATE_TIMEOUT_SECONDS=2",
+				"STATIC_EGRESS_PROBE_DEFERRED_MARKER="+marker,
+				"STATIC_EGRESS_CAPABILITY_FILE="+capFile,
+				"RECONCILE_WORKER_HOST="+reconcile,
+				"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
+				"EGRESS_MODE_FILE="+filepath.Join(dir, "mode"),
+				"SANDBOX_EGRESS_GATE_SUDO=fakesudo",
+				"SANDBOX_EGRESS_GATE_RECONCILE_ENV="+tc.envList,
+				"SINGLE_NODE_COMPOSE_FILE=/srv/143/docker-compose.single-node.yml",
+				"STATIC_EGRESS_ENV_FILE=/srv/143/static-egress.env",
+				"UNLISTED=not-passed",
+			)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+			got, err := os.ReadFile(seen)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSeen, string(got), "listed variables that are set reach reconciliation; others don't")
+			args, err := os.ReadFile(sudoArgs)
+			require.NoError(t, err)
+			first := strings.SplitN(string(args), "\n", 2)[0]
+			if tc.wantFirstArg == "reconcile" {
+				require.Equal(t, reconcile, first, "sudo runs the reconciler itself")
+			} else {
+				require.Equal(t, tc.wantFirstArg, first)
+			}
+		})
+	}
 }
 
 // make single-node-up starts the egress proxy and runs the egress gate before
