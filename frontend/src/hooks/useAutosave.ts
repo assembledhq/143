@@ -9,7 +9,7 @@ import {
 } from "@tanstack/react-query";
 import { notify as toast } from "@/lib/notify";
 import { captureError } from "@/lib/errors";
-import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, subscribeActiveOrg, WORKSPACE_CHANGED_MESSAGE } from "@/lib/active-org";
 import { ApiError } from "@/lib/api";
 
 export type AutosaveStatus = "idle" | "saving" | "saved" | "error";
@@ -49,7 +49,6 @@ export interface UseAutosaveResult<TVars> {
 const SAVED_LINGER_MS = 1500;
 const ERROR_LINGER_MS = 3000;
 const DEFAULT_ERROR_MESSAGE = "Couldn't save. Your change was reverted.";
-const WORKSPACE_CHANGED_MESSAGE = "The workspace changed before this edit could be saved. Return to the original workspace to try again.";
 
 /**
  * A single serialized mutation queue per queryKey, shared across all components
@@ -65,6 +64,7 @@ const WORKSPACE_CHANGED_MESSAGE = "The workspace changed before this edit could 
 interface QueueEntry {
   key: string;
   organizationId: string | null;
+  selectionVersion: number;
   inFlight: boolean;
   pendingVars: unknown;
   hasPending: boolean;
@@ -122,7 +122,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-function getQueue(client: QueryClient, id: string, organizationId: string | null): QueueEntry {
+function getQueue(client: QueryClient, id: string, organizationId: string | null, selectionVersion: number): QueueEntry {
   let queues = clientQueues.get(client);
   if (!queues) {
     queues = new Map<string, QueueEntry>();
@@ -133,6 +133,7 @@ function getQueue(client: QueryClient, id: string, organizationId: string | null
     entry = {
       key: id,
       organizationId,
+      selectionVersion,
       inFlight: false,
       pendingVars: undefined,
       hasPending: false,
@@ -183,9 +184,8 @@ async function run(
   const mutationFn = entry.mutationFn!;
   const resolveErrorMessage = entry.errorMessage ?? DEFAULT_ERROR_MESSAGE;
   const invalidateOnSettled = entry.invalidateOnSettled;
-  const workspaceChanged = getActiveOrgId() !== entry.organizationId;
   try {
-    if (workspaceChanged) {
+    if (!isCurrentWorkspace(entry.organizationId, entry.selectionVersion)) {
       throw new ApiError("AUTOSAVE_WORKSPACE_CHANGED", WORKSPACE_CHANGED_MESSAGE);
     }
     queryClient.setQueryData(queryKey, (current: unknown) => applyOptimistic(current, vars));
@@ -195,6 +195,7 @@ async function run(
   } catch (err) {
     entry.onError?.(err, vars);
     captureError(err, { feature: "useAutosave" });
+    const workspaceChanged = !isCurrentWorkspace(entry.organizationId, entry.selectionVersion);
     if (!workspaceChanged) queryClient.setQueryData(queryKey, previous);
     // A resolver that itself throws must not swallow the rollback + toast, so
     // fall back to the generic copy rather than letting it escape.
@@ -221,7 +222,7 @@ async function run(
     // the optimistic cache for the failed write, so the pending run starts
     // from the rolled-back baseline and applies only the new intent.
     entry.inFlight = false;
-    if (invalidateOnSettled && getActiveOrgId() === entry.organizationId) {
+    if (invalidateOnSettled && isCurrentWorkspace(entry.organizationId, entry.selectionVersion)) {
       await queryClient.invalidateQueries({ queryKey });
     }
     if (entry.hasPending) {
@@ -340,13 +341,14 @@ export function useAutosave<TVars>({
 
   // Bind the editor's workspace before a debounce, unmount flush, or queued
   // save can outlive the tab's selection. Each workspace owns its own queue.
-  const organizationId = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null);
-  const serializedKey = hashKey([organizationId, queryKey]);
+  const selectionVersion = useSyncExternalStore(subscribeActiveOrg, getActiveOrgSelectionVersion, () => 0);
+  const organizationId = getActiveOrgId();
+  const serializedKey = hashKey([organizationId, selectionVersion, queryKey]);
 
   // Subscribe to the shared queue's status so all hooks pointed at the same
   // queryKey see consistent saving/saved/error transitions.
   useEffect(() => {
-    const entry = getQueue(queryClient, serializedKey, organizationId);
+    const entry = getQueue(queryClient, serializedKey, organizationId, selectionVersion);
     const listener = (next: QueueStatus, ownerIds: ReadonlySet<string>) => {
       if (!ownerIds.has(hookIDRef.current!)) {
         return;
@@ -378,7 +380,7 @@ export function useAutosave<TVars>({
   const dispatch = useCallback(
     (vars: TVars) => {
       const current = queryClient.getQueryData(queryKey);
-      if (current !== undefined && getActiveOrgId() === organizationId) {
+      if (current !== undefined && isCurrentWorkspace(organizationId, selectionVersion)) {
         const next = applyOptimisticRef.current(current, vars);
         // Guard against spurious autosaves: if applying `vars` would leave the
         // cache unchanged, we already reached the requested end state (either
@@ -389,7 +391,7 @@ export function useAutosave<TVars>({
         }
       }
 
-      const entry = getQueue(queryClient, serializedKey, organizationId);
+      const entry = getQueue(queryClient, serializedKey, organizationId, selectionVersion);
       // First dispatcher wins on coalesce: if two components share a queryKey
       // with different coalesce fns, the first one registered is used for all
       // follow-ups. This keeps merges deterministic rather than dependent on

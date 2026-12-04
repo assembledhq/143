@@ -1,5 +1,6 @@
-import { getActiveOrgId, ORG_MEMBERSHIP_REVOKED_EVENT } from './active-org';
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace, ORG_MEMBERSHIP_REVOKED_EVENT, WORKSPACE_CHANGED_MESSAGE } from './active-org';
 import { normalizeAPIResponse } from './api-normalize';
+import type { Organization, SingleResponse } from './types';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
 
@@ -146,6 +147,27 @@ function patch<T>(path: string, body: unknown): Promise<T> {
     method: 'PATCH',
     body: JSON.stringify(body),
   });
+}
+
+// The settings endpoint has no revision precondition. A later visit to the same
+// workspace must wait for its outstanding PATCH before sending another one.
+const settingsWrites = new Map<string, Promise<SingleResponse<Organization>>>();
+async function updateOrganizationSettings(data: Record<string, unknown>): Promise<SingleResponse<Organization>> {
+  const organization = getActiveOrgId();
+  const visit = getActiveOrgSelectionVersion();
+  const send = () => {
+    if (!isCurrentWorkspace(organization, visit)) throw new ApiError('AUTOSAVE_WORKSPACE_CHANGED', WORKSPACE_CHANGED_MESSAGE);
+    return patch<SingleResponse<Organization>>('/api/v1/settings', data);
+  };
+  if (organization === null) return send();
+  const previous = settingsWrites.get(organization);
+  const write = previous ? previous.then(send, send) : send();
+  settingsWrites.set(organization, write);
+  try {
+    return await write;
+  } finally {
+    if (settingsWrites.get(organization) === write) settingsWrites.delete(organization);
+  }
 }
 
 function del<T>(path: string): Promise<T> {
@@ -946,7 +968,7 @@ export const api = {
   },
   settings: {
     get: () => get<import('./types').SingleResponse<import('./types').Organization>>('/api/v1/settings'),
-    update: (data: Record<string, unknown>) => patch<import('./types').SingleResponse<import('./types').Organization>>('/api/v1/settings', data),
+    update: updateOrganizationSettings,
     getAgentCapabilities: () =>
       get<import('./types').ListResponse<import('./types').AgentCapabilityDefinition>>('/api/v1/agent-capabilities'),
     getAgentCapabilityPolicy: () =>
