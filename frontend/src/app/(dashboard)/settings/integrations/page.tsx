@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { notify } from "@/lib/notify";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleHelp, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { ApiError, api } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 import { AllIntegrationCards } from "@/components/integration-connection-cards";
@@ -700,9 +701,11 @@ function SlackBotDefaults({ repositories }: { repositories: Repository[] }) {
 
 function SlackChannelPicker() {
   const queryClient = useQueryClient();
+  const workspaceId = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null);
   const { data: channelsResp, isLoading } = useQuery<{ data: SlackChannel[] }>({
     queryKey: queryKeys.integrations.slackChannels,
     queryFn: () => api.integrations.listSlackChannels(),
+    enabled: Boolean(workspaceId),
   });
 
   const { save, status } = useAutosave<string[]>({
@@ -734,7 +737,7 @@ function SlackChannelPicker() {
   const selected = new Set(selectedIds);
   const selectedChannels = channels.filter((ch) => ch.selected);
 
-  if (isLoading) {
+  if (!workspaceId || isLoading) {
     return (
       <div>
         <h3 className="text-sm font-medium">Monitored Slack channels</h3>

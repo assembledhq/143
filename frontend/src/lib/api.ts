@@ -973,6 +973,10 @@ export const api = {
   settings: {
     get: () => get<import('./types').SingleResponse<import('./types').Organization>>('/api/v1/settings'),
     update: updateOrganizationSettings,
+    hasPendingWrite: () => {
+      const organization = getActiveOrgId();
+      return organization !== null && settingsWrites.has(organization);
+    },
     getAgentCapabilities: () =>
       get<import('./types').ListResponse<import('./types').AgentCapabilityDefinition>>('/api/v1/agent-capabilities'),
     getAgentCapabilityPolicy: () =>

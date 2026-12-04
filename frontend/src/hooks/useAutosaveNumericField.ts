@@ -71,9 +71,6 @@ export function useAutosaveNumericField<TVars>({
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingValueRef = useRef<number | null>(null);
-  // Mirrored into refs so the unmount cleanup, which cannot read render state,
-  // can re-check "did this already go out?" and still reach the autosave scope.
-  const lastSentRef = useRef(lastSent);
   const flushOnUnmountRef = useRef(flushOnUnmount);
   const saveRef = useRef(autosave.save);
 
@@ -108,7 +105,6 @@ export function useAutosaveNumericField<TVars>({
   useEffect(() => {
     toPatchRef.current = toPatch;
     clampRef.current = clamp;
-    lastSentRef.current = lastSent;
     flushOnUnmountRef.current = flushOnUnmount;
     saveRef.current = autosave.save;
   });
@@ -142,16 +138,13 @@ export function useAutosaveNumericField<TVars>({
       const pending = pendingValueRef.current;
       pendingValueRef.current = null;
       if (!flushOnUnmountRef.current || pending === null) return;
-      if (pending === lastSentRef.current) return;
       // Deliberately no `setLastSent` here — the component is going away, and
       // the autosave scope outlives it, so the dispatch still lands.
-      lastSentRef.current = pending;
       saveRef.current(toPatchRef.current(pending));
     };
   }, []);
 
   const dispatch = (clamped: number) => {
-    lastSentRef.current = clamped;
     setLastSent(clamped);
     autosave.save(toPatchRef.current(clamped));
   };
@@ -193,6 +186,7 @@ export function useAutosaveNumericField<TVars>({
   };
 
   const onBlur = () => {
+    const hadPendingEdit = pendingValueRef.current !== null;
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -207,7 +201,7 @@ export function useAutosaveNumericField<TVars>({
     const clamped = clampRef.current ? clampRef.current(parsed) : parsed;
     if (String(clamped) !== local) setLocal(String(clamped));
     pendingValueRef.current = null;
-    if (clamped !== lastSent) dispatch(clamped);
+    if (hadPendingEdit || clamped !== lastSent) dispatch(clamped);
   };
 
   const setValueAndSave = (n: number) => {

@@ -73,6 +73,16 @@ describe("Providers", () => {
     expect(shouldRetryQuery(1, { status: 404 })).toBe(false);
   });
 
+  it("does not retry a successful fallback response that revoked the workspace", async () => {
+    setActiveOrgId("org-a");
+    server.use(http.get("/api/v1/code-review-policies", () =>
+      HttpResponse.json({ data: {} }, { headers: { "X-Org-Membership-Revoked": "1" } }),
+    ));
+    const error = await api.codeReviews.getPolicy().catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "ORG_MEMBERSHIP_REVOKED", status: 200, organizationMembershipRevoked: true });
+    expect(shouldRetryQuery(0, error)).toBe(false);
+  });
+
   it("retries transient query errors only within the app retry budget", () => {
     expect(shouldRetryQuery(0, { status: 500 })).toBe(true);
     expect(shouldRetryQuery(1, new Error("network reset"))).toBe(true);

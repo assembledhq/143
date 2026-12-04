@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { act } from "@testing-library/react";
 import { renderWithProviders, screen, waitFor, within, userEvent } from "@/test/test-utils";
 import IntegrationsPage from "./page";
+import { setActiveOrgId } from "@/lib/active-org";
 
 const {
   integrationsListMock,
@@ -173,6 +175,7 @@ vi.mock("@/hooks/use-auth", () => ({
 
 describe("IntegrationsPage", () => {
   beforeEach(() => {
+    setActiveOrgId("org-1");
     auditLogsListMock.mockResolvedValue({ data: [], meta: {} });
     integrationsListMock.mockResolvedValue({
       data: [
@@ -951,6 +954,25 @@ describe("IntegrationsPage", () => {
         pagerduty_integration_id: "pd-1",
       });
     });
+  });
+
+  it("waits for workspace selection before editing monitored Slack channels", async () => {
+    setActiveOrgId(null);
+    integrationsListMock.mockResolvedValueOnce({
+      data: [{ id: "integration-slack", org_id: "org-1", provider: "slack", status: "active" }],
+      meta: {},
+    });
+    listSlackChannelsMock.mockResolvedValue({ data: [{ id: "chan-1", name: "engineering", selected: false }] });
+    renderWithProviders(<IntegrationsPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Manage Slack" }));
+    const sheet = await screen.findByRole("dialog", { name: "Slack" });
+    expect(within(sheet).queryByRole("option", { name: "Monitor #engineering" })).not.toBeInTheDocument();
+    expect(updateSlackChannelsMock).not.toHaveBeenCalled();
+
+    act(() => setActiveOrgId("org-1"));
+    await user.click(await within(sheet).findByRole("option", { name: "Monitor #engineering" }));
+    await waitFor(() => expect(updateSlackChannelsMock).toHaveBeenCalledWith(["chan-1"]));
   });
 
   it("filters monitored Slack channels in the Slack manage sidesheet", async () => {

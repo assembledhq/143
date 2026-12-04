@@ -13,7 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import type { AgentModelGroup } from "@/lib/agents";
 import { useCodeReviewDrafts } from "@/contexts/code-review-drafts";
-import { getActiveOrgId } from "@/lib/active-org";
+import { getActiveOrgId, getActiveOrgSelectionVersion, isCurrentWorkspace } from "@/lib/active-org";
 import { api, ApiError } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 import {
@@ -112,6 +112,27 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   const queryClient = useQueryClient();
   const key = queryKeys.codeReviews.repositoryPolicy(repositoryID);
   const repositoryPolicy = useQuery({ queryKey: key, queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID) });
+  const [waitingForPreviousSave, setWaitingForPreviousSave] = useState(() => Boolean(draft?.pending));
+  useEffect(() => {
+    if (!waitingForPreviousSave || draft?.pending) return;
+    const visit = getActiveOrgSelectionVersion();
+    let mounted = true;
+    const isCurrent = () => mounted && drafts.isActive() && isCurrentWorkspace(organizationID, visit);
+    const refresh = async () => {
+      const policy = { queryKey: queryKeys.codeReviews.repositoryPolicy(repositoryID), exact: true };
+      const history = { queryKey: queryKeys.codeReviews.repositoryPolicyHistory(repositoryID) };
+      // The previous visit settled its own cache. Replace reads that this visit
+      // may have started before the server committed the repository change.
+      await Promise.all([queryClient.cancelQueries(policy), queryClient.cancelQueries(history)]);
+      if (!isCurrent()) return;
+      void queryClient.invalidateQueries(history);
+      await queryClient.invalidateQueries(policy);
+      if (isCurrent()) setWaitingForPreviousSave(false);
+    };
+    void refresh();
+    return () => { mounted = false; };
+  }, [draft?.pending, drafts, organizationID, queryClient, repositoryID, waitingForPreviousSave]);
+
   const policy = repositoryPolicy.data?.data;
   const loaded = Boolean(policy);
   useEffect(() => {
@@ -166,7 +187,7 @@ export function RepositoryPolicyEditor({ repositoryID, repositoryName, organizat
   if (repositoryPolicy.isError || !policy) return <ErrorNotice title="Repository policy could not be loaded" description={repositoryPolicy.error?.message}
     action={{ label: "Retry", onClick: () => void repositoryPolicy.refetch() }} />;
 
-  const pending = Boolean(draft?.pending) || save.isPending;
+  const pending = Boolean(draft?.pending) || save.isPending || waitingForPreviousSave;
   const patch = writable ? draft?.patch : undefined;
   const changedKeys = [...Object.keys(patch?.set ?? {}), ...(patch?.inherit ?? [])];
   const changed = changedKeys.length > 0;

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { createTestQueryClient, fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "@/test/test-utils";
+import { notify } from "@/lib/notify";
 import { server } from "@/test/mocks/server";
 import type { CodingCredentialSummary } from "@/lib/types";
 import { act } from "@testing-library/react";
@@ -92,37 +93,62 @@ describe("Agent settings page", () => {
     expect(model).toHaveTextContent("gpt-5.6-sol");
   });
 
-  it("keeps a pending credential reorder from changing the next workspace's default agent", async () => {
+  it("reports and repairs an interrupted credential promotion in the original workspace", async () => {
+    const partial = vi.spyOn(notify, "warning");
     installHandlers();
     const queryClient = createTestQueryClient();
     let finishReorder!: () => void;
     const reorderResponse = new Promise<void>((resolve) => { finishReorder = resolve; });
     const reorderScopes: (string | null)[] = [];
-    const settingsScopes: (string | null)[] = [];
+    const settingsWrites: { org: string | null; body: unknown }[] = [];
+    let order = ["a", "b"];
+    let defaultAgent = "codex";
     server.use(
-      http.get("/api/v1/coding-credentials", () => HttpResponse.json({ data: [
-        { id: "a", org_id: "org-1", priority: 1, agent: "codex", label: "Seat A", status: "healthy", auth_type: "subscription" },
-        { id: "b", org_id: "org-1", priority: 2, agent: "claude_code", label: "Seat B", status: "healthy", auth_type: "subscription" },
-      ], meta: {} })),
+      http.get("/api/v1/settings", ({ request }) => HttpResponse.json({ data: {
+        id: request.headers.get("X-Active-Org-ID"), settings: { default_agent_type: defaultAgent },
+      } })),
+      http.get("/api/v1/coding-credentials", () => HttpResponse.json({ data: order.map((id, i) => ({
+        id, org_id: "org-1", priority: i + 1, agent: id === "a" ? "codex" : "claude_code",
+        label: id === "a" ? "Seat A" : "Seat B", status: "healthy", auth_type: "subscription",
+      })), meta: {} })),
       http.patch("/api/v1/coding-credentials/reorder", async ({ request }) => {
         reorderScopes.push(request.headers.get("X-Active-Org-ID"));
+        const body = await request.json() as { ordered_ids: string[] };
+        order = body.ordered_ids;
         await reorderResponse;
         return HttpResponse.json({});
       }),
-      http.patch("/api/v1/settings", ({ request }) => {
-        settingsScopes.push(request.headers.get("X-Active-Org-ID"));
-        return HttpResponse.json({});
+      http.patch("/api/v1/settings", async ({ request }) => {
+        const body = await request.json() as { settings: { default_agent_type: string } };
+        settingsWrites.push({ org: request.headers.get("X-Active-Org-ID"), body });
+        defaultAgent = body.settings.default_agent_type;
+        return HttpResponse.json({ data: { id: request.headers.get("X-Active-Org-ID"), settings: body.settings } });
       }),
     );
-    renderWithProviders(<AgentPage />, { queryClient });
+    const first = renderWithProviders(<AgentPage />, { queryClient });
     const [move] = await screen.findAllByRole("button", { name: "Move Seat B up" });
     await waitFor(() => expect(move).toBeEnabled());
     await userEvent.click(move);
     await waitFor(() => expect(reorderScopes).toEqual(["org-1"]));
     act(() => setActiveOrgId("org-2"));
+    first.unmount();
     finishReorder();
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(settingsScopes).toEqual([]);
+    expect(settingsWrites).toEqual([]);
+    expect(order).toEqual(["b", "a"]);
+    expect(partial).toHaveBeenCalledWith(expect.stringMatching(/order saved/i), expect.anything());
+
+    act(() => setActiveOrgId("org-1"));
+    renderWithProviders(<AgentPage />);
+    await userEvent.click((await screen.findAllByRole("button", { name: "Edit Seat B" }))[0]);
+    const retry = screen.getByRole("button", { name: "Set as default" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(settingsWrites).toEqual([{
+      org: "org-1", body: { settings: { default_agent_type: "claude_code" } },
+    }]));
+    await waitFor(() => expect(retry).toBeDisabled());
+    expect(reorderScopes).toEqual(["org-1"]);
   });
 
   it("renders the stack helper text without shared runtime controls", async () => {

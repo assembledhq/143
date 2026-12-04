@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import dynamic from "next/dynamic";
@@ -84,6 +85,7 @@ import {
 import { automationGoalLengthState } from "@/lib/automation-validation";
 import { useAuth } from "@/hooks/use-auth";
 import { usePageTitle } from "@/hooks/use-page-title";
+import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { useAutosave, type UseAutosaveResult } from "@/hooks/useAutosave";
 import { useAutosaveNumericField } from "@/hooks/useAutosaveNumericField";
 import { useDebouncedTextField } from "@/hooks/useDebouncedTextField";
@@ -1096,7 +1098,8 @@ export default function AutomationDetailPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const automationId = params?.id as string;
-  const canManage = user?.role === "admin" || user?.role === "member";
+  const canManageRole = user?.role === "admin" || user?.role === "member";
+  const workspaceId = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null);
   const [detailsOpen, setDetailsOpen] = useState(false);
 
   const { data, isLoading } = useQuery({
@@ -1106,6 +1109,7 @@ export default function AutomationDetailPage() {
   });
 
   const automation = data?.data;
+  const canManage = canManageRole && workspaceId !== null && automation?.org_id === workspaceId;
   usePageTitle(automation?.name, "Automation");
 
   const { data: repositoryResponse } = useQuery({
@@ -1390,6 +1394,9 @@ export default function AutomationDetailPage() {
           action={headerActions}
         />
 
+        {canManageRole && !workspaceId && (
+          <p role="status" className="text-sm text-muted-foreground">Selecting workspace before editing this automation…</p>
+        )}
         {headerError && (
           <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
             {headerError}

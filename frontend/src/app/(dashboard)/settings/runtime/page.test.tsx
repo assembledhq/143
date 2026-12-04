@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act } from "@testing-library/react";
+import { act, fireEvent } from "@testing-library/react";
 import {
   renderWithProviders,
   screen,
@@ -7,12 +7,16 @@ import {
   within,
   userEvent,
 } from "@/test/test-utils";
+import { http, HttpResponse } from "msw";
+import { server } from "@/test/mocks/server";
+import { Providers } from "@/components/providers";
 import RuntimeSettingsPage from "./page";
 import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 
 const {
   settingsGetMock,
   settingsUpdateMock,
+  settingsHasPendingWriteMock,
   settingsNetworkStatusMock,
   settingsRuntimeStatusMock,
   auditLogsListMock,
@@ -20,6 +24,7 @@ const {
 } = vi.hoisted(() => ({
   settingsGetMock: vi.fn(),
   settingsUpdateMock: vi.fn(),
+  settingsHasPendingWriteMock: vi.fn(),
   settingsNetworkStatusMock: vi.fn(),
   settingsRuntimeStatusMock: vi.fn(),
   auditLogsListMock: vi.fn().mockResolvedValue({ data: [], meta: {} }),
@@ -31,6 +36,7 @@ vi.mock("@/lib/api", () => ({
     settings: {
       get: settingsGetMock,
       update: settingsUpdateMock,
+      hasPendingWrite: settingsHasPendingWriteMock,
       getNetworkStatus: settingsNetworkStatusMock,
       getRuntimeStatus: settingsRuntimeStatusMock,
     },
@@ -59,6 +65,7 @@ describe("RuntimeSettingsPage", () => {
     setActiveOrgId("org-1");
     settingsGetMock.mockReset();
     settingsUpdateMock.mockReset();
+    settingsHasPendingWriteMock.mockReset();
     settingsNetworkStatusMock.mockReset();
     settingsRuntimeStatusMock.mockReset();
     auditLogsListMock.mockReset();
@@ -135,6 +142,82 @@ describe("RuntimeSettingsPage", () => {
 
   afterEach(() => {
     act(() => setActiveOrgId(previousOrg));
+  });
+
+  it.each(["blur", "debounce", "earlier visit only"])("persists the latest timeout when the workspace returns during a save (%s)", async (commit) => {
+    vi.stubGlobal("matchMedia", vi.fn(() => ({
+      matches: false, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    })));
+    const { api } = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+    settingsGetMock.mockImplementation(api.settings.get);
+    settingsUpdateMock.mockImplementation(api.settings.update);
+    settingsHasPendingWriteMock.mockImplementation(api.settings.hasPendingWrite);
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const second = new Promise<void>((resolve) => { finishSecond = resolve; });
+    let seconds = 3600;
+    const writes: number[] = [];
+    server.use(
+      http.get("/api/v1/settings", ({ request }) => {
+        const id = request.headers.get("X-Active-Org-ID");
+        return HttpResponse.json({ data: { id, settings: { max_session_duration_seconds: id === "org-1" ? seconds : 1800 } } });
+      }),
+      http.patch("/api/v1/settings", async ({ request }) => {
+        expect(request.headers.get("X-Active-Org-ID")).toBe("org-1");
+        const body = await request.json() as { settings: { max_session_duration_seconds: number } };
+        writes.push(body.settings.max_session_duration_seconds);
+        if (writes.length === 1) await first;
+        if (writes.length === 2) await second;
+        seconds = body.settings.max_session_duration_seconds;
+        return HttpResponse.json({ data: { id: "org-1", settings: body.settings } });
+      }),
+    );
+    const field = () => screen.getByLabelText("Maximum session length");
+    const edit = (value: string) => fireEvent.change(field(), { target: { value } });
+    try {
+      const page = (org: string) => <Providers><RuntimeSettingsPage key={org} /></Providers>;
+      const view = renderWithProviders(page("org-1"));
+      await openSessionLifecycleControls();
+      await waitFor(() => expect(field()).toHaveValue(60));
+      edit("120");
+      fireEvent.blur(field());
+      await waitFor(() => expect(writes).toEqual([7200]));
+      act(() => setActiveOrgId("org-2"));
+      view.rerender(page("org-2"));
+      await openSessionLifecycleControls();
+      await waitFor(() => expect(field()).toHaveValue(30));
+      act(() => setActiveOrgId("org-1"));
+      view.rerender(page("org-1"));
+      await openSessionLifecycleControls();
+      await waitFor(() => expect(field()).toHaveValue(60));
+      if (commit === "earlier visit only") {
+        edit("6");
+        edit("60");
+        fireEvent.blur(field());
+        finishFirst();
+        await waitFor(() => expect(writes).toEqual([7200, 3600]));
+        finishSecond();
+        await waitFor(() => expect(seconds).toBe(3600));
+        return;
+      }
+      edit("2");
+      fireEvent.blur(field());
+      await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledTimes(2));
+      finishFirst();
+      await waitFor(() => expect(writes).toEqual([7200, 120]));
+      await waitFor(() => expect(field()).toHaveValue(120));
+      edit("12");
+      edit("120");
+      if (commit === "blur") fireEvent.blur(field());
+      else await act(() => new Promise<void>((resolve) => setTimeout(resolve, 450)));
+      finishSecond();
+      await waitFor(() => expect(writes).toEqual([7200, 120, 7200]));
+      expect(seconds).toBe(7200);
+    } finally {
+      finishFirst();
+      finishSecond();
+    }
   });
 
   it("opens the controls only after the tab has selected its workspace", async () => {
