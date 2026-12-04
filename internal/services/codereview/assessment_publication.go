@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-
-	"github.com/rs/zerolog"
 )
 
 var ErrHistoricalRollingApprovalUnverified = errors.New("historical rolling approval has no verified formal receipt")
@@ -143,26 +141,26 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 	}
 
 	result.Body = req.VisibleBody()
-	s.attachExistingReviewComments(ctx, token, owner, repo, req, &result)
+	if err := s.attachExistingReviewComments(ctx, token, owner, repo, req, &result); err != nil {
+		return SubmitReviewResult{}, false, err
+	}
 	return result, true, nil
 }
 
-func (s *GitHubSubmitter) attachExistingReviewComments(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, result *SubmitReviewResult) {
+func (s *GitHubSubmitter) attachExistingReviewComments(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, result *SubmitReviewResult) error {
 	if len(req.Comments) == 0 {
-		return
+		return nil
 	}
 	if req.ExistingReviewID == 0 {
 		comments, err := s.listReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber, result.ID)
 		if err != nil {
-			noteCodeReviewInlineLookupFailure(ctx, result, err)
-			return
+			return err
 		}
 		result.Comments = comments
 	} else {
 		comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
 		if err != nil {
-			noteCodeReviewInlineLookupFailure(ctx, result, err)
-			return
+			return err
 		}
 		for _, comment := range comments {
 			result.Comments = append(result.Comments, SubmitReviewPostedComment{ID: comment.ID, Path: comment.Path, Line: comment.Line, Body: comment.Body})
@@ -178,11 +176,7 @@ func (s *GitHubSubmitter) attachExistingReviewComments(ctx context.Context, toke
 		}
 	}
 	annotatePostedCommentsWithDedupeKeys(result.Comments, dedupeKeys)
-}
-
-func noteCodeReviewInlineLookupFailure(ctx context.Context, result *SubmitReviewResult, err error) {
-	result.InlineCommentsPending = true
-	zerolog.Ctx(ctx).Warn().Err(err).Int64("github_review_id", result.ID).Msg("verified code review receipt without its inline links")
+	return nil
 }
 
 // Restore only a body that still carries this attempt's marker. Restoring the

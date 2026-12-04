@@ -111,7 +111,6 @@ type SubmitReviewComment struct {
 }
 
 type SubmitReviewResult struct {
-	InlineCommentsPending   bool    `json:"-"` // Review receipt is verified; inline links could not be read.
 	Dismissed               bool    `json:"-"` // Historical receipt only; never an active approval.
 	ProviderBody            string  `json:"-"` // Exact body of an existing review read from GitHub.
 	SummaryRestored         bool    `json:"-"`
@@ -359,7 +358,9 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 			existing.FormalApprovalID, existing.FormalApprovalURL = &existing.ID, &existing.URL
 		}
 		existing.Body = visibleReviewBody
-		s.attachExistingReviewComments(ctx, token, owner, repo, req, &existing)
+		if err := s.attachExistingReviewComments(ctx, token, owner, repo, req, &existing); err != nil {
+			return SubmitReviewResult{}, err
+		}
 		return existing, nil
 	}
 	if req.ExpectedReviewID != 0 {
@@ -461,7 +462,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 			annotatePostedCommentsWithDedupeKeys(comments, dedupeKeysByMarker)
 			result.Comments = append(result.Comments, comments...)
 		} else {
-			noteCodeReviewInlineLookupFailure(ctx, &result, commentsErr)
+			return SubmitReviewResult{}, commentsErr
 		}
 	}
 	return result, nil

@@ -356,14 +356,18 @@ func TestRollingSubmitDoesNotRewriteDismissedApproval(t *testing.T) {
 	require.Nil(t, result.FormalApprovalID, "dismissal must not create an active approval receipt")
 }
 
-func TestVerifiedApprovalSurvivesInlineCommentLookupFailure(t *testing.T) {
+func TestInlineCommentLookupFailureRemainsRetryable(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name    string
 		rolling bool
+		submit  bool
+		fresh   bool
 	}{
 		{name: "standalone receipt"},
 		{name: "rolling receipt and formal approval", rolling: true},
+		{name: "standalone submit discovers an existing receipt", submit: true},
+		{name: "standalone submit gets its first receipt", submit: true, fresh: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -375,36 +379,53 @@ func TestVerifiedApprovalSurvivesInlineCommentLookupFailure(t *testing.T) {
 			reviews := []githubReviewListItem{
 				{ID: 9, CommitID: "head", State: "APPROVED", User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("Summary", "output")},
 			}
-			formalID := int64(9)
 			if tt.rolling {
 				req.ExistingReviewID = 9
 				reviews[0].State = "COMMENTED"
 				formal := reviews[0]
-				formalID = 11
-				formal.ID, formal.State, formal.Body = formalID, "APPROVED", withCodeReviewOutputMarker("", "output:formal-approval")
+				formal.ID, formal.State, formal.Body = 11, "APPROVED", withCodeReviewOutputMarker("", "output:formal-approval")
 				reviews = append(reviews, formal)
+			}
+			if tt.fresh {
+				reviews = []githubReviewListItem{}
 			}
 			reviewJSON, err := json.Marshal(reviews)
 			require.NoError(t, err, "encode verified GitHub reviews")
-			var commentsReads int
+			var commentsReads, writes int
 			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
-				require.Equal(t, http.MethodGet, r.Method, "receipt reconciliation never writes")
 				status, body := http.StatusOK, string(reviewJSON)
-				if strings.HasSuffix(r.URL.Path, "/comments") {
+				switch {
+				case r.Method == http.MethodPost && tt.fresh:
+					writes++
+					body = `{"id":9}`
+				case tt.fresh && strings.HasSuffix(r.URL.Path, "/pulls/2/comments"):
+					body = "[]"
+				case strings.HasSuffix(r.URL.Path, "/comments"):
 					commentsReads++
 					status, body = http.StatusTooManyRequests, `{"message":"retry later"}`
+				default:
+					require.Equal(t, http.MethodGet, r.Method, "receipt reconciliation never writes")
 				}
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
 			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
-			receipt, found, err := submitter.ReconcileAssessmentPublication(t.Context(), req)
-			require.NoError(t, err, "inline discovery cannot invalidate a verified review receipt")
-			require.True(t, found, "the provider confirmed the original publication")
-			require.Equal(t, int64(9), receipt.ID, "retain the verified summary review")
-			require.Equal(t, &formalID, receipt.FormalApprovalID, "retain its active formal approval receipt")
-			require.True(t, receipt.InlineCommentsPending, "report that inline links may need a bounded retry")
-			require.Empty(t, receipt.Comments, "no unverified inline IDs are returned")
-			require.Equal(t, 1, commentsReads, "only selected finding metadata is read after proof")
+			var receipt SubmitReviewResult
+			if tt.submit {
+				receipt, err = submitter.SubmitReview(t.Context(), req)
+			} else {
+				var found bool
+				receipt, found, err = submitter.ReconcileAssessmentPublication(t.Context(), req)
+				require.False(t, found, "old workers must not complete a receipt without its requested inline metadata")
+			}
+			require.ErrorContains(t, err, "retry later", "preserve the transient provider error for the worker to retry")
+			require.NotErrorIs(t, err, ErrReviewPublicationNotAttempted, "a verified review may already exist on GitHub")
+			require.Equal(t, SubmitReviewResult{}, receipt, "old workers must retry from the exact persisted request")
+			require.Equal(t, 1, commentsReads, "the failure comes from the inline lookup")
+			wantWrites := 0
+			if tt.fresh {
+				wantWrites = 1
+			}
+			require.Equal(t, wantWrites, writes, "only the fresh attempt may create a review")
 		})
 	}
 }
