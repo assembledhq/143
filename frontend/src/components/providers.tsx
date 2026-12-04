@@ -8,6 +8,8 @@ import { ConnectivityNotice } from "@/components/connectivity-notice";
 import { ThemeProvider } from "@/components/theme-provider";
 import { DocumentTitle } from "@/components/document-title";
 import { ACTIVE_ORG_CHANGED_EVENT, getActiveOrgId } from "@/lib/active-org";
+import { queryKeys } from "@/lib/query-keys";
+import { RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, type ReturnedWorkspaceSettingsSavedDetail } from "@/lib/settings-autosave";
 
 export const DEFAULT_QUERY_STALE_TIME_MS = 30_000;
 export const DEFAULT_QUERY_GC_TIME_MS = 10 * 60_000;
@@ -86,6 +88,22 @@ export function Providers({ children }: { children: React.ReactNode }) {
     window.addEventListener(ACTIVE_ORG_CHANGED_EVENT, handler);
     return () => window.removeEventListener(ACTIVE_ORG_CHANGED_EVENT, handler);
   }, []);
+
+  useEffect(() => {
+    const clientOrganization = getActiveOrgId();
+    const onEarlierVisitSaved = (event: Event) => {
+      const { organizationId, originatingClient } = (event as CustomEvent<ReturnedWorkspaceSettingsSavedDetail>).detail;
+      if (queryClient === originatingClient || organizationId !== clientOrganization || organizationId !== getActiveOrgId()) return;
+
+      const settings = { queryKey: queryKeys.settings.all, exact: true };
+      // An initial fetch may have started before the previous visit committed.
+      void queryClient.cancelQueries(settings).then(() => {
+        if (getActiveOrgId() === organizationId) return queryClient.invalidateQueries(settings);
+      });
+    };
+    window.addEventListener(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, onEarlierVisitSaved);
+    return () => window.removeEventListener(RETURNED_WORKSPACE_SETTINGS_SAVED_EVENT, onEarlierVisitSaved);
+  }, [queryClient]);
 
   useEffect(() => {
     // ── P-80 Shooting Star easter egg ──────────────────────────────────────────

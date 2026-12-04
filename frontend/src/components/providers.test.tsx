@@ -1,8 +1,15 @@
 import { renderWithProviders, screen, waitFor } from "@/test/test-utils";
-import { act, render } from "@testing-library/react";
-import { QueryClient, useQueryClient } from "@tanstack/react-query";
+import { act, fireEvent, render } from "@testing-library/react";
+import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ACTIVE_ORG_CHANGED_EVENT } from "@/lib/active-org";
+import { useSyncExternalStore } from "react";
+import { http, HttpResponse } from "msw";
+import { Button } from "@/components/ui/button";
+import { useOrgSettingsAutosave } from "@/hooks/use-org-settings-autosave";
+import { api } from "@/lib/api";
+import { queryKeys } from "@/lib/query-keys";
+import { server } from "@/test/mocks/server";
+import { ACTIVE_ORG_CHANGED_EVENT, getActiveOrgId, setActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { Providers, shouldRetryQuery } from "./providers";
 
 function QueryDefaultsProbe() {
@@ -94,6 +101,78 @@ describe("Providers", () => {
     // The discarded client is cleared immediately rather than left pinned alive
     // by its gcTime timers, so org-A data can't linger after the switch.
     expect(first.getQueryData(["sessions"])).toBeUndefined();
+  });
+
+  it.each(["org-a", "org-b"])("refreshes a finished save only for its active workspace (%s)", async (activeOrg) => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const reads: string[] = [];
+    let patchStarted = false;
+    let nameA = "Original A";
+    server.use(
+      http.get("/api/v1/settings", ({ request }) => {
+        const org = request.headers.get("X-Active-Org-ID")!;
+        reads.push(org);
+        return HttpResponse.json({ data: { id: org, name: org === "org-a" ? nameA : "Original B", settings: {} } });
+      }),
+      http.patch("/api/v1/settings", async ({ request }) => {
+        const org = request.headers.get("X-Active-Org-ID");
+        const { name } = await request.json() as { name: string };
+        patchStarted = true;
+        await pending;
+        nameA = name;
+        return HttpResponse.json({ data: { id: org, name, settings: {} } });
+      }),
+    );
+
+    function SettingsProbe() {
+      const { save } = useOrgSettingsAutosave();
+      const settings = useQuery({ queryKey: queryKeys.settings.all, queryFn: api.settings.get });
+      return (
+        <>
+          <output aria-label="workspace name">{settings.data?.data.name}</output>
+          <Button onClick={() => save({ name: "Saved A" })}>Rename workspace</Button>
+        </>
+      );
+    }
+
+    function SettingsVisit() {
+      const org = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, getActiveOrgId);
+      // The real workspace switch navigates away from settings. Remount the
+      // probe to represent opening the settings page in each visit.
+      return <SettingsProbe key={org} />;
+    }
+
+    const clients: QueryClient[] = [];
+    setActiveOrgId("org-a");
+    try {
+      render(
+        <Providers>
+          <ClientProbe onClient={(client) => clients.push(client)} />
+          <SettingsVisit />
+        </Providers>,
+      );
+      const display = () => screen.getByLabelText("workspace name");
+      await waitFor(() => expect(display()).toHaveTextContent("Original A"));
+      const initialClient = clients.at(-1)!;
+      fireEvent.click(screen.getByRole("button", { name: "Rename workspace" }));
+      await waitFor(() => expect(patchStarted).toBe(true));
+      act(() => setActiveOrgId("org-b"));
+      await waitFor(() => expect(display()).toHaveTextContent("Original B"));
+      if (activeOrg === "org-a") {
+        act(() => setActiveOrgId("org-a"));
+        await waitFor(() => expect(display()).toHaveTextContent("Original A"));
+      }
+      expect(clients.at(-1)).not.toBe(initialClient);
+
+      await act(async () => release());
+      await waitFor(() => expect(initialClient.getQueryData(queryKeys.settings.all)).toMatchObject({ data: { name: "Saved A" } }));
+      await waitFor(() => expect(display()).toHaveTextContent(activeOrg === "org-a" ? "Saved A" : "Original B"));
+      expect(reads).toEqual(activeOrg === "org-a" ? ["org-a", "org-b", "org-a", "org-a"] : ["org-a", "org-b"]);
+    } finally {
+      release();
+      for (const client of new Set(clients)) client.clear();
+    }
   });
 
   it("keeps the warm cache on first-load adoption (null → org) instead of refetching", () => {
