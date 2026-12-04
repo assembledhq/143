@@ -8517,6 +8517,64 @@ func TestSessionHandler_PushChangesToPR_AuthInterceptBindsSplitChangeset(t *test
 	require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
 }
 
+func TestSessionHandler_PushChangesToPR_RejectsTargetWithoutBranch(t *testing.T) {
+	t.Parallel()
+
+	worktreePath := "/workspace/changeset-2"
+	tests := []struct {
+		name         string
+		status       models.ChangesetStatus
+		worktreePath *string
+	}{
+		{name: "source changeset a split acceptance abandoned", status: models.ChangesetStatusAbandoned},
+		{name: "split that was never materialized", status: models.ChangesetStatusPlanned},
+		{name: "abandoned split that still has a worktree", status: models.ChangesetStatusAbandoned, worktreePath: &worktreePath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "pgxmock pool should be created")
+			defer mock.Close()
+
+			now := time.Now().UTC()
+			orgID, sessionID, issueID, userID, changesetID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			workingBranch := "143/changeset-2"
+			handler := newSessionHandler(t, mock)
+			handler.SetChangesetStore(db.NewSessionChangesetStore(mock))
+
+			mock.ExpectQuery("SELECT .+ FROM sessions").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnRows(pushSessionRow(sessionID, issueID, orgID, now, pushSessionRowOpts{triggeredByUserID: &userID}))
+			mock.ExpectQuery("SELECT .*FROM session_changesets").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(sessionChangesetColumns).AddRow(
+					changesetID, orgID, sessionID, false, 0, "Original", "", tt.status,
+					"main", "main", &workingBranch, nil, nil, nil, nil, tt.worktreePath, nil, nil,
+					nil, nil, false, models.PRCreationStateSucceeded, nil, now, now,
+				))
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessionID.String()+"/pr/push?changeset_id="+changesetID.String(), nil)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", sessionID.String())
+			ctx := context.WithValue(req.Context(), chi.RouteCtxKey, rctx)
+			ctx = middleware.WithOrgID(ctx, orgID)
+			ctx = middleware.WithUser(ctx, &models.User{ID: userID, OrgID: orgID})
+			req = req.WithContext(ctx)
+			w := httptest.NewRecorder()
+
+			handler.PushChangesToPR(w, req)
+
+			require.Equal(t, http.StatusConflict, w.Code, "a target without its own branch should be rejected: %s", w.Body.String())
+			var resp models.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "response should decode")
+			require.Equal(t, "CHANGESET_NOT_PUSHABLE", resp.Error.Code, "the push should not fall through to the current primary's pull request")
+			require.NoError(t, mock.ExpectationsWereMet(), "the push should stop before loading a pull request or enqueueing a job")
+		})
+	}
+}
+
 func TestSessionHandler_CreatePR_InvalidAuthorMode(t *testing.T) {
 	t.Parallel()
 

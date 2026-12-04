@@ -849,6 +849,52 @@ describe('SessionDetailPage PR creation', () => {
     expect(await screen.findByRole('button', { name: 'Push changes' })).toBeInTheDocument();
   });
 
+  it('hides Push changes on the source pull request a split acceptance abandoned', async () => {
+    const now = '2026-07-15T12:00:00Z';
+    const abandonedID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const promotedID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const detail: SessionDetail = {
+      ...mockSessions[0],
+      status: 'completed',
+      diff: '--- a/file.ts\n+++ b/file.ts\n@@ -1 +1 @@\n-old\n+new',
+      diff_stats: { added: 1, removed: 1, files_changed: 1 },
+      snapshot_key: 'snap-abc',
+      pr_creation_state: 'succeeded',
+      has_unpushed_changes: true,
+      pr_push_state: 'idle',
+      threads: [],
+      changesets: [
+        {
+          id: abandonedID, is_primary: false, order_index: 0,
+          title: 'Original', summary: '', status: 'abandoned',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/original',
+          created_at: now, updated_at: now,
+        },
+        {
+          id: promotedID, is_primary: true, order_index: 1,
+          title: 'Foundation', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/foundation',
+          worktree_path: '/workspace/foundation', has_unpushed_changes: false, created_at: now, updated_at: now,
+        },
+      ],
+    };
+
+    server.use(
+      http.get('/api/v1/sessions/:id', () => HttpResponse.json({ data: detail } satisfies SingleResponse<SessionDetail>)),
+      http.get('/api/v1/sessions/:id/pr', ({ request }) => {
+        const changesetID = new URL(request.url).searchParams.get('changeset_id') ?? promotedID;
+        return HttpResponse.json({ data: { ...mockPR, id: `pr-${changesetID}`, changeset_id: changesetID, status: 'open' } });
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id={detail.id} />, { searchParams: { changeset: abandonedID } });
+
+    // The PR actions bar, where Push changes would appear, has rendered for the
+    // abandoned row's pull request.
+    expect(await screen.findByRole('button', { name: /Merge when ready/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Push changes' })).not.toBeInTheDocument();
+  });
+
   it('hides Push changes when the PR already matches the latest session head', async () => {
     const sessionWithoutUnpushedChanges: Session = {
       ...mockSessions[0],

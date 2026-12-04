@@ -5349,9 +5349,13 @@ export function SessionDetailContent({ id }: { id: string }) {
 
   // A split pull request pushes from its own worktree, so its unpushed state
   // and push source live on the changeset; the primary's live on the session.
-  const selectedHasUnpushedChanges = selectedChangeset?.worktree_path
+  // The source a split acceptance abandoned, or a split never materialized,
+  // has neither and nothing to push.
+  const selectedCanPush = !selectedChangeset ||
+    (selectedChangeset.status !== "abandoned" && (selectedChangeset.is_primary || !!selectedChangeset.worktree_path));
+  const selectedHasUnpushedChanges = selectedCanPush && (selectedChangeset?.worktree_path
     ? !!selectedChangeset.has_unpushed_changes
-    : !!session?.has_unpushed_changes;
+    : !!session?.has_unpushed_changes);
   const selectedHasPushSource = selectedChangeset?.worktree_path ? true : hasSnapshot;
 
   useEffect(() => {

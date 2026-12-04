@@ -3593,6 +3593,14 @@ func (h *SessionHandler) PushChangesToPR(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusConflict, "RESTACK_CONFIRMATION_REQUIRED", "review and confirm the restack delta before pushing this pull request")
 		return
 	}
+	// Only the primary pushes from the session workspace; any other target
+	// pushes from its own worktree. The source a split acceptance abandoned,
+	// or a split never materialized, has none, and dispatching it without its
+	// ID would push to the current primary's pull request instead.
+	if targetChangeset.Status == models.ChangesetStatusAbandoned || (!targetChangeset.IsPrimary && targetChangeset.WorktreePath == nil) {
+		writeError(w, r, http.StatusConflict, "CHANGESET_NOT_PUSHABLE", "this pull request has no branch to push from; select an active pull request")
+		return
+	}
 
 	if targetChangeset.IsPrimary && session.PRPushState == models.PRPushStateFailed &&
 		session.PRPushErrorCode == models.PRPushErrorCodeBranchDiverged {
