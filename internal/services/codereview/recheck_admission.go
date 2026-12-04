@@ -595,7 +595,7 @@ func (s *Service) admitCapturedAssessment(ctx context.Context, req ScheduleReque
 			return errRecheckAdmissionChanged
 		}
 		if s.sandboxAdmission {
-			available, err := db.CodeReviewSandboxAvailable(ctx, tx, req.OrgID, currentBaseline.SessionID)
+			available, err := s.reviewAdmissionAvailable(ctx, tx, req.OrgID, currentBaseline.SessionID)
 			if err != nil {
 				return err
 			}

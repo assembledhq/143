@@ -115,6 +115,8 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 	}{
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
+		{"codex credential budget reflects roster, pool and in-flight reviews", testCodexCredentialBudget},
+		{"codex credential budget paces a review burst", testSchedulingCodexBudgetBurst},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
 		{"capture clock migration preserves legacy timing", testRecheckCaptureClockMigration},
 		{"pending recheck waits behind active review", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {

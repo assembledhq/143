@@ -1941,6 +1941,7 @@ func buildServices(
 	codeReviewLifecycle.SetReviewStatusCommentJobs(jobStore)
 	codeReviewLifecycle.SetScheduling(db.NewCodeReviewScheduleStore(pool), prService)
 	codeReviewLifecycle.SetSandboxAdmission()
+	codeReviewLifecycle.SetCodexCredentialBudget(cfg.CodeReviewCodexReviewsPerCredential)
 	codeReviewLifecycle.SetSchedulingStreams(cache.NewCodeReviewStreams(redisClient, logger))
 	codeReviewLifecycle.SetThreadCanceller(threadSvc)
 	codeReviewVisualEvidence := codereviewsvc.NewVisualEvidenceService(
