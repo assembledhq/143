@@ -10942,6 +10942,20 @@
       ]
     },
     {
+      "id": "internal/worker/code_review_assessment.go:finishRetiredFullReview",
+      "source_sha256": "1654c6ca3c437619a2417a576028b75c5937f1b1ccc213ca0f2b493c276c72ac",
+      "operation": "Finish local cleanup after an ineligible full review retires",
+      "owner": "Full review worker",
+      "predicate": "Reach this helper only after durable retirement of the exact tenant and session, either in the current attempt or on replay.",
+      "lock": "The cancellation and session reconciler use their own scoped writes. No publication send or new review is permitted by this helper.",
+      "stale_result": "Retry cancellation of the retired review threads, reconcile the parent session, and deduplicate the terminal status-comment job.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Retain exact session ownership and best-effort terminal status projection when converting parent lifecycle effects.",
+      "evidence": [
+        "TestLegacyRetirementRetryFinishesCleanupPostgres"
+      ]
+    },
+    {
       "id": "internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment",
       "source_sha256": "3a49e5e7f042ec235e62a3ac2beb286525b9a76c677418e11c1f2d7cb3562790",
       "operation": "atomic repair of staged full-assessment completion and scheduler settlement",
@@ -10986,7 +11000,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:retireIneligibleFullReview",
-      "source_sha256": "ee25edf8ce4aa640b429278654e136108e273ff59f06e13803729ba647d30706",
+      "source_sha256": "131530c670b301fb454755d912876c22de23cfa84a6a65eaef6bb4c02d798256",
       "operation": "Retire the session of an ineligible full review",
       "owner": "Full review worker",
       "predicate": "Require durable settlement of the admitted review before reconciling its threads and parent session.",
@@ -11516,7 +11530,7 @@
     },
     {
       "id": "internal/worker/code_review_legacy_publication.go:resumeLegacyCodeReviewPublication",
-      "source_sha256": "200d4caf4b1e327c0a3f428cde7674724be8c226d039fc05657986ebed3bb8f1",
+      "source_sha256": "4bffe1ee221a89c48a9258a5963e12fcad7d70c9fd5d50c518ffb8baec1a54e8",
       "operation": "Recover a staged legacy GitHub review publication",
       "owner": "Leased run_code_review controller",
       "predicate": "Require the original staged output key, head, session, captured policy and matching current metadata. Use the saved provider request and completion evidence. A missing receipt goes through current eligibility before any new send.",

@@ -515,3 +515,41 @@ func TestCodeReviewPolicyPostgresNestedWritePreservesLockTimeout(t *testing.T) {
 	require.NoError(t, admission.QueryRow(ctx, "SHOW lock_timeout").Scan(&timeout), "inspect the outer lock timeout after releasing the savepoint")
 	require.Equal(t, "15s", timeout, "the policy writer budget must not shorten later admission lock waits")
 }
+
+func TestRepositoryPolicyPostgresInheritedContinuationEncoding(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, stored string
+		want         *models.CodeReviewContinuationPolicy
+	}{
+		{name: "legacy empty object is omitted", stored: `{}`},
+		{name: "explicitly disabled remains encoded", stored: `{"enabled":false}`, want: &models.CodeReviewContinuationPolicy{}},
+		{name: "enabled remains encoded", stored: `{"enabled":true}`, want: &models.CodeReviewContinuationPolicy{Enabled: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pool, ctx := newRepositoryPolicyPostgres(t)
+			_, err := pool.Exec(ctx, repositoryPolicyMigration(t, "up"))
+			require.NoError(t, err, "apply repository policy schema")
+			org, repo := uuid.New(), uuid.New()
+			_, err = pool.Exec(ctx, "INSERT INTO organizations VALUES ($1)", org)
+			require.NoError(t, err, "create a tenant")
+			_, err = pool.Exec(ctx, "INSERT INTO repositories VALUES ($1,$2)", repo, org)
+			require.NoError(t, err, "create a fully inherited repository")
+			store := NewCodeReviewStore(pool)
+			_, err = store.EnsureRepositoryReviewPolicy(ctx, org, repo)
+			require.NoError(t, err, "materialize the initial policy")
+			_, err = pool.Exec(ctx, "UPDATE code_review_policies SET continuation_policy=$2::jsonb WHERE org_id=$1 AND repository_id IS NULL", org, tt.stored)
+			require.NoError(t, err, "seed the exact stored continuation value")
+			parent, err := store.ResolvePolicy(ctx, org)
+			require.NoError(t, err, "resolve the legacy organization reader record")
+			inherited, err := store.ResolveRepositoryReviewPolicy(ctx, org, repo)
+			require.NoError(t, err, "resolve the effective policy for the inherited repository")
+			require.Equal(t, parent.Policy.ID, inherited.Policy.ID, "both resolvers should identify the same policy revision")
+			require.Equal(t, tt.want, parent.Policy.ContinuationPolicy, "the legacy reader defines the expected record encoding")
+			require.Equal(t, tt.want, inherited.Policy.ContinuationPolicy, "the repository resolver must preserve the same omission and explicit values")
+			require.Equal(t, parent.Config.ContinuationPolicy.Effective(), inherited.Config.ContinuationPolicy.Effective(), "record encoding must not change effective continuation")
+		})
+	}
+}

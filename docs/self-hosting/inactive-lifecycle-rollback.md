@@ -230,53 +230,84 @@ markers, and receipts during the transition.
 
 Migration 399 retries its table locks together for up to 30 seconds in either
 direction. Between attempts it releases every partial lock so existing reviews
-and repository deletions can finish. If contention exhausts that window,
-inspect the migration error and ledger before retrying. The recovery procedure
-below applies only to the two named downgrade refusals.
+and repository deletions can finish.
 
-#### Recovering after migration 399 refuses a downgrade
+#### Recovering a dirty ledger after a migration 399 refusal
 
-If `migrate down` starts at clean version 399 and reports `repository code review
-revisions are durable` or `verified historical code review approvals are durable`,
-the guard aborts before changing the schema, policy history or approval evidence.
-The runner has already committed the target version, 398, as dirty.
-The next `migrate up` stops at preflight with `dirty migration ledger`.
+Use this procedure after migration 399 exhausts its lock attempts
+(`lock_not_available`, SQLSTATE `55P03`), or after down reports
+`repository code review revisions are durable` or
+`verified historical code review approvals are durable`. The migration
+transaction rolls back, and the migration runner leaves its attempted target
+marked dirty. Address lock contention before retrying an upgrade.
 
-1. Pause migration jobs. In a read-only `psql` session on the affected database,
-   inspect the ledger, retained history and table definition.
+1. Pause migration and deployment jobs and wait for the failed migrator to exit.
+   Confirm the failed command and initial clean schema version in the migration
+   logs. Inspect the ledger and both table definitions in a read-only `psql` session.
 
    ```sql
    SELECT version, dirty FROM public.schema_migrations;
-   SELECT EXISTS (SELECT 1 FROM public.code_review_policies
-                  WHERE repository_overrides IS NOT NULL) AS has_modern_history;
-   SELECT EXISTS (SELECT 1 FROM public.code_review_session_metadata
-                  WHERE provider_approval_verified) AS has_recovered_approval;
    \d+ public.code_review_policies
    \d+ public.code_review_session_metadata
    ```
 
-2. Expect exactly one ledger row, `398 | t`, and a true result for the check that
-   corresponds to the refusal. Compare both table definitions with
-   [migration 399](../../migrations/000399_repository_code_review_policy.up.sql).
-   Verify the three added policy columns, four validated policy constraints and
-   two valid indexes. Confirm the old `chk_code_review_policies_active_org_scope`
-   constraint is absent. On the metadata table, verify the approval evidence
-   column, its false default and the `chk_code_review_metadata_verified_provider_approval`
-   constraint. Migration 399 adds it as `NOT VALID` because all existing rows
-   receive the false default. PostgreSQL enforces it on new writes. Any other
-   error, ledger state or schema requires separate investigation.
+2. Expect exactly one dirty ledger row and confirm which schema remains
+   physically installed. Compare the definitions with
+   [migration 399](../../migrations/000399_repository_code_review_policy.up.sql)
+   and its [down migration](../../migrations/000399_repository_code_review_policy.down.sql).
+
+   - **Up exhausted its lock attempts.** Expect dirty version 399 and physical
+     schema 398. The prior `chk_code_review_policies_active_org_scope` constraint
+     must be present. Every column, index and constraint introduced by 399 must
+     be absent on both tables.
+   - **Down exhausted its lock attempts or refused to drop durable history.**
+     Expect dirty version 398 and physical schema 399. Verify the three added
+     policy columns, four validated policy constraints, and two valid indexes.
+     Confirm `chk_code_review_policies_active_org_scope` is absent. On the
+     metadata table, confirm `provider_approval_verified`, its false default,
+     and the `chk_code_review_metadata_verified_provider_approval` check.
+     Migration 399 adds this check as `NOT VALID` because all existing rows
+     already satisfy it. PostgreSQL enforces it on new writes.
+
+     For a durable-history refusal, also confirm that the matching check below
+     returns true. Retain the compatible runtime and the expanded schema.
+
+     ```sql
+     SELECT EXISTS (SELECT 1 FROM public.code_review_policies
+                    WHERE repository_overrides IS NOT NULL) AS has_modern_history;
+     SELECT EXISTS (SELECT 1 FROM public.code_review_session_metadata
+                    WHERE provider_approval_verified) AS has_recovered_approval;
+     ```
+
+   Investigate any other error, ledger state, or table definition before
+   changing the ledger.
 
 3. Once these checks match, use a migration maintenance connection to restore
-   the ledger to the schema actually present. Run the update in a transaction.
+   the ledger to the schema actually present. Begin a transaction and lock the
+   ledger table.
 
    ```sql
    BEGIN;
    LOCK TABLE public.schema_migrations IN EXCLUSIVE MODE;
+   ```
+
+   For confirmed physical schema 398 after a failed upgrade, run:
+
+   ```sql
+   UPDATE public.schema_migrations SET version = 398, dirty = false
+   WHERE version = 399 AND dirty RETURNING version, dirty;
+   ```
+
+   For confirmed physical schema 399 after a failed downgrade, run:
+
+   ```sql
    UPDATE public.schema_migrations SET version = 399, dirty = false
    WHERE version = 398 AND dirty RETURNING version, dirty;
    ```
 
-   If it returns exactly one row, `399 | f`, run `COMMIT;`. Otherwise run
-   `ROLLBACK;` and investigate. Run `migrate up` from the schema-399-compatible
-   release, then verify the ledger is `399 | f` and the retained history or
-   approval evidence still exists before resuming migration jobs.
+   Commit only if the update returns exactly one row with the verified physical
+   version and `dirty = false`. Otherwise run `ROLLBACK` and investigate.
+   Read back the clean ledger before resuming migration jobs. For a failed
+   upgrade, retry `migrate up` when contention clears. For a failed downgrade,
+   keep a release compatible with schema 399 running and confirm that any
+   retained history or approval evidence is still present.
