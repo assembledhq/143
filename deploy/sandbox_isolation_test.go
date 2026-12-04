@@ -1548,18 +1548,30 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, strings.Index(script, `touch "$PROBE_DEFERRED_MARKER"`), probeIdx, "deferring leaves a marker")
 	require.Less(t, strings.Index(script, `rm -f "$PROBE_DEFERRED_MARKER"`), capabilityIdx, "a probe that ran clears the marker before publishing the capability")
 
-	// After support services are recreated, deploy.sh runs the egress gate
-	// before the worker rollout.
+	// Maintenance deploys replace the proxy only after the blocking drain
+	// (so the restart can't cut proxied streams of running sessions, nor
+	// happen at all when the session guard refuses the deploy), then run the
+	// gate, and only then start the new worker.
 	deploy, err := os.ReadFile("scripts/deploy.sh")
 	require.NoError(t, err)
 	d := string(deploy)
-	recreate := strings.Index(d, "      recreate_worker_other_services\n")
-	gate := strings.Index(d, `DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh; then`)
+	require.Contains(t, d, `filtered="$(compose_services_except "$HEALTH_SERVICE sandbox-egress-proxy")"`, "support-service recreation leaves the proxy alone")
+	fn := d[strings.Index(d, "  recreate_sandbox_egress_proxy() {"):strings.Index(d, "  deploy_worker_blue_green() {")]
+	replaceUp := strings.Index(fn, "up -d --force-recreate --no-deps sandbox-egress-proxy || return 1")
+	gate := strings.Index(fn, `DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh`)
+	require.Positive(t, replaceUp)
+	require.Less(t, replaceUp, gate, "the gate runs once the replacement proxy has been started")
+	guard := strings.Index(d, "    run_worker_session_deploy_guardrail\n")
+	bg := d[strings.Index(d, "  deploy_worker_blue_green() {"):]
+	drain := strings.Index(bg, `drain_worker_containers_blocking "$old_containers"`)
+	replace := strings.Index(bg, "      recreate_sandbox_egress_proxy || return 1\n")
+	start := strings.Index(bg, `start_worker_generation "$node_id"`)
+	require.Positive(t, guard)
+	require.Less(t, guard, strings.Index(d, "    deploy_worker_blue_green\n"), "the session guard runs before the rollout")
+	require.Positive(t, drain)
+	require.Less(t, drain, replace, "the proxy is replaced after the blocking drain")
+	require.Less(t, replace, start, "and before the new worker starts")
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
-	require.Positive(t, recreate)
-	require.Positive(t, gate)
-	require.Less(t, recreate, gate, "the gate runs once the replacement proxy has been started")
-	require.Less(t, gate, rolling, "and before the worker rollout")
 	require.Contains(t, d, `scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh"`, "deploy ships the gate")
 	routine := strings.Index(d, "Skipping supporting-service recreation for routine worker deploy")
 	routineGate := strings.Index(d, "if ! DEPLOY_MODE=routine /opt/143/deploy/scripts/sandbox-egress-gate.sh; then")

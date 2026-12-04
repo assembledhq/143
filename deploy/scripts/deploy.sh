@@ -1316,7 +1316,9 @@ run_registry_ssh \
 
   recreate_worker_other_services() {
     local filtered output rc attempt
-    filtered="$(compose_services_except "$HEALTH_SERVICE")"
+    # sandbox-egress-proxy carries running sandboxes' web traffic: it is
+    # replaced after the blocking drain instead (recreate_sandbox_egress_proxy).
+    filtered="$(compose_services_except "$HEALTH_SERVICE sandbox-egress-proxy")"
     # shellcheck disable=SC2086
     if [ -z "$(echo $filtered | tr -d ' ')" ]; then
       return 0
@@ -2472,6 +2474,17 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     echo "All exact old worker containers are positively stopped."
   }
 
+  # recreate_sandbox_egress_proxy replaces the proxy, then waits for it on
+  # both bridges and, on a static-egress worker, re-probes static egress
+  # through it. Maintenance deploys call it after the blocking drain, so the
+  # restart can't cut a proxied download or model response, and before the
+  # new worker starts, so no sandbox is created while it's down.
+  recreate_sandbox_egress_proxy() {
+    echo "Replacing sandbox-egress-proxy after the drain..."
+    docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh
+  }
+
   deploy_worker_blue_green() {
     local old_containers base_node_id worker_private_ip generation node_id host_port base_url project new_cid deploy_id preflight_node_id deploy_mode
 
@@ -2501,6 +2514,7 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       else
         echo "No existing worker containers found; maintenance deploy will start a fresh generation."
       fi
+      recreate_sandbox_egress_proxy || return 1
     else
       load_worker_endpoint_check_env
       worker_host_capacity_preflight
@@ -2944,13 +2958,9 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       fi
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
+      # Everything but sandbox-egress-proxy, which deploy_worker_blue_green
+      # replaces once the blocking drain has finished.
       recreate_worker_other_services
-      # sandbox-egress-proxy was just recreated: wait for it on both bridges
-      # and, on a static-egress worker, re-probe static egress through it
-      # before the new worker starts.
-      if ! DEPLOY_MODE="${DEPLOY_MODE:-maintenance}" /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
-        exit 1
-      fi
     fi
   fi
 
