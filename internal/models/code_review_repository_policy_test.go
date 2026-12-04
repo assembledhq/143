@@ -120,6 +120,7 @@ func TestRepositoryPolicyRejectsNULBeforePersistence(t *testing.T) {
 		{name: "plain prompt", field: "review_instructions", value: `"contains\u0000NUL"`},
 		{name: "list entry", field: "risk_policy.allowed_path_patterns", value: `["safe","bad\u0000value"]`},
 		{name: "nested requirement prompt", field: "description_policy.requirements", value: `[{"key":"test","title":"Test","prompt":"Includes\u0000NUL","evidence_kind":"general"}]`},
+		{name: "overwritten nested model", field: "agent_roster.orchestrator_choice", value: `{"agent_type":"claude_code","model":"invalid\u0000value","model":null}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,6 +131,15 @@ func TestRepositoryPolicyRejectsNULBeforePersistence(t *testing.T) {
 			require.Equal(t, tt.field, validation.Field, "validation should name the setting containing an invalid NUL")
 		})
 	}
+}
+
+func TestRepositoryPolicyAllowsLiteralNULNotation(t *testing.T) {
+	t.Parallel()
+	config, err := ComposeCodeReviewRepositoryPolicy(DefaultCodeReviewPolicyConfig(), map[string]json.RawMessage{
+		"review_instructions": json.RawMessage(`"Look for literal \\u0000 notation"`),
+	})
+	require.NoError(t, err, "the text of a JSON escape is not a NUL character")
+	require.Equal(t, `Look for literal \u0000 notation`, config.ReviewInstructions, "preserve the literal notation")
 }
 
 func TestCodeReviewRepositoryAgentReasoningDefaults(t *testing.T) {
