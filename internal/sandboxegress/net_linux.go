@@ -22,7 +22,11 @@ import (
 type HostDialer struct {
 	StaticMark      int    // fwmark that routes through the tunnel table
 	StaticInterface string // tunnel interface, e.g. wg-egress
-	Timeout         time.Duration
+	// StaticConfig, when set, supplies the mark and interface at dial time
+	// (the values install-static-egress-worker.sh recorded), overriding the
+	// two fields above.
+	StaticConfig func() (mark int, iface string)
+	Timeout      time.Duration
 }
 
 // DialUpstream implements Dialer.
@@ -33,16 +37,20 @@ func (d HostDialer) DialUpstream(ctx context.Context, addr netip.AddrPort, stati
 	}
 	dialer := net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	if static {
-		if d.StaticInterface == "" || d.StaticMark == 0 {
+		mark, iface := d.StaticMark, d.StaticInterface
+		if d.StaticConfig != nil {
+			mark, iface = d.StaticConfig()
+		}
+		if iface == "" || mark == 0 {
 			return nil, fmt.Errorf("static egress is not configured on this host")
 		}
 		dialer.Control = func(_, _ string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
-				if sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, d.StaticMark); sockErr != nil {
+				if sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, mark); sockErr != nil {
 					return
 				}
-				sockErr = unix.BindToDevice(int(fd), d.StaticInterface)
+				sockErr = unix.BindToDevice(int(fd), iface)
 			})
 			if err != nil {
 				return err

@@ -98,28 +98,46 @@ ip link show "$WG_INTERFACE" >/dev/null
 ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null
 ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null
 
-# With sandbox egress enforced (VIR-259), the probe's HTTPS request is
-# redirected to sandbox-egress-proxy, which sends it out through the tunnel,
-# so the probe also proves the proxy's static-egress path. If the proxy isn't
-# running yet (it is a support service that maintenance deploys recreate
-# after this script runs), the probe can't succeed. Skip it then rather than
-# fail host reconciliation, which would stop the deploy that starts the
-# proxy. The marker below tells deploy.sh to re-run host reconciliation once
+# sandbox-egress-proxy (VIR-259) dials static-egress upstreams with this
+# interface and mark; tell it the values this install used.
+install -d -m 755 /etc/143/sandbox-egress
+cat > /etc/143/sandbox-egress/static-egress.env.tmp <<STATIC
+STATIC_EGRESS_WG_INTERFACE=${WG_INTERFACE}
+STATIC_EGRESS_FWMARK=${FWMARK}
+STATIC
+chmod 644 /etc/143/sandbox-egress/static-egress.env.tmp
+mv -f /etc/143/sandbox-egress/static-egress.env.tmp /etc/143/sandbox-egress/static-egress.env
+
+# With sandbox egress in log or enforce mode, sandbox HTTPS goes through
+# sandbox-egress-proxy, which sends static-egress traffic out through the
+# tunnel. The probe then connects to the proxy explicitly, so it proves the
+# path sandboxes actually use whether or not the redirect is installed yet.
+# If the proxy isn't running yet (it is a support service that maintenance
+# deploys recreate after this script runs), the probe can't succeed. Skip it
+# then rather than fail host reconciliation, which would stop the deploy
+# that starts the proxy. The marker below tells deploy.sh to re-run host reconciliation once
 # the support services (the proxy) are up and before the new worker starts,
 # so the probe still gates the deploy and publishes the capability. Until
 # then a missing capability keeps static-egress sandboxes off this worker.
 PROBE_DEFERRED_MARKER="${STATIC_EGRESS_PROBE_DEFERRED_MARKER:-/run/143/static-egress-probe-deferred}"
 EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
-egress_proxy_down_in_enforce() {
-  local mode gateway
+EGRESS_GATEWAY="${STATIC_EGRESS_SUBNET%.*/*}.1"
+egress_mode() {
+  local mode
   mode="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null || true)"
-  [ "$mode" = enforce ] || return 1
-  gateway="${STATIC_EGRESS_SUBNET%.*/*}.1"
-  ! ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE "(${gateway//./\\.}|0\.0\.0\.0|\*):3130"
+  case "$mode" in
+    off|log|enforce) echo "$mode" ;;
+    *) echo log ;; # same default as sandbox-firewall.sh
+  esac
 }
+egress_proxy_listening() {
+  ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE "(${EGRESS_GATEWAY//./\\.}|0\.0\.0\.0|\*):3130"
+}
+PROBE_VIA_PROXY=false
+[ "$(egress_mode)" != off ] && PROBE_VIA_PROXY=true
 PROBE_DEFERRED=false
-if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && egress_proxy_down_in_enforce; then
-  echo "WARNING: sandbox egress is enforced but sandbox-egress-proxy isn't listening yet; deferring the static egress probe until the proxy starts." >&2
+if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_VIA_PROXY" = true ] && ! egress_proxy_listening; then
+  echo "WARNING: sandbox egress goes through sandbox-egress-proxy, which isn't listening yet; deferring the static egress probe until the proxy starts." >&2
   PROBE_DEFERRED=true
   mkdir -p "$(dirname "$PROBE_DEFERRED_MARKER")"
   touch "$PROBE_DEFERRED_MARKER"
@@ -140,14 +158,21 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_DEFERRED" !=
       exit 1
     fi
   fi
+  # Through the proxy when sandbox egress uses it (connect straight to its
+  # TLS listener on this bridge's gateway), otherwise the direct route.
+  probe_connect_to=""
+  if [ "$PROBE_VIA_PROXY" = true ]; then
+    probe_connect_to="${EGRESS_GATEWAY}:3130"
+  fi
   if ! observed_ip="$(docker run --rm --network "$STATIC_EGRESS_NETWORK" \
     --name "143-static-egress-probe-$$" \
     --dns "$STATIC_EGRESS_DNS_IP" \
     --pull never \
     --cap-drop ALL \
     --security-opt no-new-privileges \
+    -e PROBE_CONNECT_TO="$probe_connect_to" \
     "$PROBE_IMAGE" \
-    /bin/sh -c 'url="$2"; host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"; getent hosts "$host" >/dev/null; curl -fsS --max-time "$1" "$2" | tr -d "[:space:]"' \
+    /bin/sh -c 'url="$2"; host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"; getent hosts "$host" >/dev/null; curl -fsS --max-time "$1" ${PROBE_CONNECT_TO:+--connect-to "$host:443:$PROBE_CONNECT_TO"} "$2" | tr -d "[:space:]"' \
     sh "$PROBE_TIMEOUT" "$PROBE_URL")"; then
     echo "ERROR: static egress probe container failed on network '$STATIC_EGRESS_NETWORK' using image '$PROBE_IMAGE'." >&2
     echo "       Ensure the probe image is present locally or set STATIC_EGRESS_PROBE_IMAGE." >&2

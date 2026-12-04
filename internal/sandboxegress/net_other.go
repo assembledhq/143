@@ -16,6 +16,7 @@ var errLinuxOnly = errors.New("sandbox egress proxy requires Linux")
 type HostDialer struct {
 	StaticMark      int
 	StaticInterface string
+	StaticConfig    func() (mark int, iface string)
 	Timeout         time.Duration
 }
 

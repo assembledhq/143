@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/assembledhq/143/internal/sandboxegress"
 	"github.com/rs/zerolog"
@@ -48,6 +49,7 @@ func run(logger zerolog.Logger) error {
 	cfg.Dialer = sandboxegress.HostDialer{
 		StaticMark:      cfg.staticMark,
 		StaticInterface: cfg.staticInterface,
+		StaticConfig:    staticEgressConfig(os.Getenv, cfg.staticMark, cfg.staticInterface),
 	}
 	cfg.Resolver = net.DefaultResolver
 	cfg.OriginalDst = sandboxegress.OriginalDst
@@ -208,4 +210,53 @@ func envOr2(getenv func(string) string, key, def string) string {
 		return v
 	}
 	return def
+}
+
+// staticEgressConfig returns the static-egress mark and tunnel interface to
+// dial with. An explicit STATIC_EGRESS_FWMARK / STATIC_EGRESS_WG_INTERFACE in
+// the proxy's environment wins; otherwise the values
+// install-static-egress-worker.sh recorded in SANDBOX_EGRESS_STATIC_FILE
+// (re-read at most every 5s, so a re-install needs no proxy restart); otherwise
+// the defaults.
+func staticEgressConfig(getenv func(string) string, defMark int, defIface string) func() (int, string) {
+	path := envOr2(getenv, "SANDBOX_EGRESS_STATIC_FILE", "/etc/143/sandbox-egress/static-egress.env")
+	envMark := strings.TrimSpace(getenv("STATIC_EGRESS_FWMARK"))
+	envIface := strings.TrimSpace(getenv("STATIC_EGRESS_WG_INTERFACE"))
+	var mu sync.Mutex
+	var checked time.Time
+	mark, iface := defMark, defIface
+	return func() (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(checked) < 5*time.Second {
+			return mark, iface
+		}
+		checked = time.Now()
+		mark, iface = defMark, defIface
+		if data, err := os.ReadFile(path); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+				if !ok {
+					continue
+				}
+				switch key {
+				case "STATIC_EGRESS_FWMARK":
+					if v, err := strconv.ParseInt(strings.TrimSpace(value), 0, 32); err == nil && v > 0 {
+						mark = int(v)
+					}
+				case "STATIC_EGRESS_WG_INTERFACE":
+					if v := strings.TrimSpace(value); v != "" {
+						iface = v
+					}
+				}
+			}
+		}
+		if envMark != "" {
+			mark = defMark
+		}
+		if envIface != "" {
+			iface = defIface
+		}
+		return mark, iface
+	}
 }
