@@ -1,8 +1,9 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { getActiveOrgId, subscribeActiveOrg } from "@/lib/active-org";
 import { captureError } from "@/lib/errors";
 import { AutosaveIndicator } from "@/components/AutosaveIndicator";
 import { useAutosave } from "@/hooks/useAutosave";
@@ -57,10 +58,12 @@ const EMPTY_PROVIDER_STATUS = {
 
 export default function LLMPage() {
   const queryClient = useQueryClient();
+  const organizationId = useSyncExternalStore(subscribeActiveOrg, getActiveOrgId, () => null);
 
   const { data: settings } = useQuery<SingleResponse<Organization>>({
     queryKey: ["settings"],
     queryFn: () => api.settings.get(),
+    enabled: Boolean(organizationId),
   });
   const orgSettings = (settings?.data?.settings ?? {}) as OrgSettings;
 
@@ -286,6 +289,7 @@ export default function LLMPage() {
             project generation.
           </p>
           <DefaultModelCard
+            disabled={!organizationId || settings?.data.id !== organizationId}
             value={llmModel}
             reasoningEffort={reasoningEffort}
             modelGroups={enabledModelGroups}
@@ -303,6 +307,7 @@ export default function LLMPage() {
               })
             }
           />
+          {!organizationId && <p role="status" className="text-xs text-muted-foreground">Selecting workspace before editing the default model.</p>}
         </section>
 
         <section className="space-y-3">

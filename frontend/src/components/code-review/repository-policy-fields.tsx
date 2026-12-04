@@ -30,6 +30,27 @@ export const policyOutcomes = [
   { value: "approve_acceptable", label: "Approve acceptable changes" },
 ];
 
+function requirementApplicability(requirement: Requirement): string {
+  const rule = requirement.applies_when;
+  const paths = rule?.path_patterns ?? [];
+  const files = rule?.min_files_changed ?? 0;
+  const lines = rule?.min_lines_changed ?? 0;
+  const hasRule = rule?.kind || paths.length || files || lines;
+  const kind = hasRule ? rule?.kind : requirement.applicability?.trim().toLowerCase();
+  const fileCount = (count: number) => `${count} file${count === 1 ? "" : "s"}`;
+  const lineCount = (count: number) => `${count} changed line${count === 1 ? "" : "s"}`;
+  const configured = [files > 0 && fileCount(files), lines > 0 && lineCount(lines)].filter(Boolean);
+  const pathMatch = `a path matching ${paths.join(", ")}`;
+  if (kind === "paths" && paths.length) {
+    return [...configured.map((threshold) => `at least ${threshold}`), pathMatch].join(" or ");
+  }
+  if (kind !== "nontrivial") return "All pull requests";
+  // The worker also matches a nontrivial requirement at two files or 31 lines.
+  const thresholds = [fileCount(Math.min(files || 2, 2)), lineCount(Math.min(lines || 31, 31))];
+  const effective = [`At least ${thresholds.join(" or ")}`, ...(paths.length ? [pathMatch] : [])].join(" or ");
+  return files > 2 || lines > 31 ? `${effective}. Configured for ${configured.join(" or ")}.` : effective;
+}
+
 export function PolicyValueSummary({ value }: { value: unknown }) {
   if (typeof value === "boolean") return <span>{value ? "On" : "Off"}</span>;
   if (typeof value === "number") return <span>{value}</span>;
@@ -47,10 +68,9 @@ export function PolicyValueSummary({ value }: { value: unknown }) {
   }
   if ("title" in value && "prompt" in value) {
     const requirement = value as Requirement;
-    const applicability = requirement.applies_when;
     return <div className="space-y-1">
       <p className="font-medium">{requirement.title} · {requirement.required ? "Required" : "Optional"}</p>
-      <p className="text-muted-foreground">{requirement.evidence_kind === "visual" ? "Visual evidence" : "General evidence"} · {applicability?.kind === "paths" ? applicability.path_patterns?.join(", ") : applicability?.kind === "nontrivial" ? `At least ${applicability.min_files_changed ?? 0} files or ${applicability.min_lines_changed ?? 0} lines changed` : "All pull requests"}</p>
+      <p className="text-muted-foreground">{requirement.evidence_kind === "visual" ? "Visual evidence" : "General evidence"} · {requirementApplicability(requirement)}</p>
       <p className="whitespace-pre-wrap break-words">{requirement.prompt}</p>
     </div>;
   }
