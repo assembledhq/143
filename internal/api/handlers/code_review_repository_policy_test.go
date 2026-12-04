@@ -118,7 +118,7 @@ func TestWriteOrganizationPolicyInheritanceConflict(t *testing.T) {
 	rr := httptest.NewRecorder()
 	mapped := writePolicyInheritanceConflict(rr, req, &db.CodeReviewPolicyInheritanceConflict{
 		Repositories: []db.CodeReviewPolicyInheritanceIssue{{RepositoryID: repoID, Field: "automated_approval_policy"}},
-	})
+	}, nil)
 	require.True(t, mapped, "an invalidated inherited setting should use the inheritance conflict contract")
 	require.Equal(t, http.StatusConflict, rr.Code, "inheritance conflict is an optimistic edit conflict")
 	require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_INHERITANCE_CONFLICT","message":"the organization policy would invalidate repository policies","details":{"repositories":[{"repository_id":"`+repoID.String()+`","field":"automated_approval_policy"}]}}}`, rr.Body.String(), "conflict details should show the affected repository and field without the policy text")

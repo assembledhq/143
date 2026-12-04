@@ -99,7 +99,7 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
-		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err) {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
 			return
 		}
 		var validation *models.CodeReviewPolicyValidationError

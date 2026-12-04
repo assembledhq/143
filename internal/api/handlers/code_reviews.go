@@ -1134,7 +1134,7 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 	}
 	result, err := h.policyHistory.Restore(r.Context(), orgID, policyID, user.ID, *req.ExpectedVersion)
 	if err != nil {
-		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err) {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
 			return
 		}
 		var conflict *codereviewsvc.CodeReviewPolicyRestoreConflictError
@@ -1224,7 +1224,7 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	record, err := h.store.SavePolicyPreservingPromptFields(r.Context(), orgID, config, reviewInstructionsSupplied, automatedApprovalPolicySupplied, &user.ID)
 	if err != nil {
-		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err) {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
 			return
 		}
 		var validationErr *models.CodeReviewPolicyValidationError
