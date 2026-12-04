@@ -1240,21 +1240,25 @@ func (o *Orchestrator) RequestSessionStopByID(sessionID uuid.UUID, reason StopRe
 	return o.cancels.RequestStop(sessionID, reason, 30*time.Second)
 }
 
-func (o *Orchestrator) honorPendingCancelRequest(ctx context.Context, orgID, sessionID uuid.UUID, log zerolog.Logger) {
+// honorPendingCancelRequest consumes a durable session cancel request and
+// delivers it to the local cancel registry. It reports whether a request was
+// pending.
+func (o *Orchestrator) honorPendingCancelRequest(ctx context.Context, orgID, sessionID uuid.UUID, log zerolog.Logger) bool {
 	if o.cancels == nil || o.sessions == nil {
-		return
+		return false
 	}
 	pending, err := o.sessions.ConsumeCancelRequest(ctx, orgID, sessionID)
 	if err != nil {
 		log.Warn().Err(err).Msg("failed to consume pending session cancel request")
-		return
+		return false
 	}
 	if !pending {
-		return
+		return false
 	}
 	if !o.cancels.CancelSession(sessionID) {
 		log.Warn().Msg("pending session cancel request found no local cancel registry entry")
 	}
+	return true
 }
 
 type workspaceSnapshotUpdater interface {
@@ -3982,7 +3986,7 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 	// the (possibly retried) result indicates a credential-level failure.
 	// No-ops cleanly for agent types whose auth flows do not pass through
 	// the unified resolver (e.g. Codex subscription via codexauth.Service).
-	runStopRequested := o.fallbackStopRequested(ctx, run.OrgID, primaryThreadID, func() StopReason {
+	runStopRequested := o.fallbackStopRequested(ctx, run.OrgID, run.ID, primaryThreadID, func() StopReason {
 		if o.cancels == nil {
 			return StopReasonNone
 		}
@@ -6187,7 +6191,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	// rate-limit or auth-rejected signals. Same semantics as the entry-turn
 	// path above; see shedOnRunResult.
 	if codeReviewTurn == nil {
-		continueStopRequested := o.fallbackStopRequested(ctx, session.OrgID, threadID, func() StopReason {
+		continueStopRequested := o.fallbackStopRequested(ctx, session.OrgID, session.ID, threadID, func() StopReason {
 			return o.continueStopReason(session, threadID)
 		}, log)
 		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, continueStopRequested, runtimeTracker, log)
@@ -7878,14 +7882,19 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 }
 
 // fallbackStopRequested reports that a turn is being stopped: a stop recorded
-// in the session registry, a tab cancel delivered to the thread's run, or a tab
-// cancel already stored on the thread that this worker's executor heartbeat has
-// not observed yet. A start clears the stored mark, so a set mark belongs to
-// the current turn. A failed read counts as stopping: ending the turn rate
+// in the session registry, a durable session cancel request that has not
+// reached this worker yet (delivered here through the usual cancellation
+// handling), a tab cancel delivered to the thread's run, or a tab cancel
+// already stored on the thread that this worker's executor heartbeat has not
+// observed yet. A start clears the stored tab mark, so a set mark belongs to
+// the current turn. A failed tab read counts as stopping: ending the turn rate
 // limited is safer than replaying a cancelled one.
-func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, log zerolog.Logger) func() bool {
+func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, log zerolog.Logger) func() bool {
 	return func() bool {
 		if sessionStop() != StopReasonNone {
+			return true
+		}
+		if o.honorPendingCancelRequest(ctx, orgID, sessionID, log) {
 			return true
 		}
 		if threadID == nil || *threadID == uuid.Nil {

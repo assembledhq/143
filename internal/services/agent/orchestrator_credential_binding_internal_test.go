@@ -318,21 +318,32 @@ func (s fallbackStopThreadStore) GetByID(context.Context, uuid.UUID, uuid.UUID) 
 	return s.thread, s.err
 }
 
+type fallbackStopSessionStore struct {
+	SessionStore
+	pending bool
+}
+
+func (s fallbackStopSessionStore) ConsumeCancelRequest(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return s.pending, nil
+}
+
 func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 	t.Parallel()
 
 	requested := time.Now()
 	tests := []struct {
-		name         string
-		noThread     bool
-		sessionStop  StopReason
-		registryStop bool
-		thread       models.SessionThread
-		readErr      error
-		want         bool
+		name           string
+		noThread       bool
+		sessionStop    StopReason
+		pendingRequest bool
+		registryStop   bool
+		thread         models.SessionThread
+		readErr        error
+		want           bool
 	}{
 		{name: "running turn without a cancel", thread: models.SessionThread{Status: models.ThreadStatusRunning}},
 		{name: "session stop", sessionStop: StopReasonUserCancel, want: true},
+		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true},
 		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true},
 		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true},
 		{name: "thread already cancelled", thread: models.SessionThread{Status: models.ThreadStatusCancelled}, want: true},
@@ -349,13 +360,24 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			if tt.registryStop {
 				require.True(t, threads.CancelThreadTurn(threadID, 2), "the tab cancel should reach the running turn")
 			}
-			o := &Orchestrator{threadCancels: threads, sessionThreads: fallbackStopThreadStore{thread: tt.thread, err: tt.readErr}}
+			sessionID := uuid.New()
+			sessions := NewCancelRegistry(zerolog.Nop())
+			sessions.Register(sessionID, func() {}, DefaultCancellationSpec)
+			o := &Orchestrator{
+				cancels:        sessions,
+				sessions:       fallbackStopSessionStore{pending: tt.pendingRequest},
+				threadCancels:  threads,
+				sessionThreads: fallbackStopThreadStore{thread: tt.thread, err: tt.readErr},
+			}
 			var thread *uuid.UUID
 			if !tt.noThread {
 				thread = &threadID
 			}
-			stop := o.fallbackStopRequested(context.Background(), uuid.New(), thread, func() StopReason { return tt.sessionStop }, zerolog.Nop())
+			stop := o.fallbackStopRequested(context.Background(), uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, zerolog.Nop())
 			require.Equal(t, tt.want, stop(), "the fallback should see every way the turn can be stopping")
+			if tt.pendingRequest {
+				require.Equal(t, StopReasonUserCancel, sessions.StopReason(sessionID), "a pending request should be delivered as a user cancel so the turn settles as cancelled")
+			}
 		})
 	}
 }

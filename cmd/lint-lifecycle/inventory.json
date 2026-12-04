@@ -6165,7 +6165,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.ContinueSession",
-      "source_sha256": "bf1ae59329e345d3d7318292a8f9f0113c43ade4f2d9057b1053fa18066cda6b",
+      "source_sha256": "70465490dda8a63d62c8d74141205548612704d118795cfa13e30cb229b40e11",
       "operation": "ordinary/specialist continuation runtime projections and retry fallbacks",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "Selected continuation/input has several preflight checks; network/auth/wrong-node/reuse/start failures write generic idle/pending/fallbackStatus; fallback depends captured session state, not durable epoch. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6178,7 +6178,7 @@
       "fence_outcome": "AuthorizationRejected aborts. ProjectTurnInTx/SettleLostAttemptInTx may return StaleSharedState only after immutable own-attempt proof: append that attempt's terminal/transcript receipt, skip ALL shared current status/result/diff/checkpoint, input acknowledgement, owner release, new execution and publication. Do not treat a reclaimed live predecessor as current RuntimeAuthority. Availability/start/recovery mutation is strict and independently fenced. Preallocation projection has strict admission authority; F2 is only exact allocated own terminal receipt and skips stale availability.",
       "prerequisite_0a": "0a: exact dispatch/request/input and epoch validation before effects, seed/start/handoff checks, and canonical stale-aware fallback for every branch; preserve typed domain authority, no current-generation adoption. Explicitly fence each UpdateSandboxState under current availability/reference/workspace epochs; preserve original A unavailable descriptor instead of borrowing B, and skip stale startup/failure availability compensation.",
       "evidence": [
-        "internal/services/agent/orchestrator.go:4379",
+        "internal/services/agent/orchestrator.go:4388",
         "Discovered: boundary-caller, boundary-definition, dispatch-reference, indirect-caller",
         "Boundary/call candidate: job type continue_session",
         "Boundary/call candidate: keepSessionRunningIfSiblingRuntimesActive -> internal/services/agent/thread_runtime_delivery.go:keepSessionRunningIfSiblingRuntimesActive",
@@ -6318,7 +6318,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.RunAgent",
-      "source_sha256": "1d3c7aa9a8a17074f2da60bcec6ef89582692709c20549238d85d80354e98a7f",
+      "source_sha256": "e2aa0c279a8605cbf0b2c8dde8ca4401bda9d54ee035feb3edbca2ad72babc1e",
       "operation": "initial runtime running/success/failure projections",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "beginRuntimeControl writes running; primary thread generic running; sandbox-hold loser diagnoses preview/stale container then generic pending. Completion may generic thread result. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6331,7 +6331,7 @@
       "fence_outcome": "AuthorizationRejected aborts. ProjectTurnInTx/SettleLostAttemptInTx may return StaleSharedState only after immutable own-attempt proof: append that attempt's terminal/transcript receipt, skip ALL shared current status/result/diff/checkpoint, input acknowledgement, owner release, new execution and publication. Do not treat a reclaimed live predecessor as current RuntimeAuthority. Availability/start/recovery mutation is strict and independently fenced. Preallocation projection has strict admission authority; F2 is only exact allocated own terminal receipt and skips stale availability.",
       "prerequisite_0a": "0a: authorize accepted initial dispatch before eval/Slack/prewarm/provider effects and at runtime allocation; all primary/sandbox-race projections use exact allocation/epoch; reject stale start, preserve losing-attempt own receipt only. Explicitly fence each UpdateSandboxState under current availability/reference/workspace epochs; preserve original A unavailable descriptor instead of borrowing B, and skip stale startup/failure availability compensation.",
       "evidence": [
-        "internal/services/agent/orchestrator.go:3129",
+        "internal/services/agent/orchestrator.go:3133",
         "Discovered: boundary-caller, boundary-definition, indirect-caller",
         "Boundary/call candidate: keepSessionRunningIfSiblingRuntimesActive -> internal/services/agent/thread_runtime_delivery.go:keepSessionRunningIfSiblingRuntimesActive",
         "Boundary/call candidate: newSeedActivityPhaseExecution -> internal/services/agent/activity_phase_execution.go:newSeedActivityPhaseExecution",
@@ -6841,6 +6841,22 @@
         "internal/services/agent/orchestrator.go:7876",
         "Discovered: indirect-caller",
         "Boundary/call candidate: o.failRunWithCategoryForThreadAndActivityPhase -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase"
+      ]
+    },
+    {
+      "id": "internal/services/agent/orchestrator.go:Orchestrator.fallbackStopRequested",
+      "source_sha256": "522e74f28c85d1cbe9e51d3d4f86980745b604b3a593ce44fc711a80452eddc5",
+      "operation": "Orchestrator.fallbackStopRequested: indirect lifecycle caller",
+      "owner": "Orchestrator in internal/services/agent",
+      "predicate": "Read-only stop gate for the rate-limit fallback: session registry stop reason, then honorPendingCancelRequest(org,session), then the thread cancel registry flag and the thread's cancel_requested_at/cancelled status.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundary: o.honorPendingCancelRequest -> internal/services/agent/orchestrator.go:Orchestrator.honorPendingCancelRequest",
+      "stale_result": "Only suppresses a fallback re-execution; a consumed pending request is delivered as a user cancel through the existing registry. A failed thread read counts as stopping.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "M0 syntax-observation row, not reviewed mutation authority. Inherits honorPendingCancelRequest's contract; convert with it when cancel intents carry an exact target turn.",
+      "evidence": [
+        "internal/services/agent/orchestrator.go:7892",
+        "Discovered: indirect-caller",
+        "Boundary/call candidate: o.honorPendingCancelRequest -> internal/services/agent/orchestrator.go:Orchestrator.honorPendingCancelRequest"
       ]
     },
     {
