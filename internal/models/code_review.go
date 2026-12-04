@@ -978,7 +978,7 @@ func (c CodeReviewPolicyConfig) validateFields(yield func(error) bool) {
 			}
 		}
 		reasoningEffort := c.AgentRoster.ReviewerReasoningEffort(idx)
-		if len(c.AgentRoster.ReviewerReasoningEfforts) > 0 && c.AgentRoster.ReviewerReasoningEfforts[idx] == "" {
+		if idx < len(c.AgentRoster.ReviewerReasoningEfforts) && c.AgentRoster.ReviewerReasoningEfforts[idx] == "" {
 			if !yield(codeReviewPolicyPathError(CodeReviewPolicyFieldAgentRoster, "agent_roster.reviewer_candidates", fmt.Sprintf("reviewer reasoning effort %d must be non-empty", idx+1))) {
 				return
 			}

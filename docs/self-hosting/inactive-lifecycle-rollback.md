@@ -170,6 +170,12 @@ approval. Select a rollback release that can resolve repository policy, apply
 organization changes to customized repositories, authorize historical reads by
 scope and honor recovered approvals.
 
+Migration 399 retries its table locks together for up to 30 seconds in either
+direction. Between attempts it releases every partial lock so existing reviews
+and repository deletions can finish. If contention exhausts that window,
+inspect the migration error and ledger before retrying. The recovery procedure
+below applies only to the two named downgrade refusals.
+
 #### Recovering after migration 399 refuses a downgrade
 
 If `migrate down` starts at clean version 399 and reports `repository code review

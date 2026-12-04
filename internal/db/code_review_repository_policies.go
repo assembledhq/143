@@ -213,10 +213,13 @@ func beginCodeReviewPolicyWriter(ctx context.Context, conn DBTX) (pgx.Tx, error)
 	if err != nil {
 		return nil, err
 	}
-	// A writer can encounter both the organization lock and a publication
-	// fence. Give each PostgreSQL lock a short budget within the HTTP write
-	// timeout. The setting ends with this transaction and is never used by
-	// review admission or the shared publication fence.
+	// Releasing a savepoint would keep SET LOCAL in the caller's transaction.
+	// Nested writes use the lock budget chosen by that transaction's owner.
+	if _, nested := conn.(pgx.Tx); nested {
+		return tx, nil
+	}
+	// Bound each organization lock or publication fence wait within the HTTP
+	// request timeout. The setting ends with the writer's transaction.
 	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		defer func() { _ = tx.Rollback(ctx) }()
 		return nil, fmt.Errorf("bound code review policy writer lock wait: %w", err)

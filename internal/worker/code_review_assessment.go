@@ -277,6 +277,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				if !ok {
 					return codereviewsvc.SubmitReviewResult{}, false, errCodeReviewPublicationPaused
 				}
+				request.ExpectedReviewID = *metadata.GitHubReviewID
 				result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, request)
 				if err != nil {
 					return codereviewsvc.SubmitReviewResult{}, false, err

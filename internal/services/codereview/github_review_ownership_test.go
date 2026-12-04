@@ -131,3 +131,117 @@ func TestReviewOwnershipResolvesOptionalAppSlug(t *testing.T) {
 		})
 	}
 }
+
+func TestRollingPublicationChecksOnlyMatchingInlineCommentOwnership(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		comments  []SubmitReviewComment
+		wantCalls []string
+	}{
+		{name: "summary only skips PR comment list", wantCalls: []string{"GET /reviews/9", "PUT /reviews/9"}},
+		{
+			name: "unrelated ambiguous bot comment cannot delay the summary",
+			comments: []SubmitReviewComment{
+				{Path: "synthetic.go", Line: 4, Body: "Current finding", DedupeKey: "current"},
+			},
+			wantCalls: []string{"GET /reviews/9", "GET /comments", "PUT /reviews/9"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var calls []string
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				endpoint := strings.TrimPrefix(r.URL.Path, "/repos/example/repo/pulls/2")
+				calls = append(calls, r.Method+" "+endpoint)
+				var content any
+				switch r.Method + " " + endpoint {
+				case "GET /comments":
+					content = []githubReviewCommentItem{
+						{ID: 8, Body: withCodeReviewFindingMarker("Other comment", "unrelated"), User: githubReviewAuthor{Type: "Bot"}},
+						{ID: 12, Path: "synthetic.go", Line: 4, Body: withCodeReviewFindingMarker("Current finding", "current"), User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}},
+					}
+				case "GET /reviews/9", "PUT /reviews/9":
+					content = githubReviewListItem{ID: 9, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}}
+				default:
+					t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.Path)
+				}
+				body, err := json.Marshal(content)
+				require.NoError(t, err, "encode GitHub response")
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
+			})}
+			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+			result, err := submitter.SubmitReview(t.Context(), SubmitReviewRequest{
+				InstallationID: 1, Repository: "example/repo", PullNumber: 2, ExistingReviewID: 9,
+				HeadSHA: "head", OutputKey: "output", Body: "New summary", Decision: SubmitReviewDecisionCommentOnly,
+				Comments: tt.comments,
+			})
+			require.NoError(t, err, "rolling review should publish without verifying ownership of unrelated comments")
+			require.Equal(t, int64(9), result.ID, "retain the existing rolling summary identity")
+			require.Equal(t, tt.wantCalls, calls, "query only the endpoints needed for this publication")
+		})
+	}
+}
+
+func TestDismissedApprovalIsOnlyALegacyPublicationReceipt(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		rolling   bool
+		wrongHead bool
+		wrongApp  bool
+		wantFound bool
+	}{
+		{name: "standalone dismissal", wantFound: true},
+		{name: "rolling formal dismissal", rolling: true, wantFound: true},
+		{name: "rolling dismissal on another commit", rolling: true, wrongHead: true},
+		{name: "standalone dismissal from another App", wrongApp: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := SubmitReviewRequest{InstallationID: 1, Repository: "example/repo", PullNumber: 2, OutputKey: "output", HeadSHA: "head", Decision: SubmitReviewDecisionApproved}
+			review := githubReviewListItem{ID: 9, State: "DISMISSED", CommitID: "head", User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("Summary", "output")}
+			if tt.wrongHead {
+				review.CommitID = "other-head"
+			}
+			if tt.wrongApp {
+				review.App.ID = 123
+			}
+			reviews := []githubReviewListItem{review}
+			if tt.rolling {
+				req.ExistingReviewID = 9
+				reviews[0].State = "COMMENTED"
+				reviews[0].CommitID = "prior-head"
+				review.ID = 10
+				review.Body = withCodeReviewOutputMarker("", "output:formal-approval")
+				reviews = append(reviews, review)
+			}
+			encoded, err := json.Marshal(reviews)
+			require.NoError(t, err, "encode provider reviews")
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, r.Method, "receipt inspection must not publish or rewrite a review")
+				body := "[]"
+				if strings.HasSuffix(r.URL.Path, "/reviews") {
+					body = string(encoded)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			provider := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+			active, found, err := provider.ReconcileAssessmentPublication(t.Context(), req)
+			require.NoError(t, err, "strict assessment lookup should complete")
+			require.False(t, found, "dismissal cannot confirm an active assessment approval")
+			require.Nil(t, active.FormalApprovalID, "dismissal yields no formal approval identity")
+			historical, found, err := provider.ReconcileLegacyPublicationReceipt(t.Context(), req)
+			require.NoError(t, err, "legacy lookup should keep ownership and commit guards")
+			require.Equal(t, tt.wantFound, found, "only a verified dismissal can establish historical publication")
+			require.Equal(t, tt.wantFound, historical.Dismissed, "return dismissal separately from an active approval")
+			require.Nil(t, historical.FormalApprovalID, "dismissal cannot establish a new recorded approval")
+			if found {
+				require.Equal(t, int64(9), historical.ID, "link to the verified summary")
+				require.Equal(t, "", historical.FormalApprovalCommitSHA, "dismissal creates no verified approval commit")
+			}
+		})
+	}
+}
