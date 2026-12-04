@@ -138,6 +138,14 @@ receipts throughout recovery so pending and uncertain sends can be reconciled.
 
 ### Rolling back a release with repository code review policies
 
+Migration 399 acquires the repository table lock before locking review metadata
+and policy. It keeps those locks until the transaction commits. Repository
+writes and code review operations that use metadata or policy can wait while the
+migration validates constraints and builds indexes. Allow for this lock window
+when scheduling the rollout. The schema-only release refuses deployment once
+the database contains modern repository revisions or verified historical
+approvals.
+
 Deploy schema 399 and the repository-policy-aware API and workers before enabling
 `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
 must use the same policy locks so a new GitHub approval observes a committed edit.

@@ -1118,6 +1118,9 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 	result, err := h.policyHistory.Restore(r.Context(), orgID, policyID, user.ID, *req.ExpectedVersion)
 	if err != nil {
 		var conflict *codereviewsvc.CodeReviewPolicyRestoreConflictError
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
+			return
+		}
 		var validationErr *models.CodeReviewPolicyValidationError
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -1209,6 +1212,9 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	record, err := h.store.SavePolicy(r.Context(), orgID, config, &user.ID)
 	if err != nil {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
+			return
+		}
 		var validationErr *models.CodeReviewPolicyValidationError
 		if errors.As(err, &validationErr) {
 			writeErrorWithDetails(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_INVALID", "invalid code review policy", map[string]string{"field": validationErr.Field}, err)

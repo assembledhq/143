@@ -194,7 +194,7 @@ func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
 	require.NoError(t, err, "retain the override and reset as inactive history")
 
 	rawURL := conn.Config().ConnString()
-	require.NoError(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "the policy-aware runtime must continue serving its retained history")
+	require.ErrorContains(t, verifyRuntimeRevertBeforeUp(ctx, migration, rawURL), "retained repository review policy revisions", "the schema-only runtime must refuse retained repository history at clean schema 399")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "expected clean migration 393", "the older binary procedure must refuse schema 399")
 	require.NoError(t, migration.Force(393), "simulate an inconsistent legacy ledger in the isolated fixture")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, rawURL, 393), "retained repository review policy revisions", "a misleading legacy ledger must not bypass the history guard")
@@ -218,6 +218,8 @@ func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
 		WHERE org_id=$1 AND id=$2`, fixture.org, review)
 	require.NoError(t, err, "retain a verified GitHub approval with an unknown local verdict and no repository overrides")
 
+	require.ErrorContains(t, verifyRuntimeRevertBeforeUp(ctx, migration, conn.Config().ConnString()), "verified historical GitHub approvals",
+		"the schema-only runtime must refuse retained approval evidence at clean schema 399")
 	require.NoError(t, migration.Force(393), "simulate an earlier ledger on the expanded schema")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, conn.Config().ConnString(), 393), "verified historical GitHub approvals",
 		"a binary that ignores verified approval evidence must be refused")
@@ -235,4 +237,69 @@ func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
 		FROM code_review_session_metadata WHERE org_id=$1 AND id=$2`, fixture.org, review).Scan(&verified, &unknown),
 		"the rollback refusal must preserve the review and its evidence")
 	require.True(t, verified && unknown, "GitHub approval and the unknown local verdict must both survive")
+}
+
+func TestRepositoryPolicyMigrationLockOrderPostgres(t *testing.T) {
+	t.Parallel()
+	migration, observer := newContentMigrationPostgres(t, false)
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion-1), "install the schema used by the serving API")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	openTransaction := func() pgx.Tx {
+		conn, err := pgx.ConnectConfig(ctx, observer.Config())
+		require.NoError(t, err, "give each serving transaction its own PostgreSQL connection")
+		t.Cleanup(func() { require.NoError(t, conn.Close(context.Background()), "close the serving connection") })
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err, "begin a serving transaction")
+		return tx
+	}
+	deletion := openTransaction()
+	defer func() { _ = deletion.Rollback(context.Background()) }()
+	scheduler := openTransaction()
+	defer func() { _ = scheduler.Rollback(context.Background()) }()
+	_, err := deletion.Exec(ctx, "LOCK TABLE repositories IN ROW EXCLUSIVE MODE")
+	require.NoError(t, err, "take the parent-table lock of a repository delete before it cascades")
+	var ignored bool
+	require.NoError(t, scheduler.QueryRow(ctx, "SELECT EXISTS (SELECT FROM code_review_session_metadata)").Scan(&ignored), "hold the metadata read lock before policy resolution")
+
+	done := make(chan struct{})
+	var migrationErr error
+	go func() {
+		defer close(done)
+		migrationErr = migration.Migrate(repositoryPolicySchemaVersion)
+	}()
+	t.Cleanup(func() {
+		// Deferred rollbacks release serving locks even if the test exits early.
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("migration did not finish after releasing the serving transactions")
+		}
+	})
+	waitForMigrationLock := func(table, mode string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var waiting bool
+			err := observer.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+				WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+				  AND relation=$1::regclass AND mode=$2 AND NOT granted)`, table, mode).Scan(&waiting)
+			return err == nil && waiting
+		}, 5*time.Second, 10*time.Millisecond, "observe the migration waiting for %s on %s", mode, table)
+	}
+	waitForMigrationLock("repositories", "ShareRowExclusiveLock")
+	_, err = deletion.Exec(ctx, "LOCK TABLE code_review_policies IN ROW EXCLUSIVE MODE NOWAIT")
+	require.NoError(t, err, "repository deletion can still acquire its cascade lock")
+	require.NoError(t, deletion.Rollback(ctx), "release the repository deletion fixture")
+	waitForMigrationLock("code_review_session_metadata", "AccessExclusiveLock")
+	_, err = scheduler.Exec(ctx, "LOCK TABLE code_review_policies IN ACCESS SHARE MODE NOWAIT")
+	require.NoError(t, err, "the existing metadata reader can still resolve the effective policy")
+	require.NoError(t, scheduler.Rollback(ctx), "release the metadata read so the migration can finish")
+	select {
+	case <-done:
+		require.NoError(t, migrationErr, "the real migration must finish without deadlocking either serving transaction")
+	case <-ctx.Done():
+		t.Fatal("migration did not finish before the test deadline")
+	}
+	requireCallerIntentMigrationLedger(t, ctx, migration, observer, repositoryPolicySchemaVersion, false)
 }

@@ -1,3 +1,9 @@
+BEGIN;
+-- Existing repository deletes lock their parent before cascading to policies.
+LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE;
+-- The live scheduler reads metadata before resolving policy in the same transaction.
+LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE;
+
 ALTER TABLE code_review_policies
     ADD COLUMN repository_overrides jsonb,
     ADD COLUMN base_org_policy_id uuid,
@@ -39,3 +45,4 @@ ALTER TABLE code_review_session_metadata
         NOT provider_approval_verified OR
         (status = 'completed' AND github_review_id IS NOT NULL AND github_review_id > 0 AND decision IS NULL AND acceptable IS NULL)
     ) NOT VALID;
+COMMIT;
