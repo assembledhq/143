@@ -431,7 +431,7 @@ apply_static_egress_worker_host_map() {
 # against that baseline. If they diverge, every routine deploy fails with
 # "config changed" even when nothing changed — the gate writes one hash, the
 # rollover expects another, and DEPLOY_MODE=maintenance just re-arms the loop.
-WORKER_HOST_RUNTIME_FINGERPRINT_FILES='/opt/143/deploy/scripts/reconcile-worker-host.sh /opt/143/deploy/scripts/sandbox-firewall.sh /opt/143/deploy/scripts/sandbox-resolv-conf.sh /opt/143/deploy/scripts/install-static-egress-worker.sh'
+WORKER_HOST_RUNTIME_FINGERPRINT_FILES='/opt/143/deploy/scripts/reconcile-worker-host.sh /opt/143/deploy/scripts/sandbox-firewall.sh /opt/143/deploy/scripts/sandbox-netpolicy.sh /opt/143/deploy/scripts/sandbox-resolv-conf.sh /opt/143/deploy/scripts/install-static-egress-worker.sh'
 WORKER_DOCKER_DAEMON_FINGERPRINT_FILES='/opt/143/deploy/scripts/install-docker-dns.sh /opt/143/deploy/scripts/install-log-rotation.sh'
 WORKER_SUPPORT_SERVICE_FINGERPRINT_FILES='/opt/143/Dockerfile.dnsmasq /opt/143/docker-compose.dns-probe.yml'
 WORKER_SUPPORT_SERVICE_COMPOSE_SERVICES='chrome gvisor-check sandbox-dns'
@@ -898,6 +898,12 @@ if [ "$ROLE" = "worker" ]; then
     fi
   fi
 
+  # Sync the sandbox bridge allow-list reconciler. sandbox-firewall.sh runs it
+  # before enabling intra-bridge isolation, and reconcile-worker-host.sh
+  # installs it as the 143-sandbox-netpolicy service.
+  scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-netpolicy.sh" \
+    deploy@"$HOST":/opt/143/deploy/scripts/sandbox-netpolicy.sh.new
+
   # Sync the sandbox-resolv.conf writer. This is the single source of truth
   # for /etc/143/sandbox-resolv.conf, which gets bind-mounted into every
   # sandbox at /etc/resolv.conf. The earlier chown above normalized
@@ -936,6 +942,8 @@ if [ "$ROLE" = "worker" ]; then
     "mv /opt/143/$COMPOSE_FILE.new /opt/143/$COMPOSE_FILE \
      && mv /opt/143/docker-compose.dns-probe.yml.new /opt/143/docker-compose.dns-probe.yml \
      && mv /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-firewall.sh \
+     && mv /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh \
+     && chmod +x /opt/143/deploy/scripts/sandbox-netpolicy.sh \
      && mv /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && chmod +x /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && mv /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh \
@@ -943,7 +951,7 @@ if [ "$ROLE" = "worker" ]; then
      && mv /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && chmod +x /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && mv /opt/143/Dockerfile.dnsmasq.new /opt/143/Dockerfile.dnsmasq \
-     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
+     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
 
   echo "Reconciling worker host invariants..."
   if [ -n "${STATIC_EGRESS_PUBLIC_IP:-}" ]; then

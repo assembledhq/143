@@ -1,37 +1,107 @@
 #!/usr/bin/env bash
-# sandbox-firewall.sh — apply host-level egress rules for the sandbox network.
+# sandbox-firewall.sh — apply host-level isolation and egress rules for a
+# sandbox bridge network.
 #
-# Blocks sandbox container traffic to cloud metadata (169.254/16), Tailscale
-# CGNAT (100.64/10), and RFC1918 (10/8, 172.16/12, 192.168/16). A
-# prompt-injected agent could otherwise pivot to internal infra (DB,
-# monitoring, metadata API) that happens to be reachable from the worker host.
+# Two policies per sandbox bridge:
 #
-# Carves out intra-bridge traffic via a RETURN rule so sandboxes can still
-# reach preview-infrastructure containers (postgres, etc.) and the
-# sandbox-dns resolver, all of which sit on the same 143-sandbox bridge.
+# 1. Egress: block sandbox traffic to cloud metadata (169.254/16), Tailscale
+#    CGNAT (100.64/10), and RFC1918 (10/8, 172.16/12, 192.168/16). A
+#    prompt-injected agent could otherwise pivot to internal infra (DB,
+#    monitoring, metadata API) that happens to be reachable from the worker.
 #
-# Verification after first deploy on a new worker:
+# 2. Intra-bridge isolation: default-deny between containers on the bridge.
+#    Every sandbox, every session's preview infrastructure, sandbox-dns and
+#    the worker share one bridge, so without this any sandbox could open
+#    connections to another session's sandbox or preview database. Allowed:
+#      - any container -> sandbox-dns on UDP/TCP 53, and its replies;
+#      - the per-session pairs and trusted control-plane sources that
+#        sandbox-netpolicy.sh keeps in the network's ALLOW chain (worker ->
+#        sandboxes, sandbox -> its own session's preview infrastructure),
+#        and replies on connections those sources opened.
+#    Everything else on the bridge is dropped.
 #
-#   docker exec -it <sandbox-container> sh -c 'nc -zv 172.30.0.2 53 && \
-#       nc -zv preview-db-<handle> 5432'
+#    There is deliberately no blanket "accept ESTABLISHED" rule. Every packet,
+#    including replies, must match a current allow entry, so a connection
+#    stops working as soon as its entry is removed (an address recycled to
+#    another session, a sandbox destroyed), and a cross-session connection
+#    that was open before this policy took effect is cut off rather than
+#    picked up mid-stream by conntrack as ESTABLISHED.
 #
-# If either connection refuses, confirm the 143-sandbox bridge was created
-# with Docker's default bridge ICC setting; disabling that option can block
-# sandbox DNS before these DOCKER-USER rules run.
+# Why rules here instead of Docker's enable_icc=false: Docker cannot change
+# options on an existing network, so ICC would need every bridge recreated
+# (every running sandbox detached) to roll out. These rules ACCEPT allowed
+# flows before Docker's own FORWARD rules run, so they behave the same with
+# ICC on or off. The earlier ICC=false design broke DNS because its carve-out
+# used RETURN, which fell through to Docker's ICC DROP.
 #
-# Idempotent: drops any prior rules tagged with our comment before re-adding.
-# Safe to call on every deploy and on boot.
+# Intra-bridge frames only reach iptables when br_netfilter is loaded and
+# net.bridge.bridge-nf-call-iptables=1. Docker no longer guarantees that for
+# ICC-enabled bridges, so this script loads, sets and persists it, and exits
+# non-zero if it can't. It also drops IPv6 between ports of the bridge: the
+# sandbox networks are IPv4-only, and link-local IPv6 would otherwise bypass
+# the IPv4 rules.
 #
-# Requires: docker, iptables, netfilter-persistent (for reboot survival).
+# Ordering matters on a live worker. The ALLOW chain is populated (via
+# sandbox-netpolicy.sh sync) before the isolation chain is swapped in, and
+# the isolation chain plus the DOCKER-USER rewrite are committed in one
+# iptables-restore transaction, so running sandboxes never see a window where
+# DNS or their preview database is dropped.
 #
-# Usage: sudo deploy/scripts/sandbox-firewall.sh [network-name]
+# Verification on a worker (read-only, see the VIR-260 PR for the full plan):
+#
+#   iptables -S DOCKER-USER | grep 143-sandbox-egress
+#   cat /proc/sys/net/bridge/bridge-nf-call-iptables     # must be 1
+#   docker exec <sandbox> sh -c 'nc -zvw2 <bridge>.2 53'  # allowed
+#   docker exec <sandbox> sh -c 'nc -zvw2 <other-sandbox-ip> <port>'  # times out
+#
+# Idempotent: rebuilds its own chains and replaces any prior DOCKER-USER
+# rules tagged with this network's comment. Safe to call on every deploy.
+#
+# Requires: docker, iptables, iptables-restore, ip6tables, ip6tables-restore,
+# modprobe, sysctl,
+# flock (to serialize concurrent applies),
+# sandbox-netpolicy.sh next to this script, netfilter-persistent (optional,
+# for reboot survival).
+#
+# Usage: sudo deploy/scripts/sandbox-firewall.sh [--boot] [network-name]
 #        Default network: 143-sandbox.
+#        SANDBOX_DNS_IP overrides the resolver address (default: .2 of a /24).
+#
+# --boot: re-apply the static rules (egress drops, isolation chain, IPv6 drop,
+# br_netfilter) without Docker, from the subnet, resolver and bridge name that
+# the last successful normal run saved, and empty the ALLOW chain. The
+# 143-sandbox-isolation-boot unit runs this before docker.service starts (and
+# Docker requires it), so after a reboot default-deny is enforced before the
+# worker or any sandbox can start, whether or not netfilter-persistent
+# restored anything. The allow-list stays empty until sandbox-netpolicy.sh
+# rebuilds it from live containers.
+#
+# --verify: read-only. Exit 0 only if the live rules for the network's current
+# bridge are exactly what this script installs and nothing but DROPs and other
+# sandbox bridges' rules runs ahead of them: FORWARD reaches DOCKER-USER, this network's
+# DOCKER-USER rules and isolation chain match, the IPv6 drop is in place, and
+# bridged traffic goes through iptables/ip6tables. sandbox-netpolicy.sh runs
+# it every cycle, repairs drift by re-running this script, and only then
+# records the heartbeat that check-sandbox-isolation.sh trusts.
 
 set -euo pipefail
 
+BOOT=0
+VERIFY=0
+case "${1:-}" in
+  --boot) BOOT=1; shift ;;
+  --verify) VERIFY=1; shift ;;
+esac
 NETWORK="${1:-143-sandbox}"
 NETWORK_TAG="${NETWORK//[^A-Za-z0-9_.-]/-}"
 COMMENT_TAG="143-sandbox-egress-${NETWORK_TAG}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NETPOLICY_SCRIPT="${NETPOLICY_SCRIPT:-$SCRIPT_DIR/sandbox-netpolicy.sh}"
+BR_NETFILTER_SYSCTL_DIR="${BR_NETFILTER_SYSCTL_DIR:-/proc/sys/net/bridge}"
+MODULES_LOAD_FILE="${MODULES_LOAD_FILE:-/etc/modules-load.d/143-br-netfilter.conf}"
+SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/90-143-bridge-netfilter.conf}"
+FIREWALL_STATE_DIR="${FIREWALL_STATE_DIR:-/etc/143/sandbox-firewall}"
+STATE_FILE="$FIREWALL_STATE_DIR/${NETWORK_TAG}.env"
 BLOCKED_DESTS=(
   "169.254.0.0/16"   # cloud metadata (all major providers)
   "100.64.0.0/10"    # Tailscale/CGNAT
@@ -40,67 +110,378 @@ BLOCKED_DESTS=(
   "192.168.0.0/16"   # RFC1918
 )
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "ERROR: docker not installed" >&2
+# Chain names are capped at 28 characters, so derive them from a checksum of
+# the network name. sandbox-netpolicy.sh uses the same derivation;
+# TestSandboxIsolationChainNamesAgree keeps the two in sync.
+sandbox_chain_base() {
+  printf '143SBX-%s' "$(printf '%s' "$1" | cksum | awk '{print $1}')"
+}
+ISOLATION_CHAIN="$(sandbox_chain_base "$NETWORK")"
+ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
+
+if [ "$VERIFY" -eq 1 ]; then
+  REQUIRED_BINS=(iptables ip6tables docker)
+else
+  REQUIRED_BINS=(iptables iptables-restore ip6tables ip6tables-restore modprobe sysctl)
+fi
+if [ "$BOOT" -eq 0 ]; then
+  REQUIRED_BINS+=(docker)
+fi
+for bin in "${REQUIRED_BINS[@]}"; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "ERROR: $bin not installed" >&2
+    exit 1
+  fi
+done
+
+# state_value KEY: read KEY=VALUE from the saved state without sourcing it.
+state_value() {
+  awk -F= -v key="$1" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$STATE_FILE"
+}
+
+if [ "$BOOT" -eq 1 ]; then
+  if [ ! -r "$STATE_FILE" ]; then
+    echo "ERROR: $STATE_FILE is missing; run sandbox-firewall.sh $NETWORK with Docker up first." >&2
+    exit 1
+  fi
+  SUBNET="$(state_value SUBNET)"
+  DNS_IP="$(state_value DNS_IP)"
+  BRIDGE_IF="$(state_value BRIDGE_IF)"
+  if ! [[ "$SUBNET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] \
+    || ! [[ "$DNS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || ! [[ "$BRIDGE_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
+    echo "ERROR: $STATE_FILE is malformed; run sandbox-firewall.sh $NETWORK with Docker up to rewrite it." >&2
+    exit 1
+  fi
+else
+  if [ "$VERIFY" -eq 0 ] && [ ! -x "$NETPOLICY_SCRIPT" ]; then
+    echo "ERROR: $NETPOLICY_SCRIPT is missing or not executable; it must populate the bridge allow-list before isolation is enabled." >&2
+    exit 1
+  fi
+
+  # Read the actual subnet Docker assigned to the sandbox network. If the
+  # network doesn't exist yet, bail — the caller (deploy/provision) must
+  # create it first.
+  SUBNET=$(docker network inspect "$NETWORK" \
+    -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
+
+  if [ -z "$SUBNET" ]; then
+    echo "ERROR: docker network '$NETWORK' not found or has no subnet. Create it first." >&2
+    exit 1
+  fi
+
+  # sandbox-dns sits at the first host address after the gateway on every
+  # sandbox bridge (docker-compose.worker.yml pins it there).
+  if [ -n "${SANDBOX_DNS_IP:-}" ]; then
+    DNS_IP="$SANDBOX_DNS_IP"
+  elif [[ "$SUBNET" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.0/24$ ]]; then
+    DNS_IP="${BASH_REMATCH[1]}.2"
+  else
+    echo "ERROR: cannot derive the sandbox-dns address for $NETWORK ($SUBNET); set SANDBOX_DNS_IP." >&2
+    exit 1
+  fi
+
+  NETWORK_ID=$(docker network inspect "$NETWORK" -f '{{.Id}}')
+  BRIDGE_IF=$(docker network inspect "$NETWORK" \
+    -f '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)
+  if [ -z "$BRIDGE_IF" ] || [ "$BRIDGE_IF" = "<no value>" ]; then
+    BRIDGE_IF="br-${NETWORK_ID:0:12}"
+  fi
+
+  # These rules live in the iptables filter table and rely on Docker's
+  # iptables firewall backend. Docker's nftables backend keeps its own
+  # tables, so refuse it rather than report isolation that isn't verified.
+  FIREWALL_BACKEND=$(docker info -f '{{.FirewallBackend.Driver}}' 2>/dev/null || true)
+  case "$FIREWALL_BACKEND" in
+    ""|"<no value>"|iptables*) ;;
+    *)
+      echo "ERROR: Docker firewall backend '$FIREWALL_BACKEND' is not supported; sandbox bridge isolation requires Docker's iptables backend." >&2
+      exit 1
+      ;;
+  esac
+
+  # sandbox-netpolicy.sh binds allow entries to endpoint MACs, which only
+  # protects against recycled addresses when Docker randomizes endpoint MACs
+  # (Engine 28 and later).
+  DOCKER_MAJOR=$(docker version -f '{{.Server.Version}}' 2>/dev/null | cut -d. -f1 || true)
+  if [[ "$DOCKER_MAJOR" =~ ^[0-9]+$ ]] && [ "$DOCKER_MAJOR" -lt 28 ]; then
+    echo "WARNING: Docker Engine $DOCKER_MAJOR derives endpoint MACs from IPs; upgrade to 28+ so a recycled sandbox address can't reuse a stale allow entry." >&2
+  fi
+fi
+
+# Print the rules in CHAIN (from `iptables -S` style output on stdin) whose
+# --comment is exactly TAG. Exact matching matters: one network's tag can be
+# a prefix of another's (143-sandbox vs 143-sandbox-static-egress), and a
+# substring match would delete the other bridge's rules.
+rules_with_tag() {
+  awk -v tag="$1" '{
+    for (i = 1; i < NF; i++) {
+      if ($i == "--comment" && ($(i + 1) == tag || $(i + 1) == "\"" tag "\"")) { print; next }
+    }
+  }'
+}
+
+# The rules this script owns, as `iptables -S` prints them (without the
+# leading "-A CHAIN "). Apply mode installs exactly these; verify mode
+# compares the live chains against them.
+isolation_rules() {
+  echo "-d $DNS_IP/32 -p udp -m udp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-d $DNS_IP/32 -p tcp -m tcp --dport 53 -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-s $DNS_IP/32 -p udp -m udp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-s $DNS_IP/32 -p tcp -m tcp --sport 53 -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-m comment --comment $COMMENT_TAG -j $ALLOW_CHAIN"
+  echo "-m comment --comment $COMMENT_TAG -j DROP"
+}
+# In order: the same-bridge jump first, then the egress drops.
+docker_user_rules() {
+  local dest
+  echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
+  for dest in "${BLOCKED_DESTS[@]}"; do
+    echo "-s $SUBNET -d $dest -m comment --comment $COMMENT_TAG -j DROP"
+  done
+}
+ipv6_rule() {
+  echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j DROP"
+}
+
+# rule_bodies CHAIN: the chain's rules from `iptables -S` style input on stdin,
+# without the "-A CHAIN " prefix.
+rule_bodies() {
+  awk -v prefix="-A $1 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }'
+}
+
+# first_rule_before CHAIN TARGET_LINE: print the first rule in CHAIN (stdin,
+# `-S` output) that comes before TARGET_LINE and isn't a DROP or a jump to a
+# sandbox bridge's isolation chain. Anything else ahead of the sandbox rules
+# (ACCEPT, RETURN, Docker's chains, or any other chain, which may accept
+# traffic between ports of a sandbox bridge) could let that traffic through
+# before default-deny runs. Prints nothing if there is no such rule or
+# TARGET_LINE is absent.
+first_rule_before() {
+  awk -v prefix="-A $1 " -v target="$2" '
+    index($0, prefix) != 1 { next }
+    { body = substr($0, length(prefix) + 1) }
+    body == target { exit }
+    {
+      n = split(body, w, " "); jump = ""
+      for (i = 1; i < n; i++) if (w[i] == "-j" || w[i] == "-g") jump = w[i + 1]
+      if (jump == "DROP" || jump ~ /^143SBX-[0-9]+$/) next
+      print body
+      exit
+    }
+  '
+}
+
+verify_isolation() {
+  local ok=0 key live expected first last_rule
+  for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
+    if [ "$(cat "$BR_NETFILTER_SYSCTL_DIR/$key" 2>/dev/null || true)" != "1" ]; then
+      echo "VERIFY: net.bridge.$key is not 1" >&2
+      ok=1
+    fi
+  done
+  live="$(iptables -S FORWARD 2>/dev/null || true)"
+  if ! printf '%s\n' "$live" | rule_bodies FORWARD | grep -Fxq -- "-j DOCKER-USER"; then
+    echo "VERIFY: FORWARD does not jump to DOCKER-USER" >&2
+    ok=1
+  else
+    first="$(printf '%s\n' "$live" | first_rule_before FORWARD "-j DOCKER-USER")"
+    if [ -n "$first" ]; then
+      echo "VERIFY: FORWARD runs a rule before DOCKER-USER that could accept sandbox traffic: $first" >&2
+      ok=1
+    fi
+  fi
+  live="$(iptables -S DOCKER-USER 2>/dev/null || true)"
+  expected="$(docker_user_rules)"
+  if [ "$(printf '%s\n' "$live" | rules_with_tag "$COMMENT_TAG" | rule_bodies DOCKER-USER)" != "$expected" ]; then
+    echo "VERIFY: DOCKER-USER rules for $NETWORK differ from what sandbox-firewall.sh installs" >&2
+    ok=1
+  else
+    last_rule="$(printf '%s\n' "$expected" | tail -1)"
+    first="$(printf '%s\n' "$live" | first_rule_before DOCKER-USER "$last_rule")"
+    if [ -n "$first" ]; then
+      echo "VERIFY: DOCKER-USER runs a rule before the $NETWORK isolation rules that could accept its traffic: $first" >&2
+      ok=1
+    fi
+  fi
+  if [ "$(iptables -S "$ISOLATION_CHAIN" 2>/dev/null | rule_bodies "$ISOLATION_CHAIN")" != "$(isolation_rules)" ]; then
+    echo "VERIFY: isolation chain $ISOLATION_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs" >&2
+    ok=1
+  fi
+  live="$(ip6tables -S FORWARD 2>/dev/null || true)"
+  if [ "$(printf '%s\n' "$live" | rules_with_tag "$COMMENT_TAG" | rule_bodies FORWARD)" != "$(ipv6_rule)" ]; then
+    echo "VERIFY: IPv6 drop for $BRIDGE_IF is missing or duplicated" >&2
+    ok=1
+  else
+    first="$(printf '%s\n' "$live" | first_rule_before FORWARD "$(ipv6_rule)")"
+    if [ -n "$first" ]; then
+      echo "VERIFY: IPv6 FORWARD runs a rule before the $BRIDGE_IF drop that could accept its traffic: $first" >&2
+      ok=1
+    fi
+  fi
+  return "$ok"
+}
+
+if [ "$VERIFY" -eq 1 ]; then
+  if verify_isolation; then
+    echo "Verified sandbox isolation ($NETWORK, $BRIDGE_IF)."
+    exit 0
+  fi
   exit 1
 fi
 
-if ! command -v iptables >/dev/null 2>&1; then
-  echo "ERROR: iptables not installed" >&2
-  exit 1
+# strip_saved_allow_lists: remove sandbox allow-list entries from the saved
+# IPv4 rules (keeping the empty chains). install-static-egress-worker.sh does
+# the same after its own save.
+strip_saved_allow_lists() {
+  local saved="${SAVED_RULES_V4:-/etc/iptables/rules.v4}"
+  if [ -f "$saved" ]; then
+    sed -E '/^-A 143SBX-[0-9]+-A /d' "$saved" > "$saved.tmp"
+    chmod --reference="$saved" "$saved.tmp" 2>/dev/null || true
+    mv -f "$saved.tmp" "$saved"
+  fi
+}
+
+# Serialize applies host-wide: deploy reconciliation and the watcher's repair
+# can run this at the same time, and the IPv6 delete-then-insert and the
+# DOCKER-USER rewrite must not interleave.
+FIREWALL_LOCK_FILE="${FIREWALL_LOCK_FILE:-/run/143-sandbox-firewall.lock}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$FIREWALL_LOCK_FILE"
+  if ! flock -w 120 9; then
+    echo "ERROR: timed out waiting for another sandbox-firewall.sh run ($FIREWALL_LOCK_FILE)." >&2
+    exit 1
+  fi
 fi
 
-# Read the actual subnet Docker assigned to the sandbox network. If the
-# network doesn't exist yet, bail — the caller (deploy/provision) must
-# create it first.
-SUBNET=$(docker network inspect "$NETWORK" \
-  -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
-
-if [ -z "$SUBNET" ]; then
-  echo "ERROR: docker network '$NETWORK' not found or has no subnet. Create it first." >&2
-  exit 1
-fi
-
-# DOCKER-USER is appended to FORWARD by Docker on install; create it if
-# the host is pre-Docker-17.06 or had it flushed.
+# DOCKER-USER is hooked into FORWARD by Docker when it starts. Create the
+# chain and the hook ourselves too: at boot Docker hasn't started yet, and a
+# chain nothing jumps to would let this script report isolation that no packet
+# ever sees. If the hook is missing, or any rule other than a DROP sits ahead
+# of it (a restored snapshot putting DOCKER-FORWARD first, or another tool's
+# chain that might accept bridge traffic), move it to the top. Docker keeps an
+# existing jump and also moves it to the top. Traffic that DOCKER-USER doesn't
+# decide falls through to those chains unchanged.
+# The move happens inside the iptables-restore transaction below, so there is
+# never a moment without the hook, and a failed update keeps the old one.
 iptables -N DOCKER-USER 2>/dev/null || true
-
-# Drop any rules we previously inserted. Detect by comment tag so we can
-# change the source subnet or destination list across versions without
-# leaking stale rules.
-while :; do
-  LINE=$(iptables -L DOCKER-USER --line-numbers -n 2>/dev/null \
-    | awk -v tag="$COMMENT_TAG" '$0 ~ tag {print $1; exit}')
-  [ -z "$LINE" ] && break
-  iptables -D DOCKER-USER "$LINE"
-done
-
-# Insert fresh rules at the top of DOCKER-USER so Docker's default
-# RETURN/ACCEPT at the bottom can't shadow them.
-for dest in "${BLOCKED_DESTS[@]}"; do
-  iptables -I DOCKER-USER -s "$SUBNET" -d "$dest" \
-    -m comment --comment "$COMMENT_TAG" -j DROP
-done
-
-# Allow intra-bridge traffic so sandbox containers can reach the preview-
-# infrastructure containers (postgres, etc.) and the sandbox-dns resolver,
-# all of which sit on the same 143-sandbox bridge. The DROP rules above
-# block 172.16/12, which the bridge subnet itself is part of, so without
-# this carve-out every intra-bridge request gets dropped.
-#
-# RETURN — not ACCEPT — exits DOCKER-USER and returns to the FORWARD
-# chain so the rest of FORWARD still applies. The sandbox bridge intentionally
-# leaves Docker's ICC setting at its default because gVisor sandboxes need
-# same-bridge access to sandbox-dns.
-#
-# Inserted last so iptables -I lands it at position 1, ahead of the DROPs.
-iptables -I DOCKER-USER -s "$SUBNET" -d "$SUBNET" \
-  -m comment --comment "$COMMENT_TAG" -j RETURN
-
-# Persist across reboots if iptables-persistent is installed.
-if command -v netfilter-persistent >/dev/null 2>&1; then
-  netfilter-persistent save >/dev/null
+HOOK_JUMPS_TO_REMOVE=-1
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
+  || [ -n "$(iptables -S FORWARD | first_rule_before FORWARD "-j DOCKER-USER")" ]; then
+  HOOK_JUMPS_TO_REMOVE="$(iptables -S FORWARD | grep -cxF -- "-A FORWARD -j DOCKER-USER" || true)"
 fi
 
-echo "Applied sandbox egress block ($NETWORK, $SUBNET):"
-iptables -L DOCKER-USER -n --line-numbers | grep "$COMMENT_TAG" || true
+# The ALLOW chain belongs to sandbox-netpolicy.sh. Create it if missing.
+# Outside boot mode never flush it here: it holds the live per-session pairs,
+# and is populated for the containers already on the bridge before the
+# isolation chain can drop anything. At boot it is emptied instead (below):
+# entries saved for the previous boot's addresses must not apply to whatever
+# gets those addresses now.
+iptables -N "$ALLOW_CHAIN" 2>/dev/null || true
+if [ "$BOOT" -eq 0 ]; then
+  "$NETPOLICY_SCRIPT" sync "$NETWORK"
+fi
+
+# Drop IPv6 between ports of this bridge first, so an ip6tables failure
+# aborts before any IPv4 rule changes. Replace any previous copy of the rule
+# (so reruns stay idempotent) and put the new one first in a single
+# ip6tables-restore transaction: there is never a moment without the drop,
+# and a failed update keeps the old one.
+OLD_IP6_RULES="$(ip6tables -S FORWARD | rules_with_tag "$COMMENT_TAG")"
+{
+  echo "*filter"
+  if [ -n "$OLD_IP6_RULES" ]; then
+    printf '%s\n' "$OLD_IP6_RULES" | sed 's/^-A /-D /'
+  fi
+  echo "-I FORWARD 1 $(ipv6_rule)"
+  echo "COMMIT"
+} | ip6tables-restore --noflush
+
+# Snapshot this network's existing DOCKER-USER rules before starting the
+# transaction (iptables-restore may hold the xtables lock while it reads).
+OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG")"
+
+# One transaction: rebuild the isolation chain, remove this network's old
+# DOCKER-USER rules (including the pre-VIR-260 blanket same-subnet RETURN),
+# and insert the new ones at the top so Docker's own rules can't shadow them.
+#
+# The same-bridge jump comes first so intra-bridge traffic is decided by the
+# isolation chain (ACCEPT or DROP) and never reaches the RFC1918 drops below,
+# which would otherwise drop it because the bridge subnet is itself private.
+# It matches by bridge interface (in and out on the same bridge), not by
+# subnet, so broadcast and multicast between containers are covered too.
+{
+  echo "*filter"
+  if [ "$HOOK_JUMPS_TO_REMOVE" -ge 0 ]; then
+    for ((i = 0; i < HOOK_JUMPS_TO_REMOVE; i++)); do
+      echo "-D FORWARD -j DOCKER-USER"
+    done
+    echo "-I FORWARD 1 -j DOCKER-USER"
+  fi
+  if [ "$BOOT" -eq 1 ]; then
+    echo ":$ALLOW_CHAIN - [0:0]"
+  fi
+  echo ":$ISOLATION_CHAIN - [0:0]"
+  isolation_rules | sed "s/^/-A $ISOLATION_CHAIN /"
+  if [ -n "$OLD_DOCKER_USER_RULES" ]; then
+    printf '%s\n' "$OLD_DOCKER_USER_RULES" | sed 's/^-A /-D /'
+  fi
+  position=1
+  while IFS= read -r rule; do
+    echo "-I DOCKER-USER $position $rule"
+    position=$((position + 1))
+  done < <(docker_user_rules)
+  echo "COMMIT"
+} | iptables-restore --noflush
+
+# Fail fast if FORWARD can't reach the isolation chain at all.
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null \
+  || ! iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG" | grep -q -- "-j $ISOLATION_CHAIN\$"; then
+  echo "ERROR: FORWARD does not reach the $NETWORK isolation chain; isolation is not enforced." >&2
+  exit 1
+fi
+
+# Make bridged traffic traverse iptables/ip6tables. Done after the rules are
+# in place so enabling it can't expose a window with no isolation chain.
+modprobe br_netfilter
+sysctl -q -w net.bridge.bridge-nf-call-iptables=1
+sysctl -q -w net.bridge.bridge-nf-call-ip6tables=1
+for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
+  if [ "$(cat "$BR_NETFILTER_SYSCTL_DIR/$key" 2>/dev/null || true)" != "1" ]; then
+    echo "ERROR: net.bridge.$key is not 1; intra-bridge isolation would not be enforced." >&2
+    exit 1
+  fi
+done
+# Full read-only check of the result before recording it as good.
+if ! verify_isolation; then
+  echo "ERROR: $NETWORK isolation did not verify after applying it." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$MODULES_LOAD_FILE")" "$(dirname "$SYSCTL_FILE")"
+printf 'br_netfilter\n' > "$MODULES_LOAD_FILE"
+cat > "$SYSCTL_FILE" <<'SYSCTL'
+# Managed by 143 sandbox-firewall.sh: sandbox bridge isolation rules only
+# apply to bridged traffic when these are enabled.
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+SYSCTL
+
+if [ "$BOOT" -eq 0 ]; then
+  # Record what boot mode needs to rebuild these rules before Docker starts.
+  mkdir -p "$FIREWALL_STATE_DIR"
+  printf 'SUBNET=%s\nDNS_IP=%s\nBRIDGE_IF=%s\n' "$SUBNET" "$DNS_IP" "$BRIDGE_IF" > "$STATE_FILE.tmp"
+  mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+
+  # Persist across reboots if iptables-persistent is installed. Drop the
+  # allow-list entries from the saved copy: they name live containers, and a
+  # later restore of this file must not revive grants for addresses Docker has
+  # since reassigned. The watcher rebuilds them from live state.
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null
+    strip_saved_allow_lists
+  fi
+fi
+
+echo "Applied sandbox isolation and egress rules ($NETWORK, $SUBNET, dns $DNS_IP):"
+iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG" || true
+iptables -S "$ISOLATION_CHAIN" || true

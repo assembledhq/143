@@ -81,7 +81,10 @@ runcmd:
 
   # Reconcile worker host invariants before the first compose up. This is the
   # same idempotent path used by provision.sh, deploy.sh, and manual repair.
-  - /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox
+  # The marker gates the first compose up below: cloud-init runs later
+  # commands even when one fails, and the worker must not start on bridges
+  # whose isolation didn't install.
+  - /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox && touch /run/143-host-reconciled
   - mkdir -p /var/cache/143/preview-dependency-cache
   - chown 1000:1000 /var/cache/143/preview-dependency-cache
   - chmod 0750 /var/cache/143/preview-dependency-cache
@@ -94,7 +97,7 @@ runcmd:
   - su - deploy -c 'cat /opt/143/.env.local >> /opt/143/.env'
 
   # Start the worker
-  - su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --remove-orphans'
+  - test -f /run/143-host-reconciled && su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --remove-orphans'
 
 write_files:
   # Workers need the shared encrypted production env and age key because the

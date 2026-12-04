@@ -27,6 +27,13 @@ import (
 // adopted by reconciliation.
 const PreviewInfrastructureManagedLabel = "com.143.preview.infrastructure"
 
+// infrastructureSandboxLabel names the sandbox container an infrastructure
+// container serves. deploy/scripts/sandbox-netpolicy.sh reads it so that only
+// that sandbox can reach the container through the worker bridge's
+// default-deny isolation. (Session matching applies only to infrastructure
+// created before this label existed.)
+const infrastructureSandboxLabel = "com.143.preview.sandbox-id"
+
 const (
 	infrastructureLabelVersion         = "v1"
 	infrastructureOrgLabel             = "com.143.preview.org-id"
