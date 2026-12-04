@@ -6845,16 +6845,16 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.fallbackStopRequested",
-      "source_sha256": "522e74f28c85d1cbe9e51d3d4f86980745b604b3a593ce44fc711a80452eddc5",
+      "source_sha256": "a776deb6dcf8be5eab4988c1d3d2969383bba23e705de4e0199f176d70802739",
       "operation": "Orchestrator.fallbackStopRequested: indirect lifecycle caller",
       "owner": "Orchestrator in internal/services/agent",
-      "predicate": "Read-only stop gate for the rate-limit fallback: session registry stop reason, then honorPendingCancelRequest(org,session), then the thread cancel registry flag and the thread's cancel_requested_at/cancelled status.",
+      "predicate": "Stop gate for the rate-limit fallback: session registry stop reason, then honorPendingCancelRequest(org,session), then the thread cancel registry flag and the thread's cancel_requested_at/cancelled status. A confirmed tab cancel is recorded as user_cancel on this run's cancel-registry scope (recordTabCancel) so settlement takes the cancellation path.",
       "lock": "No local transaction/SQL lock syntax; delegated candidate boundary: o.honorPendingCancelRequest -> internal/services/agent/orchestrator.go:Orchestrator.honorPendingCancelRequest",
-      "stale_result": "Only suppresses a fallback re-execution; a consumed pending request is delivered as a user cancel through the existing registry. A failed thread read counts as stopping.",
+      "stale_result": "Suppresses a fallback re-execution. Pending session and confirmed tab cancels become user_cancel in the local registry only; no durable state is written. A failed thread read skips the fallback without recording a cancel.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Inherits honorPendingCancelRequest's contract; convert with it when cancel intents carry an exact target turn.",
       "evidence": [
-        "internal/services/agent/orchestrator.go:7892",
+        "internal/services/agent/orchestrator.go:7896",
         "Discovered: indirect-caller",
         "Boundary/call candidate: o.honorPendingCancelRequest -> internal/services/agent/orchestrator.go:Orchestrator.honorPendingCancelRequest"
       ]

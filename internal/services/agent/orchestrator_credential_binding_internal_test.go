@@ -337,16 +337,19 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 		sessionStop    StopReason
 		pendingRequest bool
 		registryStop   bool
+		sessionRun     bool
 		thread         models.SessionThread
 		readErr        error
 		want           bool
+		wantCancel     bool
 	}{
 		{name: "running turn without a cancel", thread: models.SessionThread{Status: models.ThreadStatusRunning}},
 		{name: "session stop", sessionStop: StopReasonUserCancel, want: true},
-		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true},
-		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true},
-		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true},
-		{name: "thread already cancelled", thread: models.SessionThread{Status: models.ThreadStatusCancelled}, want: true},
+		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
+		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
+		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
+		{name: "stored tab cancel on a run without a thread scope", sessionRun: true, thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
+		{name: "thread already cancelled", thread: models.SessionThread{Status: models.ThreadStatusCancelled}, want: true, wantCancel: true},
 		{name: "cancellation state unreadable", readErr: errors.New("database unavailable"), want: true},
 		{name: "turn without a thread", noThread: true},
 	}
@@ -362,7 +365,11 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			}
 			sessionID := uuid.New()
 			sessions := NewCancelRegistry(zerolog.Nop())
-			sessions.Register(sessionID, func() {}, DefaultCancellationSpec)
+			if tt.sessionRun {
+				sessions.Register(sessionID, func() {}, DefaultCancellationSpec)
+			} else {
+				sessions.RegisterScoped(sessionID, threadID, func() {}, DefaultCancellationSpec)
+			}
 			o := &Orchestrator{
 				cancels:        sessions,
 				sessions:       fallbackStopSessionStore{pending: tt.pendingRequest},
@@ -375,9 +382,11 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			}
 			stop := o.fallbackStopRequested(context.Background(), uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, zerolog.Nop())
 			require.Equal(t, tt.want, stop(), "the fallback should see every way the turn can be stopping")
-			if tt.pendingRequest {
-				require.Equal(t, StopReasonUserCancel, sessions.StopReason(sessionID), "a pending request should be delivered as a user cancel so the turn settles as cancelled")
+			wantReason := StopReasonNone
+			if tt.wantCancel {
+				wantReason = StopReasonUserCancel
 			}
+			require.Equal(t, wantReason, sessions.StopReason(sessionID), "confirmed cancels should settle the turn as cancelled; an unreadable state should not")
 		})
 	}
 }

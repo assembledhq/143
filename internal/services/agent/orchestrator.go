@@ -7883,12 +7883,16 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 
 // fallbackStopRequested reports that a turn is being stopped: a stop recorded
 // in the session registry, a durable session cancel request that has not
-// reached this worker yet (delivered here through the usual cancellation
-// handling), a tab cancel delivered to the thread's run, or a tab cancel
-// already stored on the thread that this worker's executor heartbeat has not
-// observed yet. A start clears the stored tab mark, so a set mark belongs to
-// the current turn. A failed tab read counts as stopping: ending the turn rate
-// limited is safer than replaying a cancelled one.
+// reached this worker yet, a tab cancel delivered to the thread's run, or a tab
+// cancel already stored on the thread that this worker's executor heartbeat has
+// not observed yet. A start clears the stored tab mark, so a set mark belongs
+// to the current turn.
+//
+// Pending session and confirmed tab cancels are recorded as a user cancel for
+// this run, so the turn settles through the usual cancellation path (with its
+// workspace snapshot) instead of as a failure. A failed thread read only skips
+// the fallback: ending the turn rate limited is safer than replaying a turn
+// that may have been cancelled, but it is not reported as a cancel.
 func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, log zerolog.Logger) func() bool {
 	return func() bool {
 		if sessionStop() != StopReasonNone {
@@ -7901,6 +7905,7 @@ func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, session
 			return false
 		}
 		if o.threadCancels.StopRequested(*threadID) {
+			o.recordTabCancel(sessionID, *threadID)
 			return true
 		}
 		if o.sessionThreads == nil {
@@ -7911,7 +7916,23 @@ func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, session
 			log.Warn().Err(err).Str("thread_id", threadID.String()).Msg("could not read tab cancellation before rate-limit fallback; not retrying")
 			return true
 		}
-		return thread.CancelRequestedAt != nil || thread.Status == models.ThreadStatusCancelled
+		if thread.CancelRequestedAt == nil && thread.Status != models.ThreadStatusCancelled {
+			return false
+		}
+		o.recordTabCancel(sessionID, *threadID)
+		return true
+	}
+}
+
+// recordTabCancel records a confirmed tab cancel as a user cancel for this
+// thread's run. A run registered without a thread scope is this turn's only
+// run, so its session-level entry takes the stop.
+func (o *Orchestrator) recordTabCancel(sessionID, threadID uuid.UUID) {
+	if o.cancels == nil {
+		return
+	}
+	if !o.cancels.RequestStopScoped(sessionID, threadID, StopReasonUserCancel, 30*time.Second) {
+		o.cancels.RequestStopScoped(sessionID, uuid.Nil, StopReasonUserCancel, 30*time.Second)
 	}
 }
 
