@@ -556,20 +556,45 @@ func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 		return h.exitCode, nil
 	}
 	inspect, err := h.provider.client.ContainerExecInspect(ctx, h.execID)
-	if err != nil {
-		return -1, fmt.Errorf("inspect interactive exec: %w", err)
-	}
-	if inspect.Running {
-		confirmCtx, cancel := context.WithTimeout(ctx, h.exitConfirmTimeout)
-		defer cancel()
-		inspect, err = waitForExecExit(confirmCtx, h.provider.client, h.execID)
+	if err != nil || inspect.Running {
+		inspect, err = h.confirmExecStopped(ctx)
 		if err != nil {
-			return -1, fmt.Errorf("interactive exec still running after its output closed: %w", err)
+			return -1, err
 		}
 	}
 	h.exitCode = inspect.ExitCode
 	h.exitChecked = true
 	return h.exitCode, nil
+}
+
+// confirmExecStopped polls inspect for up to exitConfirmTimeout, riding out
+// transient inspection errors. It returns ErrInteractiveExecStillRunning only
+// when Docker's last answer was that the exec is still running.
+func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context) (container.ExecInspect, error) {
+	confirmCtx, cancel := context.WithTimeout(ctx, h.exitConfirmTimeout)
+	defer cancel()
+	ticker := time.NewTicker(execPollInterval)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		select {
+		case <-confirmCtx.Done():
+			if lastErr != nil {
+				return container.ExecInspect{}, fmt.Errorf("inspect interactive exec: %w", lastErr)
+			}
+			return container.ExecInspect{}, fmt.Errorf("%w: %w", agent.ErrInteractiveExecStillRunning, confirmCtx.Err())
+		case <-ticker.C:
+			inspect, err := h.provider.client.ContainerExecInspect(confirmCtx, h.execID)
+			switch {
+			case err != nil:
+				lastErr = err
+			case !inspect.Running:
+				return inspect, nil
+			default:
+				lastErr = nil
+			}
+		}
+	}
 }
 
 // Close releases the hijacked connection and any pidfile scratch state.

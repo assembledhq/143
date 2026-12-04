@@ -6165,7 +6165,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.ContinueSession",
-      "source_sha256": "480d3d75e8a096feda98aa9050b08af833ad6bacd6f73e171929b186596e51d8",
+      "source_sha256": "5f0003d9d251d19edeed5c1c3a5e3f5c0e24b68608a2bbd1cd53ae4e594d4aa6",
       "operation": "ordinary/specialist continuation runtime projections and retry fallbacks",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "Selected continuation/input has several preflight checks; network/auth/wrong-node/reuse/start failures write generic idle/pending/fallbackStatus; fallback depends captured session state, not durable epoch. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6318,7 +6318,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.RunAgent",
-      "source_sha256": "db551d8435e83432daedea9f77e8c7f4dfbee235c2590c017a0b50491b682c3a",
+      "source_sha256": "d14cf3ed6a631596b99b595b1f54d8e217fd38ed438a94d47f5da6fb3a77f5a5",
       "operation": "initial runtime running/success/failure projections",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "beginRuntimeControl writes running; primary thread generic running; sandbox-hold loser diagnoses preview/stale container then generic pending. Completion may generic thread result. Direct UpdateSandboxState calls use only org/session: startup advertises running, and failure paths may restore a captured sandbox state without current key/container/epoch CAS. Pre-execution credential lookup failures delegate to executionCredentialLookupError before missing-credential handling. Post-execution fallback/probe lookup failures preserve the original execution result and normal settlement; they do not register a lookup retry hook.",
@@ -6848,9 +6848,9 @@
       "source_sha256": "a776deb6dcf8be5eab4988c1d3d2969383bba23e705de4e0199f176d70802739",
       "operation": "Orchestrator.fallbackStopRequested: indirect lifecycle caller",
       "owner": "Orchestrator in internal/services/agent",
-      "predicate": "Stop gate for the rate-limit fallback: session registry stop reason, then honorPendingCancelRequest(org,session), then the thread cancel registry flag and the thread's cancel_requested_at/cancelled status. A confirmed tab cancel is recorded as user_cancel on this run's cancel-registry scope (recordTabCancel) so settlement takes the cancellation path.",
+      "predicate": "Stop gate for the rate-limit fallback: session registry stop reason, then honorPendingCancelRequest(org,session), then the thread cancel registry flag and the thread's cancel_requested_at/cancelled status. A confirmed cancel calls onCancel, which cancels only the executing run's context with ErrUserCancelCause so settlement takes the cancellation path; ContinueSession then returns ErrSessionCancelled so the worker skips post-success actions.",
       "lock": "No local transaction/SQL lock syntax; delegated candidate boundary: o.honorPendingCancelRequest -> internal/services/agent/orchestrator.go:Orchestrator.honorPendingCancelRequest",
-      "stale_result": "Suppresses a fallback re-execution. Pending session and confirmed tab cancels become user_cancel in the local registry only; no durable state is written. A failed thread read skips the fallback without recording a cancel.",
+      "stale_result": "Suppresses a fallback re-execution. A pending session cancel is consumed and delivered session-wide as usual; a tab cancel only cancels the executing run, so sibling scopes are untouched. No durable state is written. A failed thread read skips the fallback without cancelling the run.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Inherits honorPendingCancelRequest's contract; convert with it when cancel intents carry an exact target turn.",
       "evidence": [

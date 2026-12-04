@@ -7693,6 +7693,66 @@ func TestContinueSession_CancelledTabKeepsParentConversation(t *testing.T) {
 	}
 }
 
+func TestContinueSession_TabCancelSeenBeforeFallbackIsReportedAsCancelled(t *testing.T) {
+	t.Parallel()
+
+	orgID := testOrg()
+	threadID := uuid.New()
+	issue := testIssue(orgID)
+	issue.Source = models.IssueSourceManual
+	session := testRun(orgID, issue.ID)
+	session.Origin = models.SessionOriginManual
+	session.InteractionMode = models.SessionInteractionModeInteractive
+	session.ValidationPolicy = models.SessionValidationPolicyOnSessionEnd
+	session.Status = models.SessionStatusIdle
+	session.CurrentTurn = 1
+	session.SnapshotKey = strPtr("snapshots/test/session.tar")
+	session.PrimaryThreadID = &threadID
+
+	threads := &mockSessionThreadStore{}
+	d := defaultDeps()
+	d.cancels = agent.NewCancelRegistry(zerolog.Nop())
+	d.sessionThreads = threads
+	d.issues.issue = issue
+	d.messages.messages = []models.SessionMessage{{
+		ID: 1, SessionID: session.ID, OrgID: orgID, ThreadID: &threadID, TurnNumber: 2,
+		Role: models.MessageRoleUser, Content: "Please push the fix.",
+	}}
+	d.snapshots.data = map[string][]byte{*session.SnapshotKey: []byte("restored-snapshot")}
+	d.provider.RestoreFn = func(_ context.Context, _ *agent.Sandbox, reader io.Reader) error {
+		_, err := io.ReadAll(reader)
+		return err
+	}
+	d.provider.SnapshotFn = func(context.Context, *agent.Sandbox) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("cancelled-turn-snapshot"))), nil
+	}
+	d.provider.ExecFn = func(_ context.Context, _ *agent.Sandbox, cmd string, _, _ io.Writer) (int, error) {
+		if strings.HasPrefix(cmd, "git ") {
+			return 0, nil
+		}
+		return 1, errors.New("exec not available in test")
+	}
+	executions := 0
+	d.adapter.executeFn = func(context.Context, *agent.Sandbox, *agent.AgentPrompt, chan<- agent.LogEntry) (*agent.AgentResult, error) {
+		executions++
+		// The user cancels the tab while the throttled attempt is stopping;
+		// the stored cancel has not reached the executor heartbeat yet.
+		requested := time.Now()
+		threads.mu.Lock()
+		threads.getByIDResult = &models.SessionThread{ID: threadID, SessionID: session.ID, OrgID: orgID, Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}
+		threads.mu.Unlock()
+		throttled := "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"
+		return &agent.AgentResult{ExitCode: 130, Error: throttled, CredentialFailure: &agent.CredentialFailureSignal{RateLimited: true, Message: throttled}}, nil
+	}
+
+	err := buildOrchestrator(d).ContinueSession(context.Background(), session, &agent.ContinueSessionOptions{ThreadID: &threadID})
+	require.ErrorIs(t, err, agent.ErrSessionCancelled, "the worker should see a cancel, not a successful turn that runs post-success actions")
+	require.Equal(t, 1, executions, "the cancelled turn must not be replayed on a fallback credential")
+	turnUpdates := d.sessions.getTurnUpdates()
+	require.Len(t, turnUpdates, 1, "the cancelled turn should return the session to idle")
+	require.NotEmpty(t, turnUpdates[0].snapshotKey, "the cancelled turn should keep its workspace snapshot")
+}
+
 func TestContinueSession_ContextCanceledWithoutUserCancelIsInterruptedNotCancelled(t *testing.T) {
 	t.Parallel()
 

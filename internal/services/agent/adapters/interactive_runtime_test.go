@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -541,7 +542,8 @@ func TestRunInteractiveCommand_UnconfirmedAbortDestroysSandbox(t *testing.T) {
 	}{
 		{name: "confirmed force-stop keeps the sandbox"},
 		{name: "failed force-stop with a confirmed exit keeps the sandbox", killErr: errors.New("inspect signal helper: exec failed")},
-		{name: "exit Docker cannot confirm destroys the sandbox", waitErr: errors.New("interactive exec still running after its output closed"), wantDestroyed: true},
+		{name: "exec still reported running destroys the sandbox", waitErr: fmt.Errorf("%w: deadline exceeded", agent.ErrInteractiveExecStillRunning), wantDestroyed: true},
+		{name: "inconclusive inspection keeps the sandbox", waitErr: errors.New("inspect interactive exec: daemon unavailable")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

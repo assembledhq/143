@@ -3991,7 +3991,7 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 			return StopReasonNone
 		}
 		return o.cancels.StopReason(run.ID)
-	}, log)
+	}, func() { cancel(ErrUserCancelCause) }, log)
 	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runStopRequested, runtimeTracker, log)
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
@@ -6194,9 +6194,13 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	// 6c. Shed the just-picked credential when the (post-retry) result shows
 	// rate-limit or auth-rejected signals. Same semantics as the entry-turn
 	// path above; see shedOnRunResult.
+	cancelledBeforeFallback := false
 	if codeReviewTurn == nil {
 		continueStopRequested := o.fallbackStopRequested(ctx, session.OrgID, session.ID, threadID, func() StopReason {
 			return o.continueStopReason(session, threadID)
+		}, func() {
+			cancelledBeforeFallback = true
+			cancel(ErrUserCancelCause)
 		}, log)
 		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, continueStopRequested, runtimeTracker, log)
 	}
@@ -6299,6 +6303,11 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		reportThreadAgentSessionID(opts, result)
 		o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, cancelScope, activityExecution, log)
 		drainAfterRelease = true
+		if cancelledBeforeFallback {
+			// The worker has not seen this cancel yet. Report it so the worker
+			// settles the cancel instead of running post-success actions.
+			return fmt.Errorf("%w: observed before a rate-limit fallback", ErrSessionCancelled)
+		}
 		return nil
 	}
 	if systemStopReason == StopReasonWorkerDrain {
@@ -7888,24 +7897,27 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 // not observed yet. A start clears the stored tab mark, so a set mark belongs
 // to the current turn.
 //
-// Pending session and confirmed tab cancels are recorded as a user cancel for
-// this run, so the turn settles through the usual cancellation path (with its
-// workspace snapshot) instead of as a failure. A failed thread read only skips
-// the fallback: ending the turn rate limited is safer than replaying a turn
-// that may have been cancelled, but it is not reported as a cancel.
-func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, log zerolog.Logger) func() bool {
+// A cancel found here has not been delivered through the usual path, so
+// onCancel delivers it to the executing run (cancelling its context with
+// ErrUserCancelCause) and the turn settles as cancelled, with its workspace
+// snapshot. A pending session cancel also goes to every scope of the session,
+// as any session cancel does. A failed thread read only skips the fallback:
+// ending the turn rate limited is safer than replaying a turn that may have
+// been cancelled, but it is not reported as a cancel.
+func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, onCancel func(), log zerolog.Logger) func() bool {
 	return func() bool {
 		if sessionStop() != StopReasonNone {
 			return true
 		}
 		if o.honorPendingCancelRequest(ctx, orgID, sessionID, log) {
+			onCancel()
 			return true
 		}
 		if threadID == nil || *threadID == uuid.Nil {
 			return false
 		}
 		if o.threadCancels.StopRequested(*threadID) {
-			o.recordTabCancel(sessionID, *threadID)
+			onCancel()
 			return true
 		}
 		if o.sessionThreads == nil {
@@ -7919,20 +7931,8 @@ func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, session
 		if thread.CancelRequestedAt == nil && thread.Status != models.ThreadStatusCancelled {
 			return false
 		}
-		o.recordTabCancel(sessionID, *threadID)
+		onCancel()
 		return true
-	}
-}
-
-// recordTabCancel records a confirmed tab cancel as a user cancel for this
-// thread's run. A run registered without a thread scope is this turn's only
-// run, so its session-level entry takes the stop.
-func (o *Orchestrator) recordTabCancel(sessionID, threadID uuid.UUID) {
-	if o.cancels == nil {
-		return
-	}
-	if !o.cancels.RequestStopScoped(sessionID, threadID, StopReasonUserCancel, 30*time.Second) {
-		o.cancels.RequestStopScoped(sessionID, uuid.Nil, StopReasonUserCancel, 30*time.Second)
 	}
 }
 

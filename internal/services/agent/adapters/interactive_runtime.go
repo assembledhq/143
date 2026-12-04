@@ -258,12 +258,13 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	abortWg.Wait()
 
 	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr, ForceStopFailed: forceStopFailed}
-	// An aborted command whose exit the provider could not confirm may still
-	// be running and writing to the workspace. Destroy the sandbox so no
-	// later turn reuses it. A confirmed exit leaves the sandbox to the usual
-	// holder-aware cleanup even if a signal helper errored, and a Wait error
-	// after the caller's own cancellation is left to its cancel handling.
-	if aborted && waitErr != nil && ctx.Err() == nil {
+	// An aborted command the provider still reports running may keep writing
+	// to the workspace. Destroy the sandbox so no later turn reuses it. A
+	// confirmed exit (even after a signal helper error) or an inconclusive
+	// inspection leaves the sandbox to the usual holder-aware cleanup, and a
+	// Wait error after the caller's own cancellation is left to its cancel
+	// handling.
+	if aborted && errors.Is(waitErr, agent.ErrInteractiveExecStillRunning) && ctx.Err() == nil {
 		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
 		result.DestroyErr = provider.Destroy(destroyCtx, sandbox)
 		cancel()

@@ -348,7 +348,7 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
 		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
 		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
-		{name: "stored tab cancel on a run without a thread scope", sessionRun: true, thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
+		{name: "stored tab cancel leaves sibling scopes alone", sessionRun: true, thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
 		{name: "thread already cancelled", thread: models.SessionThread{Status: models.ThreadStatusCancelled}, want: true, wantCancel: true},
 		{name: "cancellation state unreadable", readErr: errors.New("database unavailable"), want: true},
 		{name: "turn without a thread", noThread: true},
@@ -363,13 +363,14 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			if tt.registryStop {
 				require.True(t, threads.CancelThreadTurn(threadID, 2), "the tab cancel should reach the running turn")
 			}
-			sessionID := uuid.New()
+			sessionID, siblingID := uuid.New(), uuid.New()
 			sessions := NewCancelRegistry(zerolog.Nop())
 			if tt.sessionRun {
 				sessions.Register(sessionID, func() {}, DefaultCancellationSpec)
 			} else {
 				sessions.RegisterScoped(sessionID, threadID, func() {}, DefaultCancellationSpec)
 			}
+			sessions.RegisterScoped(sessionID, siblingID, func() {}, DefaultCancellationSpec)
 			o := &Orchestrator{
 				cancels:        sessions,
 				sessions:       fallbackStopSessionStore{pending: tt.pendingRequest},
@@ -380,13 +381,19 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			if !tt.noThread {
 				thread = &threadID
 			}
-			stop := o.fallbackStopRequested(context.Background(), uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, zerolog.Nop())
+			runCancelled := 0
+			stop := o.fallbackStopRequested(context.Background(), uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, func() { runCancelled++ }, zerolog.Nop())
 			require.Equal(t, tt.want, stop(), "the fallback should see every way the turn can be stopping")
-			wantReason := StopReasonNone
+			wantRunCancelled := 0
 			if tt.wantCancel {
-				wantReason = StopReasonUserCancel
+				wantRunCancelled = 1
 			}
-			require.Equal(t, wantReason, sessions.StopReason(sessionID), "confirmed cancels should settle the turn as cancelled; an unreadable state should not")
+			require.Equal(t, wantRunCancelled, runCancelled, "confirmed cancels should settle the executing run as cancelled; an unreadable state should not")
+			wantSibling := StopReasonNone
+			if tt.pendingRequest {
+				wantSibling = StopReasonUserCancel
+			}
+			require.Equal(t, wantSibling, sessions.StopReasonScoped(sessionID, siblingID), "only a session cancel should reach a sibling scope; a tab cancel stays on its own run")
 		})
 	}
 }

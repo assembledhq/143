@@ -2315,14 +2315,18 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name          string
-		runningProbes int
-		wantExit      int
-		wantErr       bool
+		name           string
+		runningProbes  int
+		failingProbes  int
+		wantExit       int
+		wantErr        bool
+		wantStillAlive bool
 	}{
 		{name: "exec already stopped", runningProbes: 0, wantExit: 137},
 		{name: "exec stops while Wait polls", runningProbes: 3, wantExit: 137},
-		{name: "exec never stops", runningProbes: -1, wantErr: true},
+		{name: "transient inspection errors before the exec reports stopped", failingProbes: 3, wantExit: 137},
+		{name: "exec never stops", runningProbes: -1, wantErr: true, wantStillAlive: true},
+		{name: "inspection never answers", failingProbes: -1, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2341,6 +2345,9 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				probes++
+				if tt.failingProbes < 0 || probes <= tt.failingProbes {
+					return container.ExecInspect{}, errors.New("daemon briefly unavailable")
+				}
 				if tt.runningProbes < 0 || probes <= tt.runningProbes {
 					// A running exec reports no exit code yet.
 					return container.ExecInspect{Running: true, ExitCode: 0}, nil
@@ -2362,7 +2369,8 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 
 			exit, err := h.Wait(context.Background())
 			if tt.wantErr {
-				require.ErrorContains(t, err, "still running", "Wait should not report an exit code for an exec Docker still reports running")
+				require.Error(t, err, "Wait should not report an exit code it could not confirm")
+				require.Equal(t, tt.wantStillAlive, errors.Is(err, agent.ErrInteractiveExecStillRunning), "only an exec Docker reports running should be reported as still running")
 				require.Equal(t, -1, exit, "an unconfirmed exit should not carry an exit code")
 				return
 			}
