@@ -26,8 +26,8 @@ func (s *CodeReviewStore) StageLegacyCodeReviewPublication(ctx context.Context, 
 }
 
 // RestageUnsentLegacyApproval replaces a proven unsent approval immediately
-// before sending the revalidated non-approval. The replacement clears prior
-// send proof, so a crash after this commit requires receipt reconciliation.
+// before sending the revalidated non-approval. The new payload remains known
+// unsent until the controller begins the next provider attempt.
 func (s *CodeReviewStore) RestageUnsentLegacyApproval(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string, publication json.RawMessage) error {
 	var id uuid.UUID
 	return s.db.QueryRow(ctx, `
@@ -41,7 +41,8 @@ func (s *CodeReviewStore) RestageUnsentLegacyApproval(ctx context.Context, orgID
 		  AND ($6::jsonb)#>>'{Request,Decision}' IN ('comment_only', 'needs_human_review', 'blocked')
 		  AND ($6::jsonb)#>>'{Request,HeadSHA}' = payload#>>'{legacy_publication,Request,HeadSHA}'
 		  AND ($6::jsonb)#>>'{Request,OutputKey}' = $5
-		  AND NOT ($6::jsonb ?| ARRAY['no_write_attempted', 'formal_approval_not_attempted'])
+		  AND ($6::jsonb)->'no_write_attempted' = 'true'::jsonb
+		  AND NOT ($6::jsonb ? 'formal_approval_not_attempted')
 		  AND EXISTS (
 		      SELECT 1 FROM code_review_session_metadata m
 		      WHERE m.org_id=$1 AND m.session_id=$4::uuid AND m.review_output_key=$5
@@ -49,6 +50,41 @@ func (s *CodeReviewStore) RestageUnsentLegacyApproval(ctx context.Context, orgID
 		  )
 		RETURNING id
 	`, orgID, jobID, token, sessionID, outputKey, publication).Scan(&id)
+}
+
+// BeginLegacyCodeReviewPublicationSend consumes prior knowledge that the
+// provider has not received a write. This update must commit before the send.
+func (s *CodeReviewStore) BeginLegacyCodeReviewPublicationSend(ctx context.Context, orgID, jobID, token, sessionID uuid.UUID, outputKey string) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `
+		UPDATE jobs
+		SET payload = jsonb_set(payload, '{legacy_publication}',
+			(payload->'legacy_publication') || jsonb_build_object(
+				'no_write_attempted', false, 'formal_approval_not_attempted', false, 'send_attempt_token', $3::uuid))
+		WHERE org_id=$1 AND id=$2 AND lock_token=$3 AND status='running' AND job_type='run_code_review'
+		  AND lease_expires_at > clock_timestamp()
+		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
+		  AND (payload#>'{legacy_publication,no_write_attempted}' = 'true'::jsonb
+		       OR payload#>'{legacy_publication,formal_approval_not_attempted}' = 'true'::jsonb)
+		RETURNING id
+	`, orgID, jobID, token, sessionID, outputKey).Scan(&id)
+}
+
+// RestoreLegacyCodeReviewUnstartedSend restores the affirmative facts consumed
+// by a locally aborted send, even if its lease has since expired. The caller
+// must still hold the PR publication lock and have made no provider call.
+func (s *CodeReviewStore) RestoreLegacyCodeReviewUnstartedSend(ctx context.Context, orgID, jobID, attemptToken, sessionID uuid.UUID, outputKey string, noWrite, noFormal bool) error {
+	var id uuid.UUID
+	return s.db.QueryRow(ctx, `
+		UPDATE jobs
+		SET payload = jsonb_set(payload, '{legacy_publication}',
+			((payload->'legacy_publication') - 'send_attempt_token') || jsonb_build_object(
+				'no_write_attempted', $6::boolean, 'formal_approval_not_attempted', $7::boolean))
+		WHERE org_id=$1 AND id=$2 AND job_type='run_code_review'
+		  AND payload->>'session_id'=$4::text AND payload->>'review_output_key'=$5
+		  AND payload#>>'{legacy_publication,send_attempt_token}'=$3::text
+		RETURNING id
+	`, orgID, jobID, attemptToken, sessionID, outputKey, noWrite, noFormal).Scan(&id)
 }
 
 // LockLegacyCodeReviewPublicationJob holds the exact live controller lease.

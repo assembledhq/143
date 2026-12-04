@@ -1138,6 +1138,9 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 			return
 		}
 		var conflict *codereviewsvc.CodeReviewPolicyRestoreConflictError
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
+			return
+		}
 		var validationErr *models.CodeReviewPolicyValidationError
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):

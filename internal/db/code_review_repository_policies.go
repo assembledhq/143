@@ -468,6 +468,7 @@ func (s *CodeReviewStore) EditRepositoryReviewPolicy(
 	}
 	result := state.forEditor(repoID)
 	result.EditPolicyID = &record.ID
+	result.EditChangeKind = record.RepositoryChangeKind
 	result.ChangedKeys = changedKeys
 	return result, nil
 }
@@ -635,6 +636,7 @@ func (s *CodeReviewStore) ListRepositoryReviewPolicyVersions(
 	if limit <= 0 {
 		limit = 25
 	}
+	limit = min(limit, 50)
 	rows, err := s.db.Query(ctx, `
 		SELECT `+codeReviewPolicyColumns+`,
 			(SELECT version FROM code_review_policies base WHERE base.org_id = p.org_id AND base.id = p.base_org_policy_id)

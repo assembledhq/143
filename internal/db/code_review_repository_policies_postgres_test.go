@@ -182,8 +182,8 @@ func TestCodeReviewRepositoryPolicyPostgresLifecycle(t *testing.T) {
 	}}, updated.PropagatedRepositoryVersions, "organization audit metadata should identify the committed child transition")
 
 	reset, err := store.EditRepositoryReviewPolicy(ctx, orgID, repoA,
-		models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: propagated.Revision, Reset: true}, nil, nil)
-	require.NoError(t, err, "reset should create a durable revision")
+		models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: propagated.Revision, Inherit: propagated.OverriddenKeys}, nil, nil)
+	require.NoError(t, err, "inheriting every remaining override should create a durable reset revision")
 	require.Equal(t, &updated.ID, reset.EffectivePolicyID, "reset should immediately use the parent execution snapshot")
 	_, err = store.EditRepositoryReviewPolicy(ctx, orgID, repoA,
 		models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: propagated.Revision, Set: changed}, nil, nil)
@@ -193,6 +193,9 @@ func TestCodeReviewRepositoryPolicyPostgresLifecycle(t *testing.T) {
 	history, err := store.ListRepositoryReviewPolicyVersions(ctx, orgID, repoA, nil, 3)
 	require.NoError(t, err, "read modern revision history")
 	require.Equal(t, []int{11, 10, 9}, []int{history[0].Version, history[1].Version, history[2].Version}, "history should contain edits, fanout and reset, excluding legacy")
+	resetKind := models.CodeReviewRepositoryPolicyReset
+	require.Equal(t, &resetKind, reset.EditChangeKind, "PATCH must return the committed reset kind for its audit event")
+	require.Equal(t, history[0].RepositoryChangeKind, reset.EditChangeKind, "audit metadata must agree with persisted repository history")
 	require.Equal(t, []string{"risk_policy.eligible_author_teams"}, history[1].ChangedKeys, "fanout history should name the inherited change")
 	require.Equal(t, updated.Version, history[1].BaseOrgPolicyVersion, "fanout history should identify its origin")
 	require.Equal(t, []string{"agent_roster.require_reviewer_quorum", "automated_approval_policy", "review_instructions", "risk_policy.eligible_authors", "scheduling_policy.quiet_period_seconds"}, history[2].ChangedKeys, "initial history should identify explicit choices")

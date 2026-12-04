@@ -69,6 +69,7 @@ func TestRepositoryPolicyPatchRejectsInvalidRevisionAndDuplicateSets(t *testing.
 	tests := []struct{ name, body, field string }{
 		{name: "both revisions required", body: `{"expected_revision":{"organization_version":0}}`, field: "expected_revision"},
 		{name: "duplicate operations rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":true,"enabled":false}}`, field: "enabled"},
+		{name: "repeated set objects rejected", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"set":{"enabled":true},"set":{"review_instructions":"Keep this edit"}}`, field: "set"},
 		{name: "path supplies unique scope", body: `{"expected_revision":{"organization_version":0,"repository_version":0},"repository_id":"hidden"}`, field: "body"},
 	}
 	for _, tt := range tests {

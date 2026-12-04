@@ -12,10 +12,13 @@ import (
 	"github.com/assembledhq/143/internal/jobctx"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/google/uuid"
+
 	"github.com/rs/zerolog"
 )
 
 var errLegacyPublicationRevalidate = errors.New("legacy publication retry needs current eligibility")
+var errLegacySendUnstarted = errors.New("legacy review stopped before the provider call")
 var errLegacyPublicationRestored = errors.New("unconfirmed legacy approval summary restored")
 var errLegacyHistoricalPublicationRecorded = errors.New("historical legacy review receipt recorded")
 
@@ -85,7 +88,7 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 			// Keep its publication identity and restage only the revalidated outcome.
 			next := staged.Request
 			next.Decision, next.Body, next.Comments = request.Decision, request.Body, request.Comments
-			replacement = &legacyCodeReviewPublication{Request: next, Completion: completion}
+			replacement = &legacyCodeReviewPublication{Request: next, Completion: completion, NoWriteAttempted: true}
 		}
 		request = staged.Request
 		if replacement != nil {
@@ -105,20 +108,11 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 				}
 				// The caller uses this checkpoint to complete the original session.
 				*staged = *replacement
-			} else if noWrite || noFormal {
-				if err := stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey, false, false); err != nil {
-					return err
-				}
 			}
-			if err := db.NewCodeReviewStore(fence).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
-				return err
-			}
-			var submitErr error
-			result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
-			return submitErr
+			return sendLegacyCodeReview(ctx, fence, stores, services, job, request, &result, jobID, token, noWrite, noFormal)
 		})
 		if noWrite || noFormal {
-			err = recordLegacySendProof(ctx, stores, job, noWrite, err)
+			err = recordLegacySendProof(ctx, stores, job, noWrite, noFormal, err)
 		}
 		return result, false, err
 	}
@@ -148,7 +142,7 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		return result, false, errLegacyHistoricalPublicationRecorded
 	}
 	request.RequirePublicationReceipt = true
-	staged := legacyCodeReviewPublication{Request: request, Completion: completion}
+	staged := legacyCodeReviewPublication{Request: request, Completion: completion, NoWriteAttempted: true}
 	raw, err := json.Marshal(staged)
 	if err != nil {
 		return result, false, err
@@ -160,26 +154,45 @@ func publishLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, se
 		if err := stores.CodeReviews.StageLegacyCodeReviewPublication(ctx, job.OrgID, jobID, token, job.SessionID, request.OutputKey, raw); err != nil {
 			return err
 		}
-		if err := db.NewCodeReviewStore(fence).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
-			return err
-		}
-		var submitErr error
-		result, submitErr = services.CodeReviews.SubmitReview(ctx, request)
-		return submitErr
+		return sendLegacyCodeReview(ctx, fence, stores, services, job, request, &result, jobID, token, true, false)
 	})
-	return result, false, recordLegacySendProof(ctx, stores, job, true, err)
+	return result, false, recordLegacySendProof(ctx, stores, job, true, false, err)
 }
 
-func recordLegacySendProof(ctx context.Context, stores *Stores, job runCodeReviewPayload, canProveNoWrite bool, submitErr error) error {
+func sendLegacyCodeReview(ctx context.Context, tx db.DBTX, stores *Stores, services *Services, job runCodeReviewPayload, request codereviewsvc.SubmitReviewRequest, result *codereviewsvc.SubmitReviewResult, jobID, token uuid.UUID, noWrite, noFormal bool) error {
+	if noWrite || noFormal {
+		if err := stores.CodeReviews.BeginLegacyCodeReviewPublicationSend(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+			return err
+		}
+	}
+	if err := db.NewCodeReviewStore(tx).LockLegacyCodeReviewPublicationJob(ctx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
+		if !noWrite && !noFormal {
+			return err
+		}
+		return fmt.Errorf("%w: %w", errLegacySendUnstarted, err)
+	}
+	var err error
+	*result, err = services.CodeReviews.SubmitReview(ctx, request)
+	return err
+}
+
+func recordLegacySendProof(ctx context.Context, stores *Stores, job runCodeReviewPayload, canProveNoWrite, canProveNoFormal bool, submitErr error) error {
 	preWrite := errors.Is(submitErr, codereviewsvc.ErrReviewPublicationNotAttempted)
 	preFormal := errors.Is(submitErr, codereviewsvc.ErrReviewFormalApprovalNotAttempted)
-	if !preWrite && !preFormal {
+	unstarted := errors.Is(submitErr, errLegacySendUnstarted)
+	if !preWrite && !preFormal && !unstarted {
 		return submitErr
 	}
 	jobID, _ := jobctx.JobIDFromContext(ctx)
 	token, _ := jobctx.LockTokenFromContext(ctx)
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if unstarted {
+		// The nested fence has released any job row lock. The PR publication
+		// lock still excludes any new controller from reaching GitHub.
+		return errors.Join(submitErr, stores.CodeReviews.RestoreLegacyCodeReviewUnstartedSend(saveCtx, job.OrgID, jobID, token,
+			job.SessionID, job.OutputKey, canProveNoWrite, canProveNoFormal))
+	}
 	return errors.Join(submitErr, stores.CodeReviews.SetLegacyCodeReviewPublicationSendProof(saveCtx, job.OrgID, jobID, token,
 		job.SessionID, job.OutputKey, preWrite && canProveNoWrite, preFormal || preWrite && !canProveNoWrite))
 }

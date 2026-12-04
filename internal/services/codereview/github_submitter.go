@@ -377,7 +377,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	if len(req.Comments) > 0 {
 		existingByMarker := make(map[string]githubReviewCommentItem)
 		if submitReviewHasCommentDedupeKeys(req.Comments) {
-			existingComments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
+			existingComments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
 			if err != nil {
 				return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 			}
@@ -462,7 +462,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	}
 	result.Comments = append(result.Comments, knownPostedComments...)
 	if decoded.ID != 0 && len(req.Comments) > 0 {
-		if comments, commentsErr := s.listReviewComments(ctx, token, owner, repo, req.PullNumber, decoded.ID); commentsErr == nil {
+		if comments, commentsErr := s.listReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber, decoded.ID); commentsErr == nil {
 			annotatePostedCommentsWithDedupeKeys(comments, dedupeKeysByMarker)
 			result.Comments = append(result.Comments, comments...)
 		} else {
@@ -476,7 +476,7 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 	if _, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID); err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(err)
 	}
-	comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
+	comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
 	if err != nil {
 		return SubmitReviewResult{}, reviewPublicationNotAttempted(reviewPublicationRejection(err))
 	}
@@ -704,7 +704,7 @@ func submitReviewHasCommentDedupeKeys(comments []SubmitReviewComment) bool {
 	return false
 }
 
-func (s *GitHubSubmitter) listReviewComments(ctx context.Context, token, owner, repo string, pullNumber int, reviewID int64) ([]SubmitReviewPostedComment, error) {
+func (s *GitHubSubmitter) listReviewComments(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int, reviewID int64) ([]SubmitReviewPostedComment, error) {
 	commentsURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews/%d/comments", s.baseURL, url.PathEscape(owner), url.PathEscape(repo), pullNumber, reviewID)
 	httpReq, err := http.NewRequestWithContext(githubtelemetry.WithJSONResponseObservation(ctx), http.MethodGet, commentsURL, nil)
 	if err != nil {
@@ -721,17 +721,16 @@ func (s *GitHubSubmitter) listReviewComments(ctx context.Context, token, owner, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("list GitHub review comments: %w", readGitHubAPIResponseError(httpReq, resp))
 	}
-	var decoded []struct {
-		ID   int64  `json:"id"`
-		Path string `json:"path"`
-		Line int    `json:"line"`
-		Body string `json:"body"`
-	}
+	var decoded []githubReviewCommentItem
 	if err := decodeGitHubJSONResponse(ctx, httpReq, resp, &decoded); err != nil {
 		return nil, fmt.Errorf("decode GitHub review comments response: %w", err)
 	}
 	comments := make([]SubmitReviewPostedComment, 0, len(decoded))
-	for _, comment := range decoded {
+	owned, err := s.ownedReviewComments(ctx, installationID, decoded)
+	if err != nil {
+		return nil, err
+	}
+	for _, comment := range owned {
 		comments = append(comments, SubmitReviewPostedComment{
 			ID:   comment.ID,
 			Path: comment.Path,
@@ -760,18 +759,22 @@ type githubReviewListItem struct {
 // GitHub review responses always identify the user. Some responses also
 // identify the App. A review made by a human using an App token is still human.
 func (s *GitHubSubmitter) ownsReview(ctx context.Context, installationID int64, review githubReviewListItem) (bool, error) {
-	if !strings.EqualFold(review.User.Type, "Bot") {
+	return s.ownsReviewAuthor(ctx, installationID, review.User, review.App)
+}
+
+func (s *GitHubSubmitter) ownsReviewAuthor(ctx context.Context, installationID int64, user githubReviewAuthor, app githubAppIdentity) (bool, error) {
+	if !strings.EqualFold(user.Type, "Bot") {
 		return false, nil
 	}
 	slug := s.appSlug
-	if review.App.ID == 0 && slug == "" {
+	if app.ID == 0 && slug == "" {
 		verified, err := s.verifiedReviewAppSlug(ctx, installationID)
 		if err != nil {
 			return false, err
 		}
 		slug = verified
 	}
-	return models.IsAutomationReviewFromApp(s.appID, slug, review.App.ID, review.User.Login, review.User.Type), nil
+	return models.IsAutomationReviewFromApp(s.appID, slug, app.ID, user.Login, user.Type), nil
 }
 
 func (s *GitHubSubmitter) readOwnedReview(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int, reviewID int64) (githubReviewListItem, error) {
@@ -791,10 +794,29 @@ func (s *GitHubSubmitter) readOwnedReview(ctx context.Context, token, owner, rep
 }
 
 type githubReviewCommentItem struct {
-	ID   int64  `json:"id"`
-	Path string `json:"path"`
-	Line int    `json:"line"`
-	Body string `json:"body"`
+	ID   int64              `json:"id"`
+	Path string             `json:"path"`
+	Line int                `json:"line"`
+	Body string             `json:"body"`
+	User githubReviewAuthor `json:"user"`
+	App  githubAppIdentity  `json:"performed_via_github_app"`
+}
+
+func (s *GitHubSubmitter) ownedReviewComments(ctx context.Context, installationID int64, comments []githubReviewCommentItem) ([]githubReviewCommentItem, error) {
+	owned := make([]githubReviewCommentItem, 0, len(comments))
+	for _, comment := range comments {
+		if comment.ID <= 0 {
+			continue
+		}
+		matches, err := s.ownsReviewAuthor(ctx, installationID, comment.User, comment.App)
+		if err != nil {
+			return nil, err
+		}
+		if matches {
+			owned = append(owned, comment)
+		}
+	}
+	return owned, nil
 }
 
 type githubIssueCommentItem struct {
@@ -937,7 +959,7 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 				continue
 			}
 			result := SubmitReviewResult{ID: review.ID, URL: review.HTMLURL, SubmittedCommitSHA: review.CommitID, ReviewState: review.State, ProviderBody: review.Body}
-			comments, err := s.listReviewComments(ctx, token, owner, repo, req.PullNumber, review.ID)
+			comments, err := s.listReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber, review.ID)
 			if err != nil {
 				return SubmitReviewResult{}, false, err
 			}
@@ -949,7 +971,7 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 	return SubmitReviewResult{}, false, nil
 }
 
-func (s *GitHubSubmitter) listPullRequestReviewComments(ctx context.Context, token, owner, repo string, pullNumber int) ([]githubReviewCommentItem, error) {
+func (s *GitHubSubmitter) listPullRequestReviewComments(ctx context.Context, token, owner, repo string, installationID int64, pullNumber int) ([]githubReviewCommentItem, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), pullNumber)
 	comments := make([]githubReviewCommentItem, 0)
 	for path != "" {
@@ -961,7 +983,7 @@ func (s *GitHubSubmitter) listPullRequestReviewComments(ctx context.Context, tok
 		comments = append(comments, page...)
 		path = nextPath
 	}
-	return comments, nil
+	return s.ownedReviewComments(ctx, installationID, comments)
 }
 
 func (s *GitHubSubmitter) updateReviewComment(ctx context.Context, token, owner, repo string, commentID int64, body string) error {

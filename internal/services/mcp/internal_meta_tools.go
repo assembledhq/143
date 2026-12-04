@@ -213,8 +213,13 @@ func (s *internalMetaToolSource) CallTool(ctx context.Context, name string, args
 			Reason          string `json:"reason"`
 		}
 		if len(args) > 0 {
-			if err := json.Unmarshal(args, &in); err != nil {
-				return ErrorResult("INVALID_ARGUMENTS: invalid JSON")
+			decoder := json.NewDecoder(bytes.NewReader(args))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&in); err != nil {
+				return ErrorResult(fmt.Sprintf("INVALID_ARGUMENTS: organization policy arguments: %s", err))
+			}
+			if decoder.Decode(new(json.RawMessage)) != io.EOF {
+				return ErrorResult("INVALID_ARGUMENTS: expected one organization policy argument object")
 			}
 		}
 		configRaw := strings.TrimSpace(in.Config)

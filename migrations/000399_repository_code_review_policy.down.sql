@@ -1,5 +1,6 @@
 BEGIN;
-LOCK TABLE code_review_policies, code_review_session_metadata IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE code_review_session_metadata, code_review_policies IN ACCESS EXCLUSIVE MODE;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM code_review_policies WHERE repository_overrides IS NOT NULL) THEN
         RAISE EXCEPTION 'repository code review revisions are durable; roll back the application with the expanded schema';

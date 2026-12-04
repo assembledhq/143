@@ -131,7 +131,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			}
 		}
 		if req.ExistingReviewID != 0 {
-			comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
+			comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.InstallationID, req.PullNumber)
 			if err != nil {
 				return result, false, err
 			}
