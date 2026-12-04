@@ -55,8 +55,33 @@ type prAuthResumeClaims struct {
 	// Action is the originating endpoint ("create_pr" or "push_changes").
 	// Empty for tokens signed before this field was added; readers should
 	// treat empty as "create_pr" for backward compatibility.
-	Action    string `json:"action,omitempty"`
-	ExpiresAt int64  `json:"exp"`
+	Action string `json:"action,omitempty"`
+	// ChangesetID binds the token to the split pull request the action
+	// targeted. It is nil for the primary, so tokens signed before this field
+	// existed keep working for the primary and can never authorize a split.
+	ChangesetID *uuid.UUID `json:"changeset_id,omitempty"`
+	ExpiresAt   int64      `json:"exp"`
+}
+
+// resumeChangesetClaim is the ChangesetID claim for an action on target: the
+// target's ID for a split pull request, nil for the primary or when the
+// action has no changeset (create_branch).
+func resumeChangesetClaim(target *models.SessionChangeset) *uuid.UUID {
+	if target == nil || target.IsPrimary {
+		return nil
+	}
+	id := target.ID
+	return &id
+}
+
+// resumeChangesetMatches reports whether a resume token's changeset claim
+// names the same pull request the replayed request resolved to.
+func resumeChangesetMatches(claimed *uuid.UUID, target *models.SessionChangeset) bool {
+	want := resumeChangesetClaim(target)
+	if claimed == nil || want == nil {
+		return claimed == nil && want == nil
+	}
+	return *claimed == *want
 }
 
 func parsePRAuthorMode(raw string) (prAuthorMode, error) {
@@ -144,6 +169,10 @@ func parsePRAuthResumeToken(key []byte, token string, now time.Time) (prAuthResu
 //   - MergeWhenReady is preserved for the combined Create PR + auto-merge
 //     publish action so the OAuth round-trip does not downgrade it to a plain
 //     Create PR.
+//   - Changeset is the pull request the action resolved to. A split target is
+//     signed into the resume claims, and a replay must resolve to the same
+//     pull request; otherwise a replay that lost the selection would act on
+//     the primary. Leave nil for actions that have no changeset.
 type prAuthInterceptParams struct {
 	SessionID            uuid.UUID
 	OrgID                uuid.UUID
@@ -156,6 +185,7 @@ type prAuthInterceptParams struct {
 	ResumeExpiredMessage string
 	Draft                *bool
 	MergeWhenReady       bool
+	Changeset            *models.SessionChangeset
 }
 
 // requirePRAuthOrIntercept centralizes the GitHub user-auth interception that
@@ -180,7 +210,8 @@ func (h *SessionHandler) requirePRAuthOrIntercept(w http.ResponseWriter, r *http
 			return false
 		}
 		claims, tokenErr := parsePRAuthResumeToken(h.prAuthSigningKey, p.ResumeToken, time.Now())
-		if tokenErr != nil || claims.SessionID != p.SessionID || claims.UserID != user.ID || claims.OrgID != p.OrgID {
+		if tokenErr != nil || claims.SessionID != p.SessionID || claims.UserID != user.ID || claims.OrgID != p.OrgID ||
+			!resumeChangesetMatches(claims.ChangesetID, p.Changeset) {
 			writeJSON(w, http.StatusConflict, models.ErrorResponse{
 				Error: models.ErrorDetail{
 					Code:    "PR_RESUME_EXPIRED",
@@ -225,6 +256,7 @@ func (h *SessionHandler) requirePRAuthOrIntercept(w http.ResponseWriter, r *http
 		MergeWhenReady: p.MergeWhenReady,
 		AuthorMode:     string(prAuthorModeUser),
 		Action:         string(p.Action),
+		ChangesetID:    resumeChangesetClaim(p.Changeset),
 		ExpiresAt:      time.Now().Add(prAuthResumeTokenTTL).Unix(),
 	})
 	if signErr != nil {

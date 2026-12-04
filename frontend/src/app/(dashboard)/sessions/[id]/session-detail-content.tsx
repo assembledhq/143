@@ -5242,11 +5242,20 @@ export function SessionDetailContent({ id }: { id: string }) {
     onMutate: () => {
       setLocalPushActionError(null);
       setLocalPushState("submitting");
+      return { targetsSplit: selectedChangeset?.is_primary === false };
     },
-    onSuccess: (_data, options) => {
+    onSuccess: (_data, options, context) => {
       setLocalPushActionError(null);
-      setLocalPushState("queued");
-      markSessionActionInFlight("pr_push_state");
+      if (context?.targetsSplit) {
+        // Only primary pushes move the session's pr_push_state, so waiting on
+        // it would leave a split push spinning after it lands. The split's own
+        // has_unpushed_changes refreshes with the session.
+        setLocalPushState("idle");
+        toast.success("Push queued");
+      } else {
+        setLocalPushState("queued");
+        markSessionActionInFlight("pr_push_state");
+      }
       if (options?.resumeToken) {
         clearPRResumeParams();
       }
@@ -5302,9 +5311,20 @@ export function SessionDetailContent({ id }: { id: string }) {
     },
   });
 
+  // A split pull request pushes from its own worktree, so its unpushed state
+  // and push source live on the changeset; the primary's live on the session.
+  const selectedHasUnpushedChanges = selectedChangeset?.worktree_path
+    ? !!selectedChangeset.has_unpushed_changes
+    : !!session?.has_unpushed_changes;
+  const selectedHasPushSource = selectedChangeset?.worktree_path ? true : hasSnapshot;
+
   useEffect(() => {
     if (!resumePRParam) return;
     if (resumeAttemptRef.current === resumePRParam) return;
+    // A resume bound to a split pull request comes back with it in the
+    // changeset param. Wait until it is selected: the backend rejects a
+    // replay that resolves to any other pull request.
+    if (changesetParam && selectedChangeset?.id !== changesetParam) return;
     // Prefer the action recorded in the resume_action URL param: it was
     // signed into the resume token at the originating endpoint and forwarded
     // by the OAuth callback, so the replay is deterministic regardless of
@@ -5318,7 +5338,7 @@ export function SessionDetailContent({ id }: { id: string }) {
           ? "create_branch"
         : resumeActionParam === "create_pr"
           ? "create_pr"
-          : hasPR && prStatus === "open" && !!session?.has_unpushed_changes
+          : hasPR && prStatus === "open" && selectedHasUnpushedChanges
             ? "push_changes"
             : "create_pr";
     if (action === "push_changes") {
@@ -5328,8 +5348,8 @@ export function SessionDetailContent({ id }: { id: string }) {
       // running would land an immediate 409 (or stale-snapshot error). The
       // effect re-runs when these dependencies flip, so the replay still
       // happens — just on the next tick when the session is actually ready.
-      const pushAvailable = hasPR && prStatus === "open" && !!session?.has_unpushed_changes;
-      if (!pushAvailable || !hasSnapshot || isRunning || !builderReviewAllowsPR) return;
+      const pushAvailable = hasPR && prStatus === "open" && selectedHasUnpushedChanges;
+      if (!pushAvailable || !selectedHasPushSource || isRunning || !builderReviewAllowsPR) return;
       resumeAttemptRef.current = resumePRParam;
       pushChangesMutation.mutate({ authorMode: "user", resumeToken: resumePRParam });
       return;
@@ -5343,7 +5363,7 @@ export function SessionDetailContent({ id }: { id: string }) {
     if (!canCreatePR) return;
     resumeAttemptRef.current = resumePRParam;
     createPRMutation.mutate({ authorMode: "user", resumeToken: resumePRParam });
-  }, [builderReviewAllowsPR, canCreateBranch, canCreatePR, createBranchMutation, createPRMutation, hasPR, hasSnapshot, isRunning, prStatus, pushChangesMutation, resumeActionParam, resumePRParam, session?.has_unpushed_changes]);
+  }, [builderReviewAllowsPR, canCreateBranch, canCreatePR, changesetParam, createBranchMutation, createPRMutation, hasPR, isRunning, prStatus, pushChangesMutation, resumeActionParam, resumePRParam, selectedChangeset?.id, selectedHasPushSource, selectedHasUnpushedChanges]);
 
   const diffStats = useMemo(() => {
     const stats = session?.diff_stats ?? sessionDiffPayload?.diff_stats;
@@ -6533,8 +6553,8 @@ export function SessionDetailContent({ id }: { id: string }) {
   const pushAction = derivePushChangesActionState({
     canShipPR,
     hasOpenPR: hasPR && prStatus === "open",
-    hasUnpushedChanges: selectedChangeset?.worktree_path ? !!selectedChangeset.has_unpushed_changes : !!session.has_unpushed_changes,
-    hasSnapshot: selectedChangeset?.worktree_path ? true : hasSnapshot,
+    hasUnpushedChanges: selectedHasUnpushedChanges,
+    hasSnapshot: selectedHasPushSource,
     isRunning,
     builderReviewAllowsPR,
     builderTargetUnreviewable,

@@ -3299,6 +3299,7 @@ func (h *SessionHandler) CreatePR(w http.ResponseWriter, r *http.Request) {
 		ResumeExpiredMessage: "GitHub authorization completed, but the PR resume request expired. Please click Create PR again.",
 		Draft:                req.Draft,
 		MergeWhenReady:       req.MergeWhenReady,
+		Changeset:            &targetChangeset,
 	}) {
 		return
 	}
@@ -3671,6 +3672,7 @@ func (h *SessionHandler) PushChangesToPR(w http.ResponseWriter, r *http.Request)
 		// exists. Leaving it nil keeps the resume claim minimal.
 		ActionDescription:    "push these changes",
 		ResumeExpiredMessage: "GitHub authorization completed, but the resume request expired. Please click Push changes again.",
+		Changeset:            &targetChangeset,
 	}) {
 		return
 	}

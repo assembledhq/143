@@ -8221,6 +8221,207 @@ func TestSessionHandler_CreatePR_ReturnsAuthInterceptWhenUserCredentialMissing(t
 	require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
 }
 
+// A resume token bound to a split pull request must not authorize a replay
+// that resolves to the primary: the page opens on the primary after the
+// GitHub round-trip, so a replay that lost the selection would otherwise
+// publish commits the user did not pick.
+func TestSessionHandler_PRActions_RejectResumeBoundToAnotherChangeset(t *testing.T) {
+	t.Parallel()
+
+	const signingKey = "test-signing-key-32bytes-minimum-length"
+	orgSettingsRows := func(orgID uuid.UUID, now time.Time) *pgxmock.Rows {
+		return pgxmock.NewRows([]string{"id", "name", "settings", "created_at", "updated_at"}).
+			AddRow(orgID, "Acme", json.RawMessage(`{"pr_authorship":"user_preferred"}`), now, now)
+	}
+
+	tests := []struct {
+		name   string
+		action prAuthAction
+		path   string
+		expect func(mock pgxmock.PgxPoolIface, sessionID, issueID, orgID, userID uuid.UUID, now time.Time)
+		call   func(handler *SessionHandler, w http.ResponseWriter, r *http.Request)
+	}{
+		{
+			name:   "push changes",
+			action: prAuthActionPushChanges,
+			path:   "/pr/push",
+			expect: func(mock pgxmock.PgxPoolIface, sessionID, issueID, orgID, userID uuid.UUID, now time.Time) {
+				mock.ExpectQuery("SELECT .+ FROM sessions").
+					WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+					WillReturnRows(pushSessionRow(sessionID, issueID, orgID, now, pushSessionRowOpts{triggeredByUserID: &userID}))
+				mock.ExpectQuery("SELECT .+ FROM pull_requests").
+					WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+					WillReturnRows(
+						pgxmock.NewRows(sessionPullRequestColumns).
+							AddRow(sessionPullRequestRow(uuid.New(), &sessionID, orgID, "owner/repo", now)...),
+					)
+				mock.ExpectQuery("SELECT .+ FROM organizations").
+					WithArgs(pgxmock.AnyArg()).
+					WillReturnRows(orgSettingsRows(orgID, now))
+			},
+			call: func(handler *SessionHandler, w http.ResponseWriter, r *http.Request) { handler.PushChangesToPR(w, r) },
+		},
+		{
+			name:   "create PR",
+			action: prAuthActionCreatePR,
+			path:   "/pr",
+			expect: func(mock pgxmock.PgxPoolIface, sessionID, issueID, orgID, userID uuid.UUID, now time.Time) {
+				snapshotKey := "snap-" + sessionID.String()
+				mock.ExpectQuery("SELECT .+ FROM sessions").
+					WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+					WillReturnRows(
+						pgxmock.NewRows(sessionColumns).AddRow(sessionTestRow(
+							sessionID, issueID, orgID, "claude_code", "completed", "semi", "low",
+							nil, nil, nil, nil,
+							nil, false, &now, &now, nil,
+							nil, nil, nil, false,
+							nil, nil, nil, nil, nil,
+							nil, nil, nil, nil,
+							nil, nil,
+							&userID,
+							nil, 0, now, "none", &snapshotKey,
+							nil, nil, nil, nil, nil,
+							nil,
+							nil, nil,
+							nil,
+							"idle", (*string)(nil),
+							nil,
+							now,
+						)...),
+					)
+				mock.ExpectQuery("SELECT .+ FROM pull_requests").
+					WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+					WillReturnRows(pgxmock.NewRows(sessionPullRequestColumns))
+				mock.ExpectQuery("SELECT .+ FROM organizations").
+					WithArgs(pgxmock.AnyArg()).
+					WillReturnRows(orgSettingsRows(orgID, now))
+			},
+			call: func(handler *SessionHandler, w http.ResponseWriter, r *http.Request) { handler.CreatePR(w, r) },
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "pgxmock pool should be created")
+			defer mock.Close()
+
+			now := time.Now()
+			orgID := uuid.New()
+			sessionID := uuid.New()
+			issueID := uuid.New()
+			userID := uuid.New()
+			splitChangesetID := uuid.New()
+			handler := newSessionHandler(t, mock)
+			handler.SetPRAuthCredentialChecker(&stubSessionPRAuthCredentialChecker{
+				hasValidCredentialFunc: func(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+					return true, nil
+				},
+			})
+			handler.SetPRAuthFlow(signingKey, "https://app.143.dev")
+			tt.expect(mock, sessionID, issueID, orgID, userID, now)
+
+			resumeToken, err := signPRAuthResumeToken([]byte(signingKey), prAuthResumeClaims{
+				SessionID:   sessionID,
+				UserID:      userID,
+				OrgID:       orgID,
+				AuthorMode:  string(prAuthorModeUser),
+				Action:      string(tt.action),
+				ChangesetID: &splitChangesetID,
+				ExpiresAt:   time.Now().Add(time.Minute).Unix(),
+			})
+			require.NoError(t, err, "resume token should sign")
+			body := strings.NewReader(`{"author_mode":"user","resume_token":"` + resumeToken + `"}`)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessionID.String()+tt.path, body)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", sessionID.String())
+			ctx := context.WithValue(req.Context(), chi.RouteCtxKey, rctx)
+			ctx = middleware.WithOrgID(ctx, orgID)
+			ctx = middleware.WithUser(ctx, &models.User{ID: userID, OrgID: orgID})
+			req = req.WithContext(ctx)
+			w := httptest.NewRecorder()
+
+			tt.call(handler, w, req)
+
+			require.Equal(t, http.StatusConflict, w.Code, "a replay that resolves to the primary should be rejected")
+			var resp models.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "response should decode")
+			require.Equal(t, "PR_RESUME_EXPIRED", resp.Error.Code, "a resume bound to another pull request should be rejected like an expired resume")
+			require.NoError(t, mock.ExpectationsWereMet(), "the rejected replay should not enqueue any work")
+		})
+	}
+}
+
+func TestSessionHandler_PushChangesToPR_AuthInterceptBindsSplitChangeset(t *testing.T) {
+	t.Parallel()
+
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err, "pgxmock pool should be created")
+	defer mock.Close()
+
+	const signingKey = "test-signing-key-32bytes-minimum-length"
+	now := time.Now().UTC()
+	orgID, sessionID, issueID, userID, changesetID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	worktreePath := "/workspace/changeset-2"
+	workingBranch := "143/changeset-2"
+	handler := newSessionHandler(t, mock)
+	handler.SetChangesetStore(db.NewSessionChangesetStore(mock))
+	handler.SetPRAuthCredentialChecker(&stubSessionPRAuthCredentialChecker{
+		hasValidCredentialFunc: func(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+			return false, nil
+		},
+	})
+	handler.SetPRAuthFlow(signingKey, "https://app.143.dev")
+
+	mock.ExpectQuery("SELECT .+ FROM sessions").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pushSessionRow(sessionID, issueID, orgID, now, pushSessionRowOpts{triggeredByUserID: &userID}))
+	mock.ExpectQuery("SELECT .*FROM session_changesets").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionChangesetColumns).AddRow(
+			changesetID, orgID, sessionID, false, 1, "Second", "", models.ChangesetStatusPROpen,
+			"main", "main", &workingBranch, nil, nil, nil, nil, &worktreePath, nil, nil,
+			nil, nil, false, models.PRCreationStateSucceeded, nil, now, now,
+		))
+	mock.ExpectQuery("(?s)SELECT .*FROM pull_requests").
+		WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID, "changeset_id": changesetID}).
+		WillReturnRows(
+			pgxmock.NewRows(sessionPullRequestColumns).
+				AddRow(sessionPullRequestRow(uuid.New(), &sessionID, orgID, "owner/repo", now)...),
+		)
+	mock.ExpectQuery("SELECT .+ FROM organizations").
+		WithArgs(pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "settings", "created_at", "updated_at"}).
+			AddRow(orgID, "Acme", json.RawMessage(`{"pr_authorship":"user_preferred"}`), now, now))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessionID.String()+"/pr/push?changeset_id="+changesetID.String(), nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", sessionID.String())
+	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, rctx)
+	ctx = middleware.WithOrgID(ctx, orgID)
+	ctx = middleware.WithUser(ctx, &models.User{ID: userID, OrgID: orgID})
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+
+	handler.PushChangesToPR(w, req)
+
+	require.Equal(t, http.StatusConflict, w.Code, "a missing user credential should trigger the auth intercept: %s", w.Body.String())
+	var resp models.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "response should decode")
+	require.Equal(t, "GITHUB_PR_AUTHORSHIP_REQUIRED", resp.Error.Code, "response should ask the user to authorize GitHub")
+	details, ok := resp.Error.Details.(map[string]any)
+	require.True(t, ok, "auth intercept should include details")
+	token, ok := details["resume_token"].(string)
+	require.True(t, ok, "auth intercept should include a resume token")
+	claims, err := parsePRAuthResumeToken([]byte(signingKey), token, time.Now())
+	require.NoError(t, err, "issued resume token should parse")
+	require.Equal(t, &changesetID, claims.ChangesetID, "the resume token should be bound to the split pull request the push targeted")
+	require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
+}
+
 func TestSessionHandler_CreatePR_InvalidAuthorMode(t *testing.T) {
 	t.Parallel()
 
@@ -9236,6 +9437,7 @@ type pushSessionRowOpts struct {
 	status             string // defaults to "completed"
 	diff               *string
 	diffHistory        any
+	triggeredByUserID  *uuid.UUID // defaults to NULL
 }
 
 // pushSessionRow builds a fully-padded session row (matching sessionColumns
@@ -9321,7 +9523,7 @@ func pushSessionRow(sessionID, issueID, orgID uuid.UUID, now time.Time, opts pus
 		"project_task_id":                nil,
 		"model_override":                 nil,
 		"reasoning_effort":               nil,
-		"triggered_by_user_id":           nil,
+		"triggered_by_user_id":           opts.triggeredByUserID,
 		"agent_session_id":               nil,
 		"current_turn":                   0,
 		"last_activity_at":               now,

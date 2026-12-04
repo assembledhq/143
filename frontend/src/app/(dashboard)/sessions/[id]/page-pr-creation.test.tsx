@@ -1984,6 +1984,81 @@ describe('SessionDetailPage PR creation', () => {
     expect(createBodies).toEqual([]);
   });
 
+  // The callback reselects a split pull request bound to the resume token via
+  // the changeset param. The replay must push that pull request from its own
+  // worktree, gate on its unpushed state rather than the primary's, and not
+  // wait on the session's pr_push_state, which only primary pushes move.
+  it('auto-resumes Push changes on the split pull request the resume token is bound to', async () => {
+    const now = '2026-07-15T12:00:00Z';
+    const primaryID = '55555555-5555-4555-8555-555555555555';
+    const splitID = '66666666-6666-4666-8666-666666666666';
+    const pushRequests: Array<{ changesetID: string | null; body: unknown }> = [];
+    const detail: SessionDetail = {
+      ...mockSessions[0],
+      status: 'completed',
+      snapshot_key: 'snap-abc',
+      pr_creation_state: 'succeeded',
+      has_unpushed_changes: false,
+      pr_push_state: 'idle',
+      threads: [],
+      changesets: [
+        {
+          id: primaryID, is_primary: true, order_index: 0,
+          title: 'Foundation', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: 'main', working_branch: '143/foundation',
+          created_at: now, updated_at: now,
+        },
+        {
+          id: splitID, is_primary: false, order_index: 1,
+          title: 'API integration', summary: '', status: 'pr_open',
+          target_branch: 'main', base_branch: '143/foundation', working_branch: '143/api',
+          stacked_on_changeset_id: primaryID, worktree_path: '/workspace/api',
+          has_unpushed_changes: true, created_at: now, updated_at: now,
+        },
+      ],
+    };
+
+    server.use(
+      http.get('/api/v1/sessions/:id', () => HttpResponse.json({ data: detail } satisfies SingleResponse<SessionDetail>)),
+      http.get('/api/v1/sessions/:id/pr', ({ request }) => {
+        const changesetID = new URL(request.url).searchParams.get('changeset_id');
+        return HttpResponse.json({
+          data: changesetID === splitID
+            ? { ...mockPR, id: 'pr-split', changeset_id: splitID, status: 'open' }
+            : { ...mockPR, changeset_id: primaryID, status: 'open' },
+        });
+      }),
+      http.get('/api/v1/users/me/github-status', () => HttpResponse.json({
+        connected: true,
+        has_repo_scope: true,
+        github_login: 'alice',
+        pr_authorship_mode: 'user_preferred',
+        pr_draft_default: false,
+      })),
+      http.post('/api/v1/sessions/:id/pr/push', async ({ request }) => {
+        pushRequests.push({
+          changesetID: new URL(request.url).searchParams.get('changeset_id'),
+          body: await request.json().catch(() => undefined),
+        });
+        return HttpResponse.json({ status: 'queued' }, { status: 202 });
+      }),
+    );
+
+    renderWithProviders(<SessionDetailContent id={detail.id} />, {
+      searchParams: { github_pr: 'connected', resume_pr: 'resume-split-1', resume_action: 'push_changes', changeset: splitID },
+    });
+
+    await waitFor(() => {
+      expect(pushRequests).toEqual([
+        { changesetID: splitID, body: { author_mode: 'user', resume_token: 'resume-split-1' } },
+      ]);
+    });
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('Push queued');
+    });
+    expect(screen.queryByText('Pushing…')).not.toBeInTheDocument();
+  });
+
   // Mirror of the push case: an explicit resume_action=create_pr must dispatch
   // the create mutation even if a PR somehow appeared during the OAuth
   // round-trip. The state-based fallback would route to push in that
