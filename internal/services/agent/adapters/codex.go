@@ -226,13 +226,13 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 		AbortGrace: a.throttleAbortGrace,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("exec codex CLI: %w", err)
+		return nil, fmt.Errorf("exec codex CLI: %w", runResult.withSandboxRetirement(err))
 	}
 	if runResult.ForceStopFailed {
 		// Codex may still be running in this sandbox. Fail the attempt rather
 		// than report the rate limit: the orchestrator would re-run the turn
 		// here on a fallback credential.
-		return nil, fmt.Errorf("stop codex CLI after a rate-limited reconnect: %w", runResult.AbortErr)
+		return nil, fmt.Errorf("stop codex CLI after a rate-limited reconnect: %w", runResult.withSandboxRetirement(runResult.AbortErr))
 	}
 
 	exitCode := runResult.ExitCode
@@ -254,6 +254,12 @@ func (a *CodexAdapter) Execute(ctx context.Context, sandbox *agent.Sandbox, prom
 			logEvent = logEvent.AnErr("abort_err", runResult.AbortErr)
 		}
 		logEvent.Msg("stopped codex CLI after a rate-limited reconnect")
+	}
+	if exitCode == 0 {
+		// Codex recovered from its reconnects and finished the turn. The
+		// notices recorded on the way are transient; a 429 notice left in the
+		// error would let the rate-limit classifier replay a successful turn.
+		result.Error = dropCodexReconnectNotices(result.Error)
 	}
 	if len(summaryParts) > 0 {
 		result.Summary = strings.Join(summaryParts, "\n")
@@ -699,6 +705,19 @@ func codexThrottledReconnectEvent(line []byte) (string, bool) {
 		return "", false
 	}
 	return msg, true
+}
+
+// dropCodexReconnectNotices removes reconnect notices from an error collected
+// while Codex retried, keeping any other detail.
+func dropCodexReconnectNotices(errText string) string {
+	parts := strings.Split(errText, "; ")
+	kept := parts[:0]
+	for _, part := range parts {
+		if !strings.HasPrefix(strings.TrimSpace(part), codexReconnectPrefix) {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "; ")
 }
 
 func isCodexThrottleStatus(msg string) bool {

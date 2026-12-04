@@ -91,6 +91,25 @@ type InteractiveRunResult struct {
 	// abort. Adapters must not let the caller re-run the turn in the same
 	// sandbox.
 	ForceStopFailed bool
+	// SandboxDestroyed reports that the runtime destroyed the sandbox because
+	// an aborted command's exit could not be confirmed. The next turn finds
+	// the container gone and starts from the last snapshot.
+	SandboxDestroyed bool
+	// DestroyErr is the error from that destroy, if it failed.
+	DestroyErr error
+}
+
+// withSandboxRetirement adds the outcome of an unconfirmed-stop sandbox
+// destroy to err.
+func (r InteractiveRunResult) withSandboxRetirement(err error) error {
+	switch {
+	case r.DestroyErr != nil:
+		return errors.Join(err, fmt.Errorf("destroy sandbox after unconfirmed stop: %w", r.DestroyErr))
+	case r.SandboxDestroyed:
+		return fmt.Errorf("%w (sandbox destroyed so it cannot be reused)", err)
+	default:
+		return err
+	}
 }
 
 const (
@@ -239,6 +258,16 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	abortWg.Wait()
 
 	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr, ForceStopFailed: forceStopFailed}
+	// An aborted command whose exit was not confirmed may still be running
+	// and writing to the workspace. Destroy the sandbox so no later turn
+	// reuses it. A Wait error after the caller's own cancellation is left to
+	// the caller's cancel handling.
+	if aborted && (forceStopFailed || (waitErr != nil && ctx.Err() == nil)) {
+		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+		result.DestroyErr = provider.Destroy(destroyCtx, sandbox)
+		cancel()
+		result.SandboxDestroyed = result.DestroyErr == nil
+	}
 	switch {
 	case waitErr != nil:
 		return result, waitErr

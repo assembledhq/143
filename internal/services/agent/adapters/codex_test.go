@@ -1850,6 +1850,43 @@ func TestCodexThrottleDetection(t *testing.T) {
 	}
 }
 
+func TestCodexAdapter_ExecuteKeepsTurnThatRecoversBeforeAbort(t *testing.T) {
+	t.Parallel()
+
+	throttled := "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"
+	exitCode := 0
+	handle := newScriptedInteractiveHandle([]string{
+		`{"type":"error","message":"` + throttled + `"}`,
+		`{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`,
+	}, nil, false, &exitCode)
+	provider := testutil.NewMockSandboxProvider()
+	provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {
+		return handle, nil
+	}
+	provider.ExecFn = func(_ context.Context, _ *agent.Sandbox, cmd string, stdout, _ io.Writer) (int, error) {
+		if strings.HasPrefix(cmd, "git rev-parse") {
+			_, err := io.WriteString(stdout, "true\n")
+			return 0, err
+		}
+		return 0, nil
+	}
+	sandbox := &agent.Sandbox{ID: "test-sandbox", SessionID: "test-session", OrgID: "test-org", WorkDir: "/workspace", HomeDir: "/home/sandbox", Metadata: map[string]string{agent.SandboxMetadataBaseCommitSHA: "base-commit"}}
+	adapter := NewCodexAdapter(zerolog.Nop())
+	// Long enough that Codex finishes before any force-stop.
+	adapter.throttleAbortGrace = time.Minute
+	logs := make(chan agent.LogEntry, 100)
+	result, err := adapter.Execute(WithSandboxProvider(context.Background(), provider), sandbox, &agent.AgentPrompt{UserPrompt: "Review a synthetic change."}, logs)
+	close(logs)
+	require.NoError(t, err, "a turn that finished should not fail")
+	require.Equal(t, 0, result.ExitCode, "the turn should keep its successful exit")
+	require.Empty(t, result.Error, "a recovered reconnect notice should not stay in a successful result")
+	require.Nil(t, result.CredentialFailure, "a successful turn should not report a credential failure")
+	require.False(t, agent.CredentialFailureSignalFromResult(result, time.Now()).RateLimited, "the orchestrator should not replay a successful turn")
+	_, killed := handle.stopCalls()
+	require.False(t, killed, "a turn that exited on its own should not be force-stopped")
+	require.Zero(t, provider.GetDestroyCalls(), "a confirmed exit should keep the sandbox")
+}
+
 func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 	t.Parallel()
 
@@ -1944,12 +1981,15 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 				// No result means the orchestrator has no rate-limit signal to
 				// act on, so it cannot re-run the turn in this sandbox.
 				require.ErrorContains(t, err, "force-stop", "an unclean stop should fail the attempt")
+				require.ErrorContains(t, err, "sandbox destroyed", "an unclean stop should retire the sandbox so no later turn reuses it")
+				require.Equal(t, 1, provider.GetDestroyCalls(), "the sandbox should be destroyed once after an unclean stop")
 				require.Nil(t, result, "an unclean stop should not return a result the orchestrator could retry")
 				_, killed := handle.stopCalls()
 				require.True(t, killed, "the ignored interrupt should still escalate to force-stop")
 				return
 			}
 			require.NoError(t, err, "a stopped Codex attempt should still return its execution result")
+			require.Zero(t, provider.GetDestroyCalls(), "a confirmed stop should keep the sandbox")
 			require.Equal(t, tt.wantExit, result.ExitCode, "the result should carry the stopped command's exit code")
 			interrupts, killed := handle.stopCalls()
 			require.Equal(t, tt.wantKilled, killed, "force-stop should only follow an ignored interrupt")
