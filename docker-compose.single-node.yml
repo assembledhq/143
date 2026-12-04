@@ -197,6 +197,10 @@ services:
   chrome:
     image: chromedp/headless-shell:latest
     shm_size: 256m
+    # Joins the sandbox bridge, where the allow-list trusts source addresses,
+    # so it gets no raw sockets (no ARP/IP forging).
+    cap_drop:
+      - NET_RAW
     networks:
       - default
       - sandbox
@@ -247,6 +251,10 @@ services:
       context: .
       dockerfile: Dockerfile.dnsmasq
     image: 143-sandbox-dns:local
+    # Sandboxes can query this container directly, and the bridge allow-list
+    # trusts source addresses, so it gets no raw sockets (no ARP/IP forging).
+    cap_drop:
+      - NET_RAW
     container_name: 143-sandbox-dns-1
     networks:
       sandbox:

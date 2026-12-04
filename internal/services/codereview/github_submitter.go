@@ -34,7 +34,6 @@ type GitHubSubmitter struct {
 	client  *http.Client
 	baseURL string
 	appID   int64
-	appSlug string
 
 	reviewAppIdentities reviewAppIdentityCache
 }
@@ -45,10 +44,6 @@ func WithGitHubSubmitterBaseURL(baseURL string) GitHubSubmitterOption {
 	return func(s *GitHubSubmitter) {
 		s.baseURL = strings.TrimRight(baseURL, "/")
 	}
-}
-
-func WithGitHubSubmitterAppSlug(slug string) GitHubSubmitterOption {
-	return func(s *GitHubSubmitter) { s.appSlug = strings.TrimSpace(slug) }
 }
 
 func WithGitHubSubmitterHTTPClient(client *http.Client) GitHubSubmitterOption {
@@ -809,13 +804,12 @@ func (s *GitHubSubmitter) ownsReviewAuthor(ctx context.Context, installationID i
 	if !strings.EqualFold(user.Type, "Bot") {
 		return false, nil
 	}
-	slug := s.appSlug
-	if app.ID == 0 && slug == "" {
-		verified, err := s.verifiedReviewAppSlug(ctx, installationID)
-		if err != nil {
-			return false, err
-		}
-		slug = verified
+	if app.ID != 0 {
+		return app.ID > 0 && app.ID == s.appID, nil
+	}
+	slug, err := s.verifiedReviewAppSlug(ctx, installationID)
+	if err != nil {
+		return false, err
 	}
 	return models.IsAutomationReviewFromApp(s.appID, slug, app.ID, user.Login, user.Type), nil
 }

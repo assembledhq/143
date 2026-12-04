@@ -29,6 +29,8 @@ func TestReceiptLookupRequiresGitHubAppAndRecordedReview(t *testing.T) {
 				{ID: 1, User: githubReviewAuthor{Login: "teammate", Type: "User"}, App: githubAppIdentity{ID: 143}},
 				{ID: 2, User: githubReviewAuthor{Login: "other[bot]", Type: "Bot"}, App: githubAppIdentity{ID: 543}},
 				{ID: 4, Body: "quoted marker\n" + codeReviewOutputMarker("output") + "\nend of quotation", User: githubReviewAuthor{Login: "reviewer[bot]", Type: "Bot"}},
+				// A different bot can now have the installation's former configured slug.
+				{ID: 6, User: githubReviewAuthor{Login: "former-reviewer[bot]", Type: "Bot"}},
 				{ID: 3, User: githubReviewAuthor{Login: "reviewer[bot]", Type: "Bot"}},
 			}, wantID: 3,
 		},
@@ -82,7 +84,9 @@ func TestReceiptLookupRequiresGitHubAppAndRecordedReview(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
-			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterAppSlug("reviewer"), WithGitHubSubmitterHTTPClient(client))
+			submitter := NewGitHubSubmitter(&receiptInstallationTokenStub{
+				details: ghservice.InstallationDetails{ID: 1, AppID: 143, AppSlug: "reviewer"},
+			}, WithGitHubSubmitterHTTPClient(client))
 			req := SubmitReviewRequest{InstallationID: 1, Repository: "example/repo", PullNumber: 2, OutputKey: "output", HeadSHA: "head", ExistingReviewID: tt.rollingID, ExpectedReviewID: tt.receiptID, Decision: tt.decision}
 			receipt, found, err := submitter.ReconcileAssessmentPublication(t.Context(), req)
 			require.NoError(t, err, "look up the staged publication within its PR")
@@ -126,7 +130,7 @@ func TestReviewOwnershipResolvesOptionalAppSlug(t *testing.T) {
 			t.Parallel()
 			submitter := NewGitHubSubmitter(&receiptInstallationTokenStub{details: tt.details})
 			owned, err := submitter.ownsReview(t.Context(), 2, githubReviewListItem{User: githubReviewAuthor{Type: "Bot", Login: tt.login}})
-			require.Equal(t, tt.want, owned, "use the installation's verified App slug when the operator omitted it")
+			require.Equal(t, tt.want, owned, "use the installation's verified App slug when a receipt has no numeric App identity")
 			require.Equal(t, tt.wantErr, err != nil, "an inconsistent installation result must stop reconciliation")
 		})
 	}

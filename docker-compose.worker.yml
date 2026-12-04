@@ -52,6 +52,10 @@ services:
       context: .
       dockerfile: Dockerfile.dnsmasq
     image: 143-sandbox-dns:local
+    # Sandboxes can query this container directly, and the bridge allow-list
+    # trusts source addresses, so it gets no raw sockets (no ARP/IP forging).
+    cap_drop:
+      - NET_RAW
     networks:
       sandbox:
         # Static IP so /etc/143/sandbox-resolv.conf can hard-code it. Pinned
