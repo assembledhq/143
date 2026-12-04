@@ -325,6 +325,21 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 		{"force fresh historical cancellation", testForceFreshHistoricalCancellation},
 		{"push burst restart and manual joining", testSchedulingBurst},
 		{"terminal full assessment releases replacement", testSchedulingTerminalAssessmentRecovery},
+		{"policy fallback holds automatic review while paused", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testPolicyFallback(t, p, org, repo, pr, snapshot, policyFallbackScenario{legacyAutomatic: true})
+		}},
+		{"policy fallback retains manual review authorization while paused", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testPolicyFallback(t, p, org, repo, pr, snapshot, policyFallbackScenario{})
+		}},
+		{"policy fallback holds automatic source after automatic re-review is disabled", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testPolicyFallback(t, p, org, repo, pr, snapshot, policyFallbackScenario{disableAutomaticReview: true})
+		}},
+		{"policy fallback retains authorized size override on unchanged comparison", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testPolicyFallback(t, p, org, repo, pr, snapshot, policyFallbackScenario{sizeOverride: true})
+		}},
+		{"policy fallback expires size override on new comparison", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+			testPolicyFallback(t, p, org, repo, pr, snapshot, policyFallbackScenario{sizeOverride: true, retarget: true})
+		}},
 		{"restart loop stops until explicit retry", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
 			testSchedulingRestartLoop(t, p, org, repo, pr, snapshot, false)
 		}},

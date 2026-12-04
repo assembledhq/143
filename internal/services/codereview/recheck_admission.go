@@ -312,7 +312,7 @@ func (s *Service) requestFullAssessmentReview(ctx context.Context, req ScheduleR
 	if source == "" {
 		source = models.CodeReviewTriggerSourceSlashCommand
 	}
-	input := ReviewChangedInput{OrgID: req.OrgID, RepositoryID: repoID, PullRequestID: req.PullRequestID, ExplicitRequest: !recovering, GitHubDeliveryID: req.RequestID.String(), RequestContext: context, ChangeReason: "assessment.full_fallback", TriggerSource: source}
+	input := ReviewChangedInput{OrgID: req.OrgID, RepositoryID: repoID, PullRequestID: req.PullRequestID, ExplicitRequest: !recovering, GitHubDeliveryID: req.RequestID.String(), RequestContext: context, ChangeReason: assessmentFullFallbackReason, TriggerSource: source}
 	result, err := s.scheduleReview(ctx, input, req.Mode, force, req.RequesterID)
 	if err != nil {
 		return ScheduleRequestResult{}, err
@@ -1015,6 +1015,8 @@ func (s *Service) RefreshUnsentEvidenceAssessment(ctx context.Context, orgID, as
 	return s.scheduling.store.MarkEvidenceRefreshQueued(ctx, orgID, assessmentID)
 }
 
+const assessmentFullFallbackReason = "assessment.full_fallback"
+
 // FallbackAssessmentToFull is the supervisor's idempotent recovery path after
 // it has terminally failed or superseded an assessment. The caller must
 // record the terminal outcome before invoking this method.
@@ -1056,7 +1058,37 @@ func (s *Service) FallbackAssessmentToFull(ctx context.Context, orgID, assessmen
 	}
 	// Recovery explains why work was restarted; it must not replace the human
 	// request that the captured assessment was intended to answer.
-	_, err = s.requestFullAssessmentReview(ctx, ScheduleRequestInput{OrgID: orgID, PullRequestID: a.PullRequestID, RequestID: requestID, Mode: models.CodeReviewForceFresh, Reason: reason}, a.RepositoryID, &ReviewRequestContext{Source: "assessment_fallback", Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory}, true, false)
+	input := ReviewChangedInput{
+		OrgID: orgID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID,
+		ExplicitRequest: true, GitHubDeliveryID: requestID.String(), ChangeReason: assessmentFullFallbackReason,
+		TriggerSource:  models.CodeReviewTriggerSourceSlashCommand,
+		RequestContext: &ReviewRequestContext{Source: "assessment_fallback", Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory},
+	}
+	if a.ReviewScope == models.CodeReviewScopeFull {
+		source, err := s.metadata.GetBySessionID(ctx, orgID, a.SessionID)
+		if err != nil {
+			return fmt.Errorf("load the source review for assessment fallback: %w", err)
+		}
+		parent, err := s.sessions.GetByID(ctx, orgID, a.SessionID)
+		if err != nil {
+			return fmt.Errorf("load the source review authorization for assessment fallback: %w", err)
+		}
+		input.TriggerSource = source.TriggerSource
+		input.AutomaticRecovery, err = captureIdentityAutomaticSource(parent.RevisionContext, source.TriggerSource)
+		if err != nil {
+			return fmt.Errorf("decode the source review authorization for assessment fallback: %w", err)
+		}
+		// Only the original full review can authorize a size override. Dispatch checks
+		// the comparison again, and the risk policy decides whether to honor it.
+		original := reviewRequestContextForComparison(codeReviewRevisionRequestContext(parent.RevisionContext), a.HeadSHA, a.BaseSHA, a.BaseRef)
+		if original != nil && original.OverrideSizeLimits {
+			input.RequestContext.OverrideSizeLimits = true
+			input.RequestContext.OverrideSizeLimitsHeadSHA = original.OverrideSizeLimitsHeadSHA
+			input.RequestContext.OverrideSizeLimitsBaseSHA = original.OverrideSizeLimitsBaseSHA
+			input.RequestContext.OverrideSizeLimitsBaseRef = original.OverrideSizeLimitsBaseRef
+		}
+	}
+	_, err = s.scheduleReview(ctx, input, models.CodeReviewForceFresh, true, nil)
 	if err != nil {
 		return err
 	}

@@ -8113,20 +8113,20 @@
     },
     {
       "id": "internal/services/codereview/recheck_admission.go:Service.FallbackAssessmentToFull",
-      "source_sha256": "76bda772296b45cd4b5cb9fe13120487b8d9427aa31a61c751e326065e4782b0",
+      "source_sha256": "558bd62973dc5a05119303c99d20bd6ebde3f20080cf69ed4167b7a9376124ab",
       "operation": "Service.FallbackAssessmentToFull: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
-      "predicate": "AST-observed guard expressions: (a.ReviewScope != models.CodeReviewScopeEvidenceOnly && a.ReviewScope != models.CodeReviewScopeFull) || (a.Status != models.CodeReviewAssessmentFailed && a.Status != models.CodeReviewAssessmentCompleted && a.Status != models.CodeReviewAssessmentSuperseded)",
-      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: s.requestFullAssessmentReview -> internal/services/codereview/recheck_admission.go:Service.requestFullAssessmentReview; s.requestFullAssessmentReview(ctx, ScheduleRequestInput{OrgID: orgID, PullRequestID: a.PullRequestID, RequestID: requestID, Mode: models.CodeReviewForceFresh, Reason: reason}, a.RepositoryID, &ReviewRequestContext{Source: \"assessment_fallback\", Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory}, true, false) -> internal/services/codereview/recheck_admission.go:Service.requestFullAssessmentReview",
-      "stale_result": "A superseded full assessment with a current or historical terminal retirement reason can only finish settlement. Genuine fallback work retains the stable per-assessment request identity and loop guard.",
+      "predicate": "Only failed, completed or superseded assessments can request a full fallback. Full assessments with a retirement reason finish settlement and repeated restarts obey the loop guard.",
+      "lock": "Service.scheduleReview admits the deterministic fallback under the pull request scheduling lock and rechecks the effective repository policy.",
+      "stale_result": "Automatic source reviews remain subject to pause and automatic re-review policy. Size overrides require the original comparison and the current risk policy.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/services/codereview/recheck_admission.go:973",
+        "internal/services/codereview/recheck_admission.go:1023",
         "Discovered: indirect-caller",
-        "Boundary/call candidate: s.requestFullAssessmentReview -> internal/services/codereview/recheck_admission.go:Service.requestFullAssessmentReview",
-        "History opt-in is copied from the captured manifest; terminal-state checks, fallback loop limit and deterministic request identity are unchanged.",
-        "internal/services/codereview/scheduling_postgres_test.go:TestCodeReviewSchedulingLifecyclePostgres"
+        "Boundary/call candidate: s.scheduleReview -> internal/services/codereview/scheduling.go:Service.scheduleReview",
+        "internal/services/codereview/scheduling_postgres_test.go:TestCodeReviewSchedulingLifecyclePostgres",
+        "internal/services/codereview/review_loop_postgres_test.go:testPolicyFallback"
       ]
     },
     {

@@ -9,6 +9,7 @@ import (
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -362,4 +363,71 @@ func TestLegacyPublicationRestagesOnlyProvenUnsentApprovalPostgres(t *testing.T)
 			require.Equal(t, &live.FinalReviewBody, full.FinalReviewBody, "the review must show why the approved verdict changed")
 		})
 	}
+}
+
+func TestLegacyPublicationRetainsNoSendProofOnLeaseLossPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name              string
+		expireAfterIntent bool
+	}{
+		{name: "lease expires after staging"},
+		{name: "lease expires after committing send attempt", expireAfterIntent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			_, err := pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=clock_timestamp()+interval '5 minutes'
+				WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+			require.NoError(t, err, "start with a live claimed legacy controller")
+			request := codereviewsvc.SubmitReviewRequest{Decision: codereviewsvc.SubmitReviewDecisionApproved, HeadSHA: f.job.HeadSHA, OutputKey: f.job.OutputKey}
+			payload, err := json.Marshal(legacyCodeReviewPublication{Request: request, NoWriteAttempted: true})
+			require.NoError(t, err, "encode an unsent approval intent")
+			require.NoError(t, f.stores.CodeReviews.StageLegacyCodeReviewPublication(ctx, f.job.OrgID, f.jobID,
+				f.token, f.job.SessionID, f.job.OutputKey, payload), "stage affirmative no-send proof")
+			expireLease := func() {
+				_, err := pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=clock_timestamp()-interval '1 second'
+					WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+				require.NoError(t, err, "expire the owning lease at the selected handoff")
+			}
+			provider := &legacyReceiptPublisher{}
+			if !tt.expireAfterIntent {
+				expireLease()
+			}
+			err = f.stores.CodeReviews.RunWithGitHubPublicationLock(f.ctx(), f.job.OrgID, f.job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
+				sendErr := db.RunWithCodeReviewPublicationPolicyFence(lockCtx, tx, f.job.OrgID, f.job.RepositoryID, func(fence db.DBTX) error {
+					if tt.expireAfterIntent {
+						fence = legacyPublicationLeaseExpiry{DBTX: fence, expire: expireLease}
+					}
+					var result codereviewsvc.SubmitReviewResult
+					return sendLegacyCodeReview(lockCtx, fence, f.stores, &Services{CodeReviews: provider}, f.job,
+						request, &result, f.jobID, f.token, true, false)
+				})
+				return recordLegacySendProof(lockCtx, f.stores, f.job, true, false, sendErr)
+			})
+			require.ErrorIs(t, err, pgx.ErrNoRows, "the expired controller cannot send")
+			require.Empty(t, provider.requests, "no write may reach GitHub from a lost controller")
+			var noWrite, sendAttempt bool
+			require.NoError(t, pool.QueryRow(ctx, `SELECT
+				(payload#>>'{legacy_publication,no_write_attempted}')::boolean,
+				(payload->'legacy_publication') ? 'send_attempt_token'
+				FROM jobs WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID).Scan(&noWrite, &sendAttempt),
+				"reload the checkpoint after the pre-send lease loss")
+			require.True(t, noWrite, "the next controller can safely revalidate and downgrade the unsent approval")
+			require.False(t, sendAttempt, "no still-ambiguous attempt should survive a locally aborted send")
+		})
+	}
+}
+
+type legacyPublicationLeaseExpiry struct {
+	db.DBTX
+	expire func()
+}
+
+func (f legacyPublicationLeaseExpiry) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	f.expire()
+	return f.DBTX.QueryRow(ctx, query, args...)
 }
