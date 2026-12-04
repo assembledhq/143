@@ -3586,7 +3586,7 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 			var owned bool
 			owned, destroyNow, releasedID, releaseErr = o.releaseAutomationTurnHold(destroyCtx, turnState, run.OrgID, run.ID)
 			if releaseErr == nil && !owned {
-				log.Warn().Msg("automation turn hold release was fenced out: a later turn owns this session's container")
+				log.Warn().Str("container_id", sandbox.ID).Msg("automation turn hold release was fenced out: a newer attempt or the run's completion owns this session's container; leaving it to that owner or the sandbox GC")
 				return
 			}
 		} else {
@@ -5573,7 +5573,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 			var owned bool
 			owned, destroyNow, releasedID, releaseErr = o.releaseAutomationTurnHold(destroyCtx, turnState, session.OrgID, session.ID)
 			if releaseErr == nil && !owned {
-				log.Warn().Msg("automation turn hold release was fenced out: a later turn owns this session's container")
+				log.Warn().Str("container_id", sandbox.ID).Msg("automation turn hold release was fenced out: a newer attempt or the run's completion owns this session's container; leaving it to that owner or the sandbox GC")
 				return
 			}
 		} else {

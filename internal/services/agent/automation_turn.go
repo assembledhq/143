@@ -47,6 +47,11 @@ type AutomationTurnStore interface {
 	// ReleaseTurnHold releases the owned session's turn hold under the
 	// attempt fence; owned is false when a later turn owns the session.
 	ReleaseTurnHold(ctx context.Context, orgID, sessionID, runID, lockToken uuid.UUID) (owned bool, destroyNow bool, containerID string, err error)
+	// ReleaseEndedTurnHold releases the turn hold of an attempt that wrote
+	// its result marker but lost its job lease before its teardown ran;
+	// owned is false when a newer attempt claimed the run or the run was
+	// completed.
+	ReleaseEndedTurnHold(ctx context.Context, orgID, sessionID, runID, lockToken uuid.UUID) (owned bool, destroyNow bool, containerID string, err error)
 	// FailThreadTurn drives the primary thread terminal under the fence.
 	FailThreadTurn(ctx context.Context, orgID, runID, lockToken, threadID uuid.UUID, status models.ThreadStatus, result *models.SessionResult) (bool, error)
 	// EndAttempt runs fn in one transaction with a transaction-bound
@@ -1115,8 +1120,19 @@ func (o *Orchestrator) endCancelledAutomationTurn(ctx context.Context, state *au
 // attempt fence. owned is false when the attempt is no longer ours, and the
 // caller must then leave the hold and the container to the turn that owns
 // them.
+//
+// An attempt that already wrote its result marker can lose its job lease
+// before this runs: the marker commits with a terminal session status, and
+// the executor's lease renewal terminalizes a job whose session is terminal.
+// No other turn can own the hold then, so when the lease fence refuses, an
+// ended attempt retries under the marker fence instead of leaving its
+// container running with nothing left to destroy it.
 func (o *Orchestrator) releaseAutomationTurnHold(ctx context.Context, state *automationTurnState, orgID, sessionID uuid.UUID) (owned bool, destroyNow bool, containerID string, err error) {
-	return o.automationTurns.ReleaseTurnHold(ctx, orgID, sessionID, state.run.ID, state.lockToken)
+	owned, destroyNow, containerID, err = o.automationTurns.ReleaseTurnHold(ctx, orgID, sessionID, state.run.ID, state.lockToken)
+	if err != nil || owned || !state.ended {
+		return owned, destroyNow, containerID, err
+	}
+	return o.automationTurns.ReleaseEndedTurnHold(ctx, orgID, sessionID, state.run.ID, state.lockToken)
 }
 
 // failAutomationThreadTurn drives an owned session's primary thread

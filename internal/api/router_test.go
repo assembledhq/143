@@ -321,6 +321,26 @@ func TestNewRouter_MountsCodeReviewGitHubTriggerSetupAsAdminOnly(t *testing.T) {
 	require.Greater(t, deleteRoute, adminGroup, "trigger delete should stay in the admin-only route block")
 }
 
+func TestNewRouter_MountsCodeReviewBulkRetryAsAdminOnly(t *testing.T) {
+	t.Parallel()
+
+	source, err := os.ReadFile("router.go")
+	require.NoError(t, err, "router.go should be readable for code review bulk retry route regression test")
+
+	memberGroup := strings.Index(string(source), `RequireRole("admin", "member")`)
+	singleRetry := strings.Index(string(source), `r.Post("/api/v1/code-reviews/{id}/retry", codeReviewHandler.Retry)`)
+	adminGroup := strings.Index(string(source), `// Admin-only routes`)
+	bulkRetry := strings.Index(string(source), `r.Post("/api/v1/code-reviews/bulk-retry", codeReviewHandler.BulkRetry)`)
+
+	require.NotEqual(t, -1, memberGroup, "router should keep an admin/member route block")
+	require.NotEqual(t, -1, singleRetry, "router should expose the single retry route")
+	require.NotEqual(t, -1, adminGroup, "router should keep an admin-only route block")
+	require.NotEqual(t, -1, bulkRetry, "router should expose the bulk retry route")
+	require.Greater(t, singleRetry, memberGroup, "single retry should stay available to members")
+	require.Less(t, singleRetry, adminGroup, "single retry should not be narrowed to admins")
+	require.Greater(t, bulkRetry, adminGroup, "bulk retry should stay in the admin-only route block")
+}
+
 func testRouterPrivateKeyPEM(t *testing.T) string {
 	t.Helper()
 

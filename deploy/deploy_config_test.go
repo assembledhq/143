@@ -3013,7 +3013,7 @@ func TestSandboxDNSConfigAlignment(t *testing.T) {
 	provisionScript, err := os.ReadFile("../deploy/scripts/provision.sh")
 	require.NoError(t, err, "test should read the provisioning script")
 	provisionText := string(provisionScript)
-	require.NotContains(t, provisionText, "enable_icc=false", "provision.sh must not disable bridge ICC because sandboxes must reach sandbox-dns on the shared bridge")
+	require.NotContains(t, provisionText, "enable_icc=false", "provision.sh must not create sandbox bridges with ICC disabled: Docker can't change it on existing bridges, so isolation is enforced by sandbox-firewall.sh on every worker instead")
 
 	reconcileScript, err := os.ReadFile("../deploy/scripts/reconcile-worker-host.sh")
 	require.NoError(t, err, "test should read the worker host reconciliation script")
@@ -3035,7 +3035,9 @@ func TestSandboxDNSConfigAlignment(t *testing.T) {
 	require.NoError(t, err, "test should read the deploy script")
 	deployText := string(deployScript)
 	require.Contains(t, deployText, "/opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox", "deploy.sh should refresh worker host invariants through the canonical reconciliation script")
-	require.NotContains(t, deployText, "enable_icc=false", "deploy.sh must not create 143-sandbox with bridge ICC disabled because Docker blocks sandbox DNS before DOCKER-USER can carve it out")
+	require.NotContains(t, deployText, "enable_icc=false", "deploy.sh must not create sandbox bridges with ICC disabled: new and existing workers would diverge; sandbox-firewall.sh enforces isolation with ICC on")
+	require.NotContains(t, reconcileText, "enable_icc=false", "reconcile-worker-host.sh must not create sandbox bridges with ICC disabled: sandbox-firewall.sh enforces isolation uniformly")
+	require.Contains(t, reconcileText, `"$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$SANDBOX_NETWORK"`, "reconcile-worker-host.sh must apply intra-bridge isolation to the sandbox bridge it creates")
 
 	compose, err := os.ReadFile("../docker-compose.worker.yml")
 	require.NoError(t, err, "test should read the worker compose file")
@@ -3049,7 +3051,7 @@ func TestSandboxDNSConfigAlignment(t *testing.T) {
 	cloudInitText := string(cloudInit)
 	require.Contains(t, cloudInitText, "/opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox", "worker cloud-init should reconcile worker host invariants before starting the worker")
 	require.Contains(t, cloudInitText, "cp /tmp/143-repo/Dockerfile.dnsmasq /opt/143/", "worker cloud-init should stage Dockerfile.dnsmasq before docker compose starts so sandbox-dns can build on first boot")
-	require.NotContains(t, cloudInitText, "enable_icc=false", "worker cloud-init must leave bridge ICC enabled so first-boot sandboxes can reach sandbox-dns")
+	require.NotContains(t, cloudInitText, "enable_icc=false", "worker cloud-init must create bridges through reconcile-worker-host.sh, which isolates them with sandbox-firewall.sh rather than ICC")
 	require.Contains(t, provisionText, `"$PROJECT_DIR/Dockerfile.dnsmasq" root@"$HOST":/opt/143/`, "provision.sh should stage Dockerfile.dnsmasq before docker compose starts so sandbox-dns can build on fresh worker provisioning")
 
 	dockerfile, err := os.ReadFile("../Dockerfile.dnsmasq")

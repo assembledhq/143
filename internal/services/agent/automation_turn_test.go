@@ -47,6 +47,13 @@ type fakeAutomationTurnStore struct {
 	prompts          []string
 	preflights       []models.AutomationRunOutcomeReason
 	retired          []models.AutomationTargetRetiredReason
+	// Turn hold release scripting: owned answers the lease-fenced release,
+	// endedOwned the marker-fenced one.
+	endedOwned         bool
+	releaseDestroyNow  bool
+	releaseContainerID string
+	releaseErr         error
+	calls              []string
 }
 
 func (f *fakeAutomationTurnStore) LoadRun(_ context.Context, _, _ uuid.UUID) (models.AutomationRun, error) {
@@ -94,7 +101,12 @@ func (f *fakeAutomationTurnStore) PublishCheckpointWithProvenance(context.Contex
 	return true, nil
 }
 func (f *fakeAutomationTurnStore) ReleaseTurnHold(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID) (bool, bool, string, error) {
-	return f.owned, false, "", nil
+	f.calls = append(f.calls, "ReleaseTurnHold")
+	return f.owned, f.releaseDestroyNow, f.releaseContainerID, f.releaseErr
+}
+func (f *fakeAutomationTurnStore) ReleaseEndedTurnHold(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID) (bool, bool, string, error) {
+	f.calls = append(f.calls, "ReleaseEndedTurnHold")
+	return f.endedOwned, f.releaseDestroyNow, f.releaseContainerID, nil
 }
 func (f *fakeAutomationTurnStore) FailThreadTurn(_ context.Context, _, _, _, threadID uuid.UUID, status models.ThreadStatus, _ *models.SessionResult) (bool, error) {
 	f.threadFailures = append(f.threadFailures, fakeThreadTurn{ThreadID: threadID, AgentSessionID: string(status)})
@@ -797,6 +809,53 @@ func TestReleaseInheritedContainer(t *testing.T) {
 			require.Equal(t, tt.wantCleared, len(sessions.cleared) == 1, "container id cleared")
 			if err == nil && tt.session.ContainerID != nil {
 				require.Nil(t, session.ContainerID, "the in-memory session forgets the container")
+			}
+		})
+	}
+}
+
+// TestReleaseAutomationTurnHold proves an attempt that ended itself and then
+// lost its job lease still releases its own hold (so the teardown can destroy
+// its sandbox), while an attempt that never ended keeps leaving the hold and
+// container to whoever fenced it out.
+func TestReleaseAutomationTurnHold(t *testing.T) {
+	t.Parallel()
+	releaseErr := errors.New("db down")
+	tests := []struct {
+		name          string
+		leaseOwned    bool
+		endedOwned    bool
+		releaseErr    error
+		ended         bool
+		wantOwned     bool
+		wantDestroy   bool
+		wantContainer string
+		wantErr       error
+		wantCalls     []string
+	}{
+		{name: "the lease holder releases under the lease fence", leaseOwned: true, ended: true, wantOwned: true, wantDestroy: true, wantContainer: "container-1", wantCalls: []string{"ReleaseTurnHold"}},
+		{name: "an attempt that has not ended yields when fenced out", ended: false, endedOwned: true, wantCalls: []string{"ReleaseTurnHold"}},
+		{name: "an ended attempt that lost its lease releases under the marker fence", ended: true, endedOwned: true, wantOwned: true, wantDestroy: true, wantContainer: "container-1", wantCalls: []string{"ReleaseTurnHold", "ReleaseEndedTurnHold"}},
+		{name: "an ended attempt yields when a newer attempt or completion took the run", ended: true, endedOwned: false, wantCalls: []string{"ReleaseTurnHold", "ReleaseEndedTurnHold"}},
+		{name: "a release error is returned without retrying under the marker fence", ended: true, endedOwned: true, releaseErr: releaseErr, wantErr: releaseErr, wantCalls: []string{"ReleaseTurnHold"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := &fakeAutomationTurnStore{owned: tt.leaseOwned, endedOwned: tt.endedOwned, releaseErr: tt.releaseErr, releaseDestroyNow: true, releaseContainerID: "container-1"}
+			o := &Orchestrator{logger: zerolog.Nop(), automationTurns: store}
+			state := &automationTurnState{run: models.AutomationRun{ID: uuid.New()}, lockToken: uuid.New(), ended: tt.ended}
+			owned, destroyNow, containerID, err := o.releaseAutomationTurnHold(context.Background(), state, uuid.New(), uuid.New())
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr, "release error is surfaced")
+			} else {
+				require.NoError(t, err, "release succeeds")
+			}
+			require.Equal(t, tt.wantCalls, store.calls, "fences consulted in order")
+			require.Equal(t, tt.wantOwned, owned, "ownership of the hold")
+			if tt.wantOwned {
+				require.Equal(t, tt.wantDestroy, destroyNow, "destroy decision from the release")
+				require.Equal(t, tt.wantContainer, containerID, "released container id")
 			}
 		})
 	}

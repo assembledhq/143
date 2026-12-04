@@ -235,8 +235,8 @@ after classification as safety checks.
 
 | Route | When | What happens |
 | --- | --- | --- |
-| `reassess` | Contains new information, or argues with a judgment call. Trusted author, blocked direction only | Rerun the review now |
-| `policy_signal_only` | Argues with a threshold or path rule, or triage wasn't confident enough to rerun | A rerun would change nothing — the threshold evaluates the same way every time. Say so, name the setting and its value, link to it, record the dispute, and offer **Send this to a policy owner** |
+| `reassess` | A trusted PR author challenges a non-approval and triage selects reassessment | Request a review of the latest PR revision, subject to the admission limits |
+| `policy_signal_only` | Challenges only deterministic rules, or the objection falls below the reassessment confidence requirement | Record the dispute for a policy owner. Explain the setting for a deterministic rule, or ask the author to clarify an ambiguous objection |
 | `answer_only` | It's a question, not a disagreement | Answer from the session evidence. Keep the captured source/version row for reply reconciliation and audit, but exclude it from policy influence and the adjudication queue |
 | `not_a_dispute` | Chatter | Recorded as discarded, with a one-line acknowledgement carrying the override link. No influence |
 | `review_request` | A bare request to review or re-review, without challenging the prior decision | Recorded as discarded, excluded from Disputes, and handed to the normal team-reviewer workflow with the comment as untrusted orchestrator context. A failure-only correlation terminalizes the intake if the starter never creates a review; after a session exists, the rolling review comment provides status, so no dispute reply is published |
@@ -252,12 +252,13 @@ replies classified `not_a_dispute` are released back to the PR-feedback
 follow-through pipeline so broad intake does not consume actionable code-change
 requests.
 
-**Route to `reassess` only above a confidence floor.** One LLM pass decides whether
-to spend agent compute and, on a blocked PR, whether an approval becomes reachable.
-When `intake_confidence` falls below the floor, route to `policy_signal_only` with an
-honest reply — *"we weren't sure what you were disputing; file explicitly to force a
-re-review"* — rather than guessing. The expensive route fails closed, and the
-explicit in-app action is always available to override it.
+When triage selects `reassess` for a non-approval with confidence below 0.72,
+a trusted PR author's GitHub comment can still trigger a recheck if triage
+identifies new information or the comment contests a recorded review judgment,
+such as a blocking finding or unresolved uncertainty. An inline thread alone
+does not identify the judgment. Other low-confidence reassessment requests go
+to `policy_signal_only` with instructions to file explicitly in 143. Reassessment
+requests that contest only deterministic rules also go to `policy_signal_only`.
 
 **`policy_signal_only` must not be a dead end.** Telling a developer "this is a
 threshold, here's the setting, here's who can change it" and then doing nothing is

@@ -102,6 +102,9 @@ jobs:
     needs: [build, predeploy-latest]
     if: github.repository == 'assembledhq/143' && needs.predeploy-latest.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     # Completed retirement can hold a deploy job for hours while in-flight
     # work finishes on draining workers. Queue overlapping deploys instead of
     # running them in parallel. cancel-in-progress is false because deploy.sh
@@ -170,6 +173,9 @@ jobs:
         # their existing owners until retirement is proven. Keep the app-to-worker
         # private network open for this range.
         env:
+          DEPLOY_GHCR_REQUIRED: "1"
+          DEPLOY_GHCR_USERNAME: ${{ github.actor }}
+          DEPLOY_GHCR_TOKEN: ${{ github.token }}
           WORKER_DEPLOY_DETACH: ""
           WORKER_DEPLOY_JOBS: "2"
           WORKER_BLUE_GREEN_PORT_START: "8080"
@@ -196,6 +202,13 @@ jobs:
           if FLEET_HOSTS="$fleet_hosts" GITHUB_STEP_SUMMARY= ./deploy/scripts/deploy-fleet.sh ~/.ssh/deploy-key "${{ github.event.workflow_run.head_sha }}" >"$RUNNER_TEMP/deploy-fleet.log" 2>&1; then
             echo "Fleet rollout and retirement checks completed."
           else
-            echo "::error::Fleet rollout incomplete; inspect the private host outcome before retrying."
+            case "$?" in
+              40) echo "::error::registry_configuration_invalid: The release SHA or GHCR credential is invalid. Deployment was not started." ;;
+              41) echo "::error::registry_auth_denied: GHCR denied read access to a release image. Verify Actions package grants. Deployment was not started." ;;
+              42) echo "::error::registry_manifest_missing: An exact-SHA release image is missing from GHCR. Deployment was not started." ;;
+              43) echo "::error::registry_check_unavailable: A target could not verify its release manifests. Deployment was not started." ;;
+              44) echo "::error::worker_admission_blocked: Worker admission failed. Deployment was not started." ;;
+              *) echo "::error::Fleet rollout incomplete; inspect the private host outcome before retrying." ;;
+            esac
             exit 1
           fi
