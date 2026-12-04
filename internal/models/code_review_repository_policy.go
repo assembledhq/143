@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -92,6 +93,9 @@ func repositorySetting[T any](get func(CodeReviewPolicyConfig) T, set func(*Code
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 				return fmt.Errorf("a value is required")
 			}
+			if !utf8.Valid(raw) {
+				return fmt.Errorf("policy values must contain valid UTF-8")
+			}
 			var v T
 			decoder := json.NewDecoder(bytes.NewReader(raw))
 			decoder.DisallowUnknownFields()
@@ -101,13 +105,25 @@ func repositorySetting[T any](get func(CodeReviewPolicyConfig) T, set func(*Code
 			if err := decoder.Decode(new(any)); err != io.EOF {
 				return fmt.Errorf("expected a single JSON value")
 			}
+			if bytes.Contains(raw, []byte(`\u`)) && policyJSONContainsUnpairedSurrogate(raw) {
+				return fmt.Errorf("policy values must not contain unpaired Unicode surrogate escapes")
+			}
 			if bytes.Contains(raw, []byte(`\u0000`)) {
-				var decoded any
-				if err := json.Unmarshal(raw, &decoded); err != nil {
-					return err
-				}
-				if policyValueContainsNUL(decoded) {
-					return fmt.Errorf("policy values must not contain NUL characters")
+				// A typed decode can hide an earlier value when object members
+				// repeat. Check the original strings before retaining raw JSONB.
+				tokens := json.NewDecoder(bytes.NewReader(raw))
+				tokens.UseNumber()
+				for {
+					token, err := tokens.Token()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return err
+					}
+					if value, ok := token.(string); ok && strings.ContainsRune(value, 0) {
+						return fmt.Errorf("policy values must not contain NUL characters")
+					}
 				}
 			}
 			return set(c, v)
@@ -115,24 +131,35 @@ func repositorySetting[T any](get func(CodeReviewPolicyConfig) T, set func(*Code
 	}
 }
 
-func policyValueContainsNUL(value any) bool {
-	switch value := value.(type) {
-	case string:
-		return strings.ContainsRune(value, 0)
-	case []any:
-		for _, item := range value {
-			if policyValueContainsNUL(item) {
+// raw has already passed JSON syntax validation. Go's JSON decoder accepts
+// unpaired surrogates by substituting U+FFFD, which hides an invalid JSONB input.
+func policyJSONContainsUnpairedSurrogate(raw []byte) bool {
+	needLow := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			if needLow {
 				return true
 			}
+			continue
 		}
-	case map[string]any:
-		for key, item := range value {
-			if strings.ContainsRune(key, 0) || policyValueContainsNUL(item) {
+		i++
+		if raw[i] != 'u' {
+			if needLow {
 				return true
 			}
+			continue
 		}
+		// Surrogates are U+D800 through U+DFFF. The last two hex digits
+		// don't affect whether an escape is high or low.
+		first, second := raw[i+1]|0x20, raw[i+2]|0x20
+		isLow := first == 'd' && second >= 'c' && second <= 'f'
+		if needLow != isLow {
+			return true
+		}
+		needLow = first == 'd' && (second == '8' || second == '9' || second == 'a' || second == 'b')
+		i += 4
 	}
-	return false
+	return needLow
 }
 
 func repositoryField[T any](field func(*CodeReviewPolicyConfig) *T) repositoryPolicySetting {

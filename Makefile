@@ -347,6 +347,7 @@ single-node-prepare:
 
 single-node-up:
 	@test -f .env.single-node || { echo "Create .env.single-node first: cp .env.single-node.example .env.single-node"; exit 1; }
+	@./deploy/scripts/check-sandbox-isolation.sh || { echo "Refusing to start: run make single-node-prepare first (and again after every upgrade)."; exit 1; }
 	docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d
 
 single-node-down:
