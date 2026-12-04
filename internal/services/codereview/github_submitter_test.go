@@ -462,7 +462,7 @@ func TestGitHubSubmitter_SubmitReview(t *testing.T) {
 			}
 			require.Equal(t, "/repos/acme/repo/pulls/42/reviews/123/comments", r.URL.Path, "SubmitReview should fetch created review comments")
 			w.Header().Set("Content-Type", "application/json")
-			_, err := w.Write([]byte(`[{"id":456,"path":"src/auth/session.go","line":42,"body":"Check this edge case."}]`))
+			_, err := w.Write([]byte(`[{"id":456,"user":{"type":"Bot"},"performed_via_github_app":{"id":143},"path":"src/auth/session.go","line":42,"body":"Check this edge case."}]`))
 			require.NoError(t, err, "test response should write comments")
 			return
 		}
@@ -556,7 +556,7 @@ func TestGitHubSubmitter_SubmitReviewReturnsExistingMarkedReview(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/123/comments":
 			w.Header().Set("Content-Type", "application/json")
 			err := json.NewEncoder(w).Encode([]map[string]any{{
-				"id":   456,
+				"id": 456, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143},
 				"path": "src/auth/session.go",
 				"line": 42,
 				"body": withCodeReviewFindingMarker("Check this edge case.", "finding-key"),
@@ -607,7 +607,7 @@ func TestGitHubSubmitter_SubmitReviewUpdatesExistingAssessment(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/comments":
 			w.Header().Set("Content-Type", "application/json")
 			err := json.NewEncoder(w).Encode([]map[string]any{{
-				"id": 456, "path": "src/auth/session.go", "line": 42,
+				"id": 456, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143}, "path": "src/auth/session.go", "line": 42,
 				"body": withCodeReviewFindingMarker("Old finding.", codeReviewFindingMarkerKey("prior-output", "finding-key")),
 			}})
 			require.NoError(t, err, "test response should write prior inline comment")
@@ -957,9 +957,13 @@ func TestGitHubSubmitter_SubmitReviewUpdatesExistingMarkedInlineComment(t *testi
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/comments":
 			w.Header().Set("Content-Type", "application/json")
 			err := json.NewEncoder(w).Encode([]map[string]any{{
-				"id":   456,
+				"id": 455, "user": githubReviewAuthor{Type: "User"},
 				"path": "src/auth/session.go",
 				"line": 42,
+				"body": withCodeReviewFindingMarker("Copied body.", codeReviewFindingMarkerKey(outputKey, "finding-key")),
+			}, {
+				"id": 456, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143},
+				"path": "src/auth/session.go", "line": 42,
 				"body": withCodeReviewFindingMarker("Old body.", codeReviewFindingMarkerKey(outputKey, "finding-key")),
 			}})
 			require.NoError(t, err, "test response should write pull comments")
@@ -1025,7 +1029,7 @@ func TestGitHubSubmitter_SubmitReviewDoesNotReuseMarkedInlineCommentFromDifferen
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/comments":
 			w.Header().Set("Content-Type", "application/json")
 			err := json.NewEncoder(w).Encode([]map[string]any{{
-				"id":   456,
+				"id": 456, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143},
 				"path": "src/auth/session.go",
 				"line": 42,
 				"body": withCodeReviewFindingMarker("Old body.", codeReviewFindingMarkerKey("old-output-key", "finding-key")),
@@ -1042,7 +1046,7 @@ func TestGitHubSubmitter_SubmitReviewDoesNotReuseMarkedInlineCommentFromDifferen
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls/42/reviews/123/comments":
 			w.Header().Set("Content-Type", "application/json")
 			err := json.NewEncoder(w).Encode([]map[string]any{{
-				"id":   789,
+				"id": 789, "user": githubReviewAuthor{Type: "Bot"}, "performed_via_github_app": githubAppIdentity{ID: 143},
 				"path": "src/auth/session.go",
 				"line": 42,
 				"body": withCodeReviewFindingMarker("New body.", codeReviewFindingMarkerKey(outputKey, "finding-key")),

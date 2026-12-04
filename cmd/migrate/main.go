@@ -185,8 +185,8 @@ func verifyInactiveBinaryRollback(ctx context.Context, rawURL string, schema uin
 // inactiveRuntimeSchemaVersion. The package-credential table, review phase
 // constraint, size-limit override flag, automation review actions, and
 // review-history receipt roles leave the inspected caller and lifecycle state intact.
-// Schema 399 remains inactive for lifecycle, and its application runtime reads
-// and honors repository policy history independently.
+// The runtime honors recovered approvals at schema 399. Repository revisions
+// also require the repository-aware management API before this build can serve.
 func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSchema uint) (result error) {
 	// Worker DATABASE_URL values include pool options. Parse them as a pool
 	// configuration so they are not sent to PostgreSQL as runtime parameters;
@@ -251,43 +251,40 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 	if refusal != "" {
 		return errors.New(refusal)
 	}
-	// The historical binaries already require an exact legacy ledger. Check
-	// for repository policy history and recovered approval evidence if the
-	// physical schema is newer than the ledger reports.
-	if expectedSchema < repositoryPolicySchemaVersion {
-		var policiesExpanded, approvalsExpanded bool
+	// Check the physical schema even when the ledger reports an older version.
+	// A legacy ledger cannot run with verified approvals on the physical schema.
+	var policiesExpanded, approvalsExpanded bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_attribute
+		WHERE attrelid = 'public.code_review_policies'::regclass
+			AND attname = 'repository_overrides' AND NOT attisdropped
+	), EXISTS (
+		SELECT 1 FROM pg_attribute
+		WHERE attrelid = 'public.code_review_session_metadata'::regclass
+			AND attname = 'provider_approval_verified' AND NOT attisdropped
+	)`).Scan(&policiesExpanded, &approvalsExpanded); err != nil {
+		return fmt.Errorf("inspect repository policy schema compatibility: %w", err)
+	}
+	if policiesExpanded {
+		var retained bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM pg_attribute
-			WHERE attrelid = 'public.code_review_policies'::regclass
-				AND attname = 'repository_overrides' AND NOT attisdropped
-		), EXISTS (
-			SELECT 1 FROM pg_attribute
-			WHERE attrelid = 'public.code_review_session_metadata'::regclass
-				AND attname = 'provider_approval_verified' AND NOT attisdropped
-		)`).Scan(&policiesExpanded, &approvalsExpanded); err != nil {
-			return fmt.Errorf("inspect repository policy schema compatibility: %w", err)
+			SELECT 1 FROM public.code_review_policies WHERE repository_overrides IS NOT NULL
+		)`).Scan(&retained); err != nil {
+			return fmt.Errorf("inspect repository policy compatibility: %w", err)
 		}
-		if policiesExpanded {
-			var retained bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM public.code_review_policies WHERE repository_overrides IS NOT NULL
-			)`).Scan(&retained); err != nil {
-				return fmt.Errorf("inspect repository policy compatibility: %w", err)
-			}
-			if retained {
-				return errors.New("retained repository review policy revisions require a repository-policy-aware runtime")
-			}
+		if retained {
+			return errors.New("retained repository review policy revisions require a repository-policy-aware runtime")
 		}
-		if approvalsExpanded {
-			var retained bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM public.code_review_session_metadata WHERE provider_approval_verified
-			)`).Scan(&retained); err != nil {
-				return fmt.Errorf("inspect recovered GitHub approvals: %w", err)
-			}
-			if retained {
-				return errors.New("verified historical GitHub approvals require a runtime that honors them during review scheduling")
-			}
+	}
+	if approvalsExpanded && expectedSchema < repositoryPolicySchemaVersion {
+		var retained bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM public.code_review_session_metadata WHERE provider_approval_verified
+		)`).Scan(&retained); err != nil {
+			return fmt.Errorf("inspect recovered GitHub approvals: %w", err)
+		}
+		if retained {
+			return errors.New("verified historical GitHub approvals require a runtime that honors them during review scheduling")
 		}
 	}
 	return tx.Commit(ctx)
