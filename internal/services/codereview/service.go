@@ -1157,7 +1157,7 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 		"request_context":          requestContext,
 		"triggering_dispute_id":    opts.triggeringDisputeID,
 	}
-	if opts.changeReason == captureIdentityChangeReason {
+	if opts.changeReason == captureIdentityChangeReason || opts.changeReason == assessmentFullFallbackReason {
 		revisionValues["capture_identity_automatic"] = opts.automaticRecovery
 	}
 	revisionContext, err := json.Marshal(revisionValues)

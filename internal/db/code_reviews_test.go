@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -2605,5 +2606,34 @@ func codeReviewGitHubTriggerColumns() []string {
 	return []string{
 		"id", "org_id", "repository_id", "installation_id", "active", "version",
 		"team_slug", "team_name", "team_id", "repo_permission", "created_by_user_id", "created_at",
+	}
+}
+
+func TestListRepositoryReviewPolicyVersionsBoundsLimit(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		requested int
+		query     int
+	}{
+		{name: "default", requested: 0, query: 26},
+		{name: "explicit", requested: 7, query: 8},
+		{name: "oversized", requested: math.MaxInt, query: 51},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "create an isolated repository history store")
+			t.Cleanup(mock.Close)
+			orgID, repoID := uuid.New(), uuid.New()
+			mock.ExpectQuery("LIMIT").
+				WithArgs(orgID, repoID, (*int)(nil), tt.query).
+				WillReturnRows(pgxmock.NewRows([]string{"id"}))
+			history, err := NewCodeReviewStore(mock).ListRepositoryReviewPolicyVersions(context.Background(), orgID, repoID, nil, tt.requested)
+			require.NoError(t, err, "history should use a bounded query with one lookahead row")
+			require.Empty(t, history, "an empty repository history remains empty")
+			require.NoError(t, mock.ExpectationsWereMet(), "history uses tenant and repository scope with the exact query limit")
+		})
 	}
 }

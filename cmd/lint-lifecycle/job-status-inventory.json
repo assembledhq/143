@@ -511,6 +511,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.BeginLegacyCodeReviewPublicationSend:sql:1",
+      "source_sha256": "341795fadb7209a88e913103527b6772eefac972ea635ced54644bc4ef379af1",
+      "classification": "lease-owned",
+      "action_0a": "Require the exact running controller, live lease, tenant, session and output key before consuming affirmative no-send proof.",
+      "reason": "Commit the provider attempt boundary under the live controller lease before any write can reach GitHub.",
+      "evidence": [
+        "internal/db/code_review_legacy_publication.go:57",
+        "status = 'running'"
+      ]
+    },
+    {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.LockLegacyCodeReviewPublicationJob:sql:1",
       "source_sha256": "4e95dfdcf399d478cdaf9960b8b2ba5c86b2e328944abff83cd9bb88b403b8bf",
       "classification": "lease-owned",
@@ -523,7 +534,7 @@
     },
     {
       "id": "internal/db/code_review_legacy_publication.go:CodeReviewStore.RestageUnsentLegacyApproval:sql:1",
-      "source_sha256": "5379a1f83ba5b8897bd2169a4aaad759ea4c10232c6d05d0aacd02bc47b94064",
+      "source_sha256": "6ba3a591b3ad839a41d20cde48ece362e858703848eefc954c65d210835a0fac",
       "classification": "lease-owned",
       "action_0a": "Require the exact running controller, live lease, tenant, session and output key. Only replace a provably unsent approval with the revalidated non-approval.",
       "reason": "A no-write proof and unchanged staged head and output identity prevent a retry from replacing an ambiguous publication.",

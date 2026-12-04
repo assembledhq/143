@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	ghservice "github.com/assembledhq/143/internal/services/github"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -345,4 +347,52 @@ func TestHistoricalRollingReviewRequiresExactFormalApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRollingAssessmentReconciliationRecoversOnlyAppComments(t *testing.T) {
+	t.Parallel()
+	const output = "assessment-output"
+	const key = "finding-key"
+	body := withCodeReviewFindingMarker("Finding", codeReviewFindingMarkerKey("", key))
+	lookups := 0
+	tokens := &reviewIdentityTokenFixture{
+		tokenStub: tokenStub{token: "test"},
+		lookup: func(_ context.Context, installationID int64) (ghservice.InstallationDetails, error) {
+			lookups++
+			require.Equal(t, int64(29), installationID, "look up the installation associated with the publication")
+			return ghservice.InstallationDetails{ID: 29, AppID: 143, AppSlug: "test-reviewer"}, nil
+		},
+	}
+	client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, r.Method, "recovery should only read GitHub")
+		var fixture any
+		switch r.URL.Path {
+		case "/repos/acme/repo/pulls/2/reviews":
+			fixture = []githubReviewListItem{{ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("summary", output)}}
+		case "/repos/acme/repo/pulls/2/reviews/10/comments":
+			fixture = []githubReviewCommentItem{}
+		case "/repos/acme/repo/pulls/2/comments":
+			fixture = []githubReviewCommentItem{
+				{ID: 20, Path: "file.go", Line: 2, Body: body, User: githubReviewAuthor{Type: "User", Login: "contributor"}, App: githubAppIdentity{ID: 143}},
+				{ID: 21, Path: "file.go", Line: 2, Body: body, User: githubReviewAuthor{Type: "Bot", Login: "test-reviewer[bot]"}, App: githubAppIdentity{ID: 123}},
+				{ID: 22, Path: "file.go", Line: 2, Body: body, User: githubReviewAuthor{Type: "Bot", Login: "other[bot]"}},
+				{ID: 23, Path: "file.go", Line: 2, Body: body, User: githubReviewAuthor{Type: "Bot", Login: "test-reviewer[bot]"}},
+			}
+		default:
+			t.Fatalf("unexpected request to %s", r.URL.Path)
+		}
+		raw, err := json.Marshal(fixture)
+		require.NoError(t, err, "encode the GitHub fixture")
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(raw))), Request: r}, nil
+	})}
+	s := NewGitHubSubmitter(tokens, WithGitHubSubmitterHTTPClient(client))
+	result, found, err := s.ReconcileAssessmentPublication(t.Context(), SubmitReviewRequest{
+		InstallationID: 29, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head",
+		OutputKey: output, ExistingReviewID: 10, Decision: SubmitReviewDecisionCommentOnly,
+		Comments: []SubmitReviewComment{{DedupeKey: key, Path: "file.go", Line: 2, Body: "Finding"}},
+	})
+	require.NoError(t, err, "reconcile the App's rolling publication")
+	require.True(t, found, "retain the verified summary receipt")
+	require.Equal(t, []SubmitReviewPostedComment{{ID: 23, Path: "file.go", Line: 2, Body: body, DedupeKey: key}}, result.Comments, "copied markers only resolve to the verified installation bot's comment")
+	require.Equal(t, 1, lookups, "all fallback ownership checks share the verified installation identity")
 }
