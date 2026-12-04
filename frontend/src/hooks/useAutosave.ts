@@ -391,10 +391,11 @@ export function useAutosave<TVars>({
     (vars: TVars) => {
       const entry = getQueue(queryClient, serializedKey, organizationId, selectionVersion);
       // A refetch can replace optimistic data while an older write is pending.
-      // Only an idle queue can use the cache to decide an edit is redundant.
-      const current = queryClient.getQueryData(queryKey);
-      if (current !== undefined && !entry.inFlight && !hasPendingWrite?.() && isCurrentWorkspace(organizationId, selectionVersion)) {
-        if (deepEqual(current, applyOptimisticRef.current(current, vars))) {
+      // Use cached data only after both the write queue and any refresh settle.
+      const query = queryClient.getQueryState(queryKey);
+      const settled = query?.status === "success" && query.fetchStatus === "idle" && !query.isInvalidated;
+      if (settled && !entry.inFlight && !hasPendingWrite?.() && isCurrentWorkspace(organizationId, selectionVersion)) {
+        if (deepEqual(query.data, applyOptimisticRef.current(query.data, vars))) {
           maybeEvictQueue(queryClient, serializedKey, entry);
           return;
         }
