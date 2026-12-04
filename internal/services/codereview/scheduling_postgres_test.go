@@ -657,6 +657,8 @@ func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpo
 	replay, err := service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "replay the accepted manual request after wake")
 	require.Equal(t, &replacement.SessionID, replay.SessionID, "original request identity resolves to the new review")
+	// Release the fixture's fleet-wide startup commitment before the next case.
+	completeSchedulingTeamReview(t, pool, org, replacement.SessionID)
 }
 
 type assessmentAdmissionNoCapture struct{}
