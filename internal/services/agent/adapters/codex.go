@@ -700,15 +700,15 @@ func codexThrottledReconnectEvent(line []byte) (string, bool) {
 }
 
 // codexThrottledReconnectLog matches the same reconnect notice when Codex
-// writes it to its own stderr log instead of the JSON event stream, and
-// returns the notice without the log record prefix.
+// writes it to stderr instead of the JSON event stream. The notice must start
+// the line: stderr also carries tool and patch diagnostics that can quote
+// model-supplied text, including this notice.
 func codexThrottledReconnectLog(line string) (string, bool) {
-	idx := strings.Index(line, codexReconnectPrefix)
-	if idx < 0 {
+	msg := strings.TrimSpace(line)
+	if !strings.HasPrefix(msg, codexReconnectPrefix) || !isCodexThrottleStatus(msg) {
 		return "", false
 	}
-	msg := strings.TrimSpace(line[idx:])
-	return msg, isCodexThrottleStatus(msg)
+	return msg, true
 }
 
 func isCodexThrottleStatus(msg string) bool {

@@ -1814,13 +1814,11 @@ func TestCodexThrottleDetection(t *testing.T) {
 			name:      "throttled reconnect error event",
 			line:      `{"type":"error","message":"Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"}`,
 			wantEvent: true,
-			wantLog:   true,
 		},
 		{
 			name:      "throttled reconnect carried in the error field",
 			line:      `{"type":"error","error":"Reconnecting... 3/5 (exceeded retry limit, last status: 429 Too Many Requests)"}`,
 			wantEvent: true,
-			wantLog:   true,
 		},
 		{
 			name: "transport reconnect is left to Codex",
@@ -1831,20 +1829,25 @@ func TestCodexThrottleDetection(t *testing.T) {
 			line: `{"type":"error","message":"Reconnecting... 1/5 (exceeded retry limit, last status: 503 Service Unavailable)"}`,
 		},
 		{
-			name:    "agent message quoting the notice is model output",
-			line:    `{"type":"item.completed","item":{"type":"agent_message","text":"Codex logs Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests) when throttled."}}`,
-			wantLog: true,
+			name: "agent message quoting the notice is model output",
+			line: `{"type":"item.completed","item":{"type":"agent_message","text":"Codex logs Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests) when throttled."}}`,
 		},
 		{
 			name: "terminal failure is classified after exit",
 			line: `{"type":"turn.failed","error":{"message":"Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"}}`,
-			// The stderr matcher only runs on Codex's own log stream.
+		},
+		{
+			name:    "stderr notice line",
+			line:    `Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
 			wantLog: true,
 		},
 		{
-			name:    "stderr log record",
-			line:    `2026-01-01T00:00:00.000000Z ERROR codex_core::codex: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
-			wantLog: true,
+			name: "stderr diagnostic quoting the notice",
+			line: `ERROR codex_core::tools::router: apply_patch verification failed: Failed to find expected lines: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
+		},
+		{
+			name: "stderr continuation line quoting the notice",
+			line: `    - Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
 		},
 	}
 	for _, tt := range tests {
@@ -1853,7 +1856,7 @@ func TestCodexThrottleDetection(t *testing.T) {
 			_, gotEvent := codexThrottledReconnectEvent([]byte(tt.line))
 			require.Equal(t, tt.wantEvent, gotEvent, "stdout detection should only trip on throttled reconnect error events")
 			_, gotLog := codexThrottledReconnectLog(tt.line)
-			require.Equal(t, tt.wantLog, gotLog, "stderr detection should trip on any throttled reconnect notice")
+			require.Equal(t, tt.wantLog, gotLog, "stderr detection should only trip on a line that is the throttled reconnect notice")
 		})
 	}
 }
@@ -1881,7 +1884,7 @@ func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
 		},
 		{
 			name:           "throttled reconnect logged to stderr",
-			stderr:         []string{"2026-01-01T00:00:00.000000Z ERROR codex_core::codex: " + throttled},
+			stderr:         []string{throttled},
 			honorInterrupt: true,
 			wantStopped:    true,
 			wantExit:       130,
