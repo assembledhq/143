@@ -108,10 +108,15 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 				return nil
 			}
 			var currentAssessment *models.CodeReviewAssessment
+			queuedReplacement := false
 			if stores.CodeReviewAssessments != nil {
 				assessment, loadErr := db.NewCodeReviewAssessmentStore(lockDB).GetLatestForPR(lockCtx, job.OrgID, metadata.PullRequestID)
 				if loadErr != nil && !errors.Is(loadErr, pgx.ErrNoRows) {
 					return loadErr
+				}
+				if loadErr == nil && assessment.SessionID == lockedLatest.SessionID {
+					detail := stringPtrValue(assessment.FailureDetail)
+					queuedReplacement = strings.HasPrefix(detail, "full_review_queued:") && (assessment.ReviewScope != models.CodeReviewScopeFull || models.FullReviewRetirementReason(detail) == "")
 				}
 				if loadErr == nil && assessment.SessionID == lockedLatest.SessionID && assessment.ReviewScope == models.CodeReviewScopeEvidenceOnly {
 					currentAssessment = &assessment
@@ -120,13 +125,13 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 			}
 			var previousCompleted *models.CodeReviewSessionMetadata
 			if !codeReviewMetadataTerminal(lockedLatest.Status) {
-				previous, previousErr := lockedCodeReviews.GetLatestCompletedByPullRequest(lockCtx, job.OrgID, metadata.PullRequestID)
+				previous, previousErr := lockedCodeReviews.GetLatestPublishedReviewForStatus(lockCtx, job.OrgID, metadata.PullRequestID)
 				if previousErr == nil {
 					previousCompleted = &previous
-					if previous.GitHubReviewID != nil && strings.TrimSpace(stringPtrValue(previous.GitHubReviewURL)) != "" {
+					if previous.GitHubReviewID != nil && strings.TrimSpace(stringPtrValue(previous.GitHubReviewURL)) != "" && !isHistoricalCodeReviewPublication(previous) {
 						// Older publishers shortened this body or hid it entirely.
 						// Restore it before replacing the old issue-comment summary.
-						previousBody := codeReviewStatusCommentBody(previous, nil, codeReviewSessionURL(services.FrontendURL, previous.SessionID), "")
+						previousBody := codeReviewStatusCommentBody(previous, nil, codeReviewSessionURL(services.FrontendURL, previous.SessionID), "", false)
 						if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
 							InstallationID: repository.InstallationID,
 							Repository:     repositoryName,
@@ -148,9 +153,15 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 				detailURL = codeReviewAssessmentURL(services.FrontendURL, currentAssessment.ID)
 				reviewNowURL = ""
 			}
-			body := codeReviewStatusCommentBody(lockedLatest, previousCompleted, detailURL, reviewNowURL)
+			if lockedLatest.Status == models.CodeReviewSessionStatusStale && lockedLatest.SupersededBySessionID == nil && !queuedReplacement {
+				queuedReplacement, err = lockedCodeReviews.HasQueuedReplacement(lockCtx, job.OrgID, lockedLatest.PullRequestID, lockedLatest.SessionID)
+				if err != nil {
+					return fmt.Errorf("load queued replacement for review status: %w", err)
+				}
+			}
+			body := codeReviewStatusCommentBody(lockedLatest, previousCompleted, detailURL, reviewNowURL, queuedReplacement)
 			status = lockedLatest.Status
-			if codeReviewMetadataTerminal(lockedLatest.Status) && lockedLatest.GitHubReviewID != nil {
+			if codeReviewMetadataTerminal(lockedLatest.Status) && lockedLatest.GitHubReviewID != nil && !isHistoricalCodeReviewPublication(lockedLatest) {
 				reviewID = *lockedLatest.GitHubReviewID
 				if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
 					InstallationID:        repository.InstallationID,
@@ -205,7 +216,7 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 	}
 }
 
-func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, previousCompleted *models.CodeReviewSessionMetadata, sessionURL, reviewNowURL string) string {
+func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, previousCompleted *models.CodeReviewSessionMetadata, sessionURL, reviewNowURL string, queuedReplacement bool) string {
 	var paragraphs []string
 	footer := models.CodeReviewCommentFooter{
 		DetailURL:   sessionURL,
@@ -213,6 +224,13 @@ func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, prev
 	}
 	switch metadata.Status {
 	case models.CodeReviewSessionStatusCompleted:
+		if isHistoricalCodeReviewPublication(metadata) {
+			paragraphs = append(paragraphs, models.CodeReviewHistoricalPublicationMessage)
+			if reviewURL := strings.TrimSpace(stringPtrValue(metadata.GitHubReviewURL)); reviewURL != "" {
+				paragraphs = append(paragraphs, fmt.Sprintf("[View GitHub review](%s)", reviewURL))
+			}
+			break
+		}
 		body, savedFooter := models.SplitCodeReviewCommentFooter(stringPtrValue(metadata.FinalReviewBody), sessionURL)
 		if body != "" {
 			paragraphs = append(paragraphs, body)
@@ -235,7 +253,24 @@ func codeReviewStatusCommentBody(metadata models.CodeReviewSessionMetadata, prev
 		}
 		footer.ReviewNowURL = reviewNowURL
 	case models.CodeReviewSessionStatusStale:
-		paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the pull request code changed before publication. A fresh assessment of the latest commit is queued automatically and can still approve the PR.")
+		reason := stringPtrValue(metadata.FailureReason)
+		switch {
+		case reason == fullAssessmentPolicyDisabledReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because reviews were disabled for this repository before publication.")
+		case reason == legacyApprovalWithdrawnReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer withdrew its approval summary after rechecking the pull request and restored the previous GitHub review summary.")
+		case reason == fullAssessmentIneligibleReason:
+			paragraphs = append(paragraphs, "143 Code Reviewer stopped this review because it was no longer eligible for publication.")
+		case reason == "repository review policy changed before publication":
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the repository review policy changed before publication.")
+		case strings.HasPrefix(reason, "PR head changed "):
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment because the pull request code changed before publication.")
+		default:
+			paragraphs = append(paragraphs, "143 Code Reviewer superseded this assessment before publication.")
+		}
+		if metadata.SupersededBySessionID != nil || queuedReplacement {
+			paragraphs = append(paragraphs, "A replacement review was queued.")
+		}
 	case models.CodeReviewSessionStatusCancelled:
 		paragraphs = append(paragraphs, "This 143 code review was cancelled.")
 		if message := strings.TrimSpace(stringPtrValue(metadata.StatusMessage)); message != "" {
@@ -454,4 +489,9 @@ func enqueueCodeReviewStatusCommentSync(ctx context.Context, stores *Stores, ser
 			Str("stage", stage).
 			Msg("failed to enqueue best-effort code review status comment sync")
 	}
+}
+
+func isHistoricalCodeReviewPublication(metadata models.CodeReviewSessionMetadata) bool {
+	return metadata.Status == models.CodeReviewSessionStatusCompleted && metadata.Decision == nil &&
+		stringPtrValue(metadata.StatusMessage) == models.CodeReviewHistoricalPublicationMessage
 }

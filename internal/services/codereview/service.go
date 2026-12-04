@@ -19,8 +19,8 @@ import (
 )
 
 type PolicyStore interface {
-	ResolvePolicy(ctx context.Context, orgID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
-	SavePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID) (models.CodeReviewPolicyRecord, error)
+	ResolveRepositoryReviewPolicy(ctx context.Context, orgID, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
+	EnsureRepositoryReviewPolicy(ctx context.Context, orgID, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error)
 }
 
 type MetadataStore interface {
@@ -255,6 +255,7 @@ type SyncReviewStatusCommentJobPayload struct {
 }
 
 type reviewStartOptions struct {
+	admissionPolicy         *models.CodeReviewResolvedPolicy
 	automaticRecovery       bool
 	triggerSource           models.CodeReviewTriggerSource
 	forceReassessment       bool
@@ -330,6 +331,17 @@ func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, curre
 	}
 	if err := validateRetrySource(failed); err != nil {
 		return RetryReviewResult{}, err
+	}
+	if reviews, ok := s.metadata.(legacyRollingApprovalReader); ok {
+		held, err := reviews.HasUnresolvedLegacyRollingApproval(ctx, input.OrgID, failed.PullRequestID, nil, nil)
+		if err != nil {
+			return RetryReviewResult{}, fmt.Errorf("check previous legacy approval before retry: %w", err)
+		}
+		if held {
+			return RetryReviewResult{}, &RetryReviewConflictError{
+				Code: RetryReviewConflictNewerAttempt, Message: "A previous review publication still needs to be verified before retrying.",
+			}
+		}
 	}
 	approved, err := s.metadata.HasApprovedByPullRequest(ctx, input.OrgID, failed.PullRequestID)
 	if err != nil {
@@ -435,6 +447,11 @@ func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, curre
 	if started.IgnoredReason == "policy_disabled" {
 		return RetryReviewResult{}, &RetryReviewConflictError{
 			Code: RetryReviewConflictPolicyOff, Message: "Code review is disabled by the current policy.",
+		}
+	}
+	if started.IgnoredReason == "publication_pending" {
+		return RetryReviewResult{}, &RetryReviewConflictError{
+			Code: RetryReviewConflictNewerAttempt, Message: "A previous review publication still needs to be verified before retrying.",
 		}
 	}
 	if started.Deferred && started.SessionID == uuid.Nil {
@@ -1003,6 +1020,10 @@ func codeReviewRevisionRequestContext(raw json.RawMessage) *ReviewRequestContext
 	return normalizeReviewRequestContext(values.RequestContext)
 }
 
+type legacyRollingApprovalReader interface {
+	HasUnresolvedLegacyRollingApproval(context.Context, uuid.UUID, uuid.UUID, *uuid.UUID, *uuid.UUID) (bool, error)
+}
+
 func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, opts reviewStartOptions) (ReviewRequestedResult, error) {
 	source := opts.triggerSource
 	explicitOutputRoot := ""
@@ -1029,20 +1050,29 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 		}
 	}
 
-	resolved, err := s.policies.ResolvePolicy(ctx, input.OrgID)
-	if err != nil {
-		return ReviewRequestedResult{}, fmt.Errorf("resolve code review policy: %w", err)
+	resolved := opts.admissionPolicy
+	if resolved == nil {
+		current, err := s.policies.EnsureRepositoryReviewPolicy(ctx, input.OrgID, input.RepositoryID)
+		if err != nil {
+			return ReviewRequestedResult{}, fmt.Errorf("resolve repository code review policy for admission: %w", err)
+		}
+		resolved = &current
 	}
 	policy := resolved.Policy
 	if policy == nil {
-		record, err := s.policies.SavePolicy(ctx, input.OrgID, resolved.Config, nil)
-		if err != nil {
-			return ReviewRequestedResult{}, fmt.Errorf("materialize default code review policy: %w", err)
-		}
-		policy = &record
+		return ReviewRequestedResult{}, errors.New("code review admission requires a persisted policy")
 	}
 	if !resolved.Config.Enabled {
 		return ReviewRequestedResult{IgnoredReason: "policy_disabled", TriggerSource: source}, nil
+	}
+	if reviews, ok := s.metadata.(legacyRollingApprovalReader); ok {
+		held, err := reviews.HasUnresolvedLegacyRollingApproval(ctx, input.OrgID, input.PullRequestID, nil, nil)
+		if err != nil {
+			return ReviewRequestedResult{}, fmt.Errorf("check previous legacy approval publication: %w", err)
+		}
+		if held {
+			return ReviewRequestedResult{Deferred: true, IgnoredReason: "publication_pending", TriggerSource: source}, nil
+		}
 	}
 	if outputKey == "" {
 		outputKey = StableOutputKey(input.PullRequestID, input.HeadSHA, policy.ID, policy.Version)
@@ -1160,7 +1190,7 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 		"request_context":          requestContext,
 		"triggering_dispute_id":    opts.triggeringDisputeID,
 	}
-	if opts.changeReason == captureIdentityChangeReason {
+	if opts.changeReason == captureIdentityChangeReason || opts.changeReason == assessmentFullFallbackReason {
 		revisionValues["capture_identity_automatic"] = opts.automaticRecovery
 	}
 	revisionContext, err := json.Marshal(revisionValues)

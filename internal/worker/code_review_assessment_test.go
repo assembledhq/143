@@ -13,6 +13,7 @@ import (
 
 type assessmentFreshnessCapture struct {
 	result   codereviewsvc.AssessmentInputCaptureResult
+	err      error
 	request  codereviewsvc.AssessmentInputCaptureRequest
 	requests []codereviewsvc.AssessmentInputCaptureRequest
 }
@@ -20,7 +21,7 @@ type assessmentFreshnessCapture struct {
 func (f *assessmentFreshnessCapture) CaptureAssessmentInputs(_ context.Context, request codereviewsvc.AssessmentInputCaptureRequest) (codereviewsvc.AssessmentInputCaptureResult, error) {
 	f.request = request
 	f.requests = append(f.requests, request)
-	return f.result, nil
+	return f.result, f.err
 }
 
 type assessmentVisualCheckpoint struct {
@@ -209,11 +210,13 @@ func TestVerifyFullAssessmentFreshness(t *testing.T) {
 	assessment := models.CodeReviewAssessment{ID: assessmentID, PolicyID: policyID, InputDigest: "all", InputManifest: manifestJSON, HeadSHA: "head", BaseSHA: "base", BaseRef: "main"}
 	valid := codereviewsvc.AssessmentInputCaptureResult{Manifest: manifest, Policy: models.CodeReviewPolicyRecord{ID: policyID}}
 	tests := []struct {
-		name   string
-		change func(*codereviewsvc.AssessmentInputCaptureResult)
-		want   error
+		name       string
+		change     func(*codereviewsvc.AssessmentInputCaptureResult)
+		captureErr error
+		want       error
 	}{
 		{name: "same captured input"},
+		{name: "repository policy disabled before publication", captureErr: codereviewsvc.ErrReviewIneligible, want: errFullAssessmentInputsChanged},
 		{name: "CI completion preserves full panel", change: func(r *codereviewsvc.AssessmentInputCaptureResult) {
 			r.Manifest.InputDigest = "new"
 			r.Manifest.GateDigest = "new"
@@ -237,7 +240,7 @@ func TestVerifyFullAssessmentFreshness(t *testing.T) {
 			if tt.change != nil {
 				tt.change(&result)
 			}
-			capture := &assessmentFreshnessCapture{result: result}
+			capture := &assessmentFreshnessCapture{result: result, err: tt.captureErr}
 			err := verifyFullAssessmentFreshness(context.Background(), &Services{CodeReviewInputCapture: capture}, job, assessment)
 			if tt.want != nil {
 				require.ErrorIs(t, err, tt.want, "changed source input should block publication")

@@ -4,7 +4,7 @@
 
 ## Implementation status
 
-Migration 399 adds repository policy storage and verified historical approval evidence. The model supports typed override composition, and downgrade checks protect the newly stored history. The versioned writers, runtime policy readers, API and dashboard described below are pending.
+The schema, versioned store, and review workers support repository policies and verified GitHub approvals. The repository management API and dashboard follow in the rollout.
 
 Deploy schema 399 and compatible API and worker binaries before enabling repository writes. Record the compatible release as the minimum rollback target. The [rollback procedure](../self-hosting/inactive-lifecycle-rollback.md) describes the schema and binary constraints.
 

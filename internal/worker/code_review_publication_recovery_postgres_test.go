@@ -24,12 +24,13 @@ import (
 )
 
 type inlineRecoveryPublisher struct {
-	files        []codereviewsvc.PullRequestFile
-	fileErr      error
-	submitErr    error
-	cancelSubmit context.CancelFunc
-	fileRequests []codereviewsvc.PullRequestFilesRequest
-	requests     []codereviewsvc.SubmitReviewRequest
+	files           []codereviewsvc.PullRequestFile
+	fileErr         error
+	submitErr       error
+	cancelSubmit    context.CancelFunc
+	fileRequests    []codereviewsvc.PullRequestFilesRequest
+	requests        []codereviewsvc.SubmitReviewRequest
+	reconciliations []codereviewsvc.SubmitReviewRequest
 }
 
 func (p *inlineRecoveryPublisher) ListPullRequestFiles(_ context.Context, request codereviewsvc.PullRequestFilesRequest) ([]codereviewsvc.PullRequestFile, error) {
@@ -52,6 +53,11 @@ func (p *inlineRecoveryPublisher) SubmitReview(_ context.Context, request codere
 	return codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", Body: request.Body, Comments: comments}, nil
 }
 
+func (p *inlineRecoveryPublisher) ReconcileAssessmentPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	p.reconciliations = append(p.reconciliations, request)
+	return codereviewsvc.SubmitReviewResult{}, false, nil
+}
+
 func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TEST_DATABASE_URL") == "" {
@@ -64,7 +70,12 @@ func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing
 		submitErr        error
 		retired          bool
 		cancelOnReject   bool
+		disabled         bool
+		preCapture       bool
 	}{
+		{name: "disabled after admission before assessment", disabled: true, preCapture: true, publicationState: models.CodeReviewPublicationNotStarted},
+		{name: "disabled before send drops reserved full review", disabled: true, publicationState: models.CodeReviewPublicationReserved},
+		{name: "disabled after an ambiguous send retains reconciliation", disabled: true, publicationState: models.CodeReviewPublicationUncertain},
 		{name: "retry before publication reservation", publicationState: models.CodeReviewPublicationNotStarted},
 		{name: "retry after publication reservation", publicationState: models.CodeReviewPublicationReserved},
 		{name: "retry after uncertain publication", publicationState: models.CodeReviewPublicationUncertain},
@@ -128,6 +139,56 @@ func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing
 			defer cancelHandler()
 			if tt.cancelOnReject {
 				publisher.cancelSubmit = cancelHandler
+			}
+			if tt.disabled {
+				capture.captureErr = codereviewsvc.ErrAssessmentPolicyDisabled
+				_, err := pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='running' WHERE org_id=$1 AND id=$2`, org, metadata)
+				require.NoError(t, err, "prepare active full review for policy disablement")
+				if tt.preCapture {
+					_, err = pool.Exec(ctx, `UPDATE code_review_pr_state SET active_assessment_id=NULL WHERE org_id=$1`, org)
+					require.NoError(t, err, "replace staged scheduler fixture with a pre-capture controller")
+					_, err = pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, org, assessment)
+					require.NoError(t, err, "exercise ineligibility before assessment creation")
+				}
+				_, err = pool.Exec(ctx, `INSERT INTO code_review_requests(org_id,repository_id,pull_request_id,source_kind,source_identity,mode,input_hash,target_generation,session_id,status)
+					VALUES($1,$2,$3,'fixture','disabled','review_now','input',1,$4,'joined')`, org, repo, pr, session)
+				require.NoError(t, err, "seed a join bound to the review session")
+				services.CodeReviewAssessmentsEnabled = true
+				payload, err := json.Marshal(job)
+				require.NoError(t, err, "encode full review controller job")
+				handler := newRunCodeReviewHandler(stores, services, zerolog.Nop())
+				err = handler(handlerCtx, "run_code_review", payload)
+				require.Empty(t, publisher.requests, "disablement must suppress every new GitHub send")
+				if tt.publicationState == models.CodeReviewPublicationUncertain {
+					require.ErrorContains(t, err, "pending reconciliation", "an uncertain send without a receipt must remain pending")
+					require.Len(t, publisher.reconciliations, 1, "only read-only reconciliation may run after disablement")
+					uncertain, err := stores.CodeReviewAssessments.GetByID(ctx, org, assessment)
+					require.NoError(t, err, "read pending publication")
+					require.Equal(t, models.CodeReviewPublicationUncertain, uncertain.PublicationState, "uncertain publication must retain its fence")
+					return
+				}
+				require.NoError(t, err, "confirmed unsent full review must settle without replacement")
+				require.NoError(t, handler(handlerCtx, "run_code_review", payload), "a controller replay must keep the terminal settlement")
+				require.Empty(t, publisher.reconciliations, "known-unsent work should not need marker reconciliation")
+				if !tt.preCapture {
+					superseded, err := stores.CodeReviewAssessments.GetByID(ctx, org, assessment)
+					require.NoError(t, err, "read retired assessment")
+					require.Equal(t, models.CodeReviewAssessmentSuperseded, superseded.Status, "unsent assessment must be durably superseded")
+					require.Equal(t, fullAssessmentPolicyDisabledDetail, stringPtrValue(superseded.FailureDetail), "durable reason must explain disablement and prohibit fallback on replay")
+				}
+				retiredMetadata, err := stores.CodeReviews.GetBySessionID(ctx, org, session)
+				require.NoError(t, err, "read retired session metadata")
+				require.Equal(t, models.CodeReviewSessionStatusStale, retiredMetadata.Status, "disabled session must leave the active queue")
+				require.Equal(t, fullAssessmentPolicyDisabledReason, stringPtrValue(retiredMetadata.FailureReason), "controller replay must preserve the policy-disabled reason")
+				schedule, err := db.NewCodeReviewScheduleStore(pool).Get(ctx, org, pr)
+				require.NoError(t, err, "read settled scheduler")
+				require.Nil(t, schedule.ActiveSessionID, "scheduler must release the obsolete session")
+				require.Nil(t, schedule.ActiveAssessmentID, "scheduler must release the obsolete assessment")
+				var requestStatus string
+				err = pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND session_id=$2`, org, session).Scan(&requestStatus)
+				require.NoError(t, err, "read retired session join")
+				require.Equal(t, "failed", requestStatus, "pre-capture join must reach a durable terminal state")
+				return
 			}
 			if tt.retired {
 				_, err = pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='running' WHERE org_id=$1 AND id=$2`, org, metadata)
@@ -321,4 +382,77 @@ func fullRecoveryPostgresPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 func fullRecoveryPostgresPoolWithMaxConns(t *testing.T, ctx context.Context, maxConns int32) *pgxpool.Pool {
 	t.Helper()
 	return testpostgres.NewPool(t, ctx, "../../migrations", maxConns)
+}
+
+func TestVerifiedReviewReceiptPersistsBeforeInlineLinkRetryPostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		retryID  int64
+		retryErr error
+		wantLink *int64
+	}{
+		{name: "links comments if the bounded retry succeeds", retryID: 77, wantLink: new(int64(123))},
+		{name: "preserves receipt if GitHub still throttles inline lookup", retryErr: errors.New("rate limit")},
+		{name: "rejects metadata from a different receipt", retryID: 78},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			pool := fullRecoveryPostgresPoolWithMaxConns(t, ctx, 4)
+			f := seedStrandedReview(t, pool, "idle")
+			finding := models.CodeReviewFinding{
+				OrgID: f.job.OrgID, SessionID: f.job.SessionID, Path: new("file.go"), StartLine: new(351),
+				Severity: models.CodeReviewFindingSeverityHigh, Confidence: models.CodeReviewFindingConfidenceHigh,
+				DedupeKey: "finding", Summary: "Selected finding", Body: "Original inline finding", SelectedForInline: true,
+			}
+			require.NoError(t, f.stores.CodeReviews.CreateFinding(ctx, &finding), "seed a selected original inline finding")
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "load the unpublished review")
+			require.Nil(t, metadata.GitHubReviewID, "start without a previously saved provider receipt")
+
+			var sentReq codereviewsvc.SubmitReviewRequest
+			provider := &verifiedInlineLinkPublisher{
+				lookup: func(lookupCtx context.Context, lookup codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+					persisted, err := f.stores.CodeReviews.GetBySessionID(lookupCtx, f.job.OrgID, f.job.SessionID)
+					require.NoError(t, err, "observe committed review metadata before inline retry")
+					require.Equal(t, new(int64(77)), persisted.GitHubReviewID, "commit the verified receipt before retrying inline metadata")
+					expected := sentReq
+					expected.ExpectedReviewID = 77
+					require.Equal(t, expected, lookup, "retry the same immutable review and target only its saved provider ID")
+					result := codereviewsvc.SubmitReviewResult{ID: tt.retryID, FormalApprovalID: new(int64(77))}
+					result.Comments = []codereviewsvc.SubmitReviewPostedComment{{ID: 123, Path: "file.go", Line: 351, DedupeKey: finding.DedupeKey}}
+					return result, tt.retryErr == nil, tt.retryErr
+				},
+			}
+			files := []codereviewsvc.PullRequestFile{{Filename: "file.go", Patch: "@@ -351 +351 @@\n-old\n+new", Additions: 1, Deletions: 1}}
+			review, sent, err := submitCodeReviewToGitHubWithOptions(f.ctx(), f.stores, &Services{CodeReviews: provider}, f.job, metadata,
+				models.CodeReviewDecisionApproved, "Published review", files,
+				func(_ context.Context, _ db.DBTX, req codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+					sentReq = req
+					require.Len(t, req.Comments, 1, "the original receipt recovery had an inline finding")
+					return codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", FormalApprovalID: new(int64(77)), InlineCommentsPending: true}, true, nil
+				}, true)
+			require.NoError(t, err, "inline metadata failures do not invalidate the publication")
+			require.False(t, sent, "recovery must not submit a new review")
+			require.Equal(t, new(int64(77)), review.FormalApprovalID, "preserve the confirmed formal approval")
+			require.Equal(t, 1, provider.lookups, "perform exactly one read-only retry")
+			require.Empty(t, provider.requests, "no provider SubmitReview call should occur")
+			findings, err := f.stores.CodeReviews.ListFindings(ctx, f.job.OrgID, f.job.SessionID, true)
+			require.NoError(t, err, "read the stored inline link")
+			require.Equal(t, tt.wantLink, findings[0].GitHubCommentID, "record only links from the same verified review identity")
+		})
+	}
+}
+
+type verifiedInlineLinkPublisher struct {
+	inlineRecoveryPublisher
+	lookup  func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	lookups int
+}
+
+func (p *verifiedInlineLinkPublisher) ReconcileAssessmentPublication(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	p.lookups++
+	return p.lookup(ctx, request)
 }

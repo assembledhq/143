@@ -221,8 +221,8 @@ func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
 		WHERE org_id=$1 AND id=$2`, fixture.org, review)
 	require.NoError(t, err, "retain a verified GitHub approval with an unknown local verdict and no repository overrides")
 
-	require.ErrorContains(t, verifyRuntimeRevertBeforeUp(ctx, migration, conn.Config().ConnString()), "verified historical GitHub approvals",
-		"the schema-only runtime must refuse retained approval evidence at clean schema 399")
+	require.NoError(t, verifyRuntimeRevertBeforeUp(ctx, migration, conn.Config().ConnString()),
+		"the scheduling runtime honors retained approval evidence at clean schema 399")
 	require.NoError(t, migration.Force(393), "simulate an earlier ledger on the expanded schema")
 	require.ErrorContains(t, verifyInactiveBinaryRollback(ctx, conn.Config().ConnString(), 393), "verified historical GitHub approvals",
 		"a binary that ignores verified approval evidence must be refused")

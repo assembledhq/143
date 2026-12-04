@@ -222,7 +222,7 @@ After an outage that failed many reviews (for example, a network or capacity out
 | `execute` | `false` (default) is a dry run that writes nothing. |
 | `cursor` | The previous response's `next_cursor`. |
 
-Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, or `pull_request_closed`. `head_changed` and `pull_request_closed` are predicted from 143's pull request mirror, so an execute page still attempts those rows and lets the retry refresh from GitHub and decide. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
+Each item reports the PR, session, failure code and reason, and an `outcome`. A dry run reports `eligible` or `skipped`, with a `skip_reason` such as `newer_attempt`, `head_changed`, `pull_request_closed`, or `policy_disabled`. `head_changed` and `pull_request_closed` are predicted from 143's pull request mirror, so an execute page still attempts those rows and lets the retry refresh from GitHub and decide. The preview uses the current effective repository policy. Execution rechecks that policy and reports a `policy_disabled` conflict if review is disabled at retry time. An execute page reports `started`, `conflict` (with `conflict_code`), `error`, or `not_attempted`.
 
 Each call handles one page. Retries run one at a time. The page stops starting new ones after about 8 seconds and cancels unfinished work at 12 seconds, so the response comes back within the API's write timeout. A cancelled row stays on the next page. A page also stops on `capacity_unavailable` or a GitHub rate limit, then reports `stop_reason` (and `Retry-After` when GitHub sent one). Repeat with `next_cursor` until `done` is `true`. Re-running from the start is safe, because retried attempts are reported as `superseded`.
 
@@ -277,6 +277,14 @@ the original publication marker, commit, and approval evidence read-only before
 settling local state. It never resends an uncertain publication just because an
 ID exists. If the receipt cannot be verified, the publication fence remains and
 bounded automatic recovery stops for operator investigation.
+
+For a legacy rolling approval, an exhausted controller retains the original
+GitHub marker and blocks replacement reviews while the outcome is unresolved.
+Verify the original rolling review and formal approval receipt on the assessed
+commit before arranging recovery of the original controller. Recovery uses the
+same output key and may record a confirmed receipt or restore the verified
+previous summary when there is affirmative proof the formal POST never started.
+Keep the original job payload and receipt identity throughout recovery.
 
 Older reviews may own the scheduler through a session pointer without an
 assessment pointer. Recovery releases only the matching full-review reservation

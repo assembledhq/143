@@ -79,6 +79,18 @@ func (s *CodeReviewScheduleStore) GetLatestFullBaseline(ctx context.Context, org
 	return pgx.CollectOneRow(rows, pgx.RowToStructByName[models.CodeReviewAssessment])
 }
 
+// HasAcceptedReviewRetry reports explicit authorization bound to the retry's
+// replacement session, even when its inherited trigger was automatic.
+func (s *CodeReviewScheduleStore) HasAcceptedReviewRetry(ctx context.Context, orgID, repoID, prID, sessionID uuid.UUID) (bool, error) {
+	var accepted bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM code_review_requests
+			WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3 AND session_id=$4
+			  AND source_kind='retry' AND status='satisfied' AND retry_of_session_id IS NOT NULL)
+	`, orgID, repoID, prID, sessionID).Scan(&accepted)
+	return accepted, err
+}
+
 func (s *CodeReviewScheduleStore) GetAssessmentByID(ctx context.Context, orgID, assessmentID uuid.UUID) (models.CodeReviewAssessment, error) {
 	rows, err := s.db.Query(ctx, `SELECT * FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, orgID, assessmentID)
 	if err != nil {
@@ -87,10 +99,29 @@ func (s *CodeReviewScheduleStore) GetAssessmentByID(ctx context.Context, orgID, 
 	return pgx.CollectOneRow(rows, pgx.RowToStructByName[models.CodeReviewAssessment])
 }
 
+// HasQueuedReplacement checks for admitted work belonging to this exact source
+// session during the interval before the replacement has a session ID.
+func (s *CodeReviewStore) HasQueuedReplacement(ctx context.Context, orgID, pullRequestID, sourceSessionID uuid.UUID) (bool, error) {
+	var queued bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_review_pr_state
+		WHERE org_id=$1 AND pull_request_id=$2 AND state IN ('waiting','running')
+		  AND (pending_input #>> '{input,prior_session_id}'=$3::text
+		       OR pending_input ->> 'replacement_status_source_id'=$3::text)
+	) OR EXISTS (
+		SELECT 1 FROM jobs
+		WHERE org_id=$1 AND queue='agent' AND job_type='start_code_review_reassessment'
+		  AND status IN ('pending','running')
+		  AND payload->>'pull_request_id'=$2::text AND payload->>'prior_session_id'=$3::text
+	)`, orgID, pullRequestID, sourceSessionID).Scan(&queued)
+	return queued, err
+}
+
 // MarkFallbackQueued records that the forced full request was durably admitted.
 // Repeated supervisors can safely call this after observing the same request.
 func (s *CodeReviewScheduleStore) MarkFallbackQueued(ctx context.Context, orgID, assessmentID uuid.UUID) error {
-	_, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=regexp_replace(failure_detail,'^full_review:','full_review_queued:') WHERE org_id=$1 AND id=$2 AND status IN ('failed','superseded') AND failure_detail LIKE 'full_review:%'`, orgID, assessmentID)
+	_, err := s.db.Exec(ctx, `UPDATE code_review_revision_assessments SET failure_detail=regexp_replace(failure_detail,'^full_review:','full_review_queued:') WHERE org_id=$1 AND id=$2 AND status IN ('failed','superseded') AND failure_detail LIKE 'full_review:%'
+		AND (review_scope<>'full' OR failure_detail<>ALL($3))`, orgID, assessmentID, fullReviewRetirementDetails)
 	if err != nil {
 		return err
 	}
@@ -255,14 +286,20 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
 	}
 	// Stop automatic reconciliation after a bounded window without releasing
 	// the reservation for an external send whose outcome is still unknown.
-	_, err = s.db.Exec(ctx, `UPDATE code_review_revision_assessments a SET failure_detail=$1
-	 FROM (SELECT org_id,id FROM code_review_revision_assessments
+	_, err = s.db.Exec(ctx, `UPDATE code_review_revision_assessments a SET failure_detail=
+	 CASE WHEN starts_with(expired.failure_detail, $4::text) THEN $5 ELSE $1 END
+	 FROM (SELECT org_id,id,failure_detail FROM code_review_revision_assessments
 	 WHERE status='publishing' AND publication_state='uncertain' AND result_origin IS NOT NULL
 	 AND created_at <= now()-make_interval(secs => $2)
 	 AND COALESCE(failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
+	 AND failure_detail IS DISTINCT FROM $3
+	 AND (NOT starts_with(COALESCE(failure_detail,''), $4::text) OR `+codeReviewFinalRepairDeadlineSQL("failure_detail", "$4")+` <= extract(epoch FROM clock_timestamp()))
 	 ORDER BY created_at,id LIMIT 100) expired
 	 WHERE a.org_id=expired.org_id AND a.id=expired.id
-	 AND a.status='publishing' AND a.publication_state='uncertain'`, CodeReviewPublicationOperatorRequired, CodeReviewPublicationReconciliationWindow.Seconds())
+	 AND a.status='publishing' AND a.publication_state='uncertain'
+	 AND a.failure_detail IS NOT DISTINCT FROM expired.failure_detail`, CodeReviewPublicationOperatorRequired,
+		CodeReviewPublicationReconciliationWindow.Seconds(), CodeReviewPublicationFormalApprovalNotAttempted,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix, CodeReviewPublicationFormalApprovalRepairExpired)
 	if err != nil {
 		return err
 	}
@@ -274,10 +311,11 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  FROM code_review_revision_assessments a
  WHERE ((a.review_scope='evidence_only' AND a.status IN ('reserved','running','publishing')) OR (a.status IN ('failed','superseded')
  AND a.publication_state NOT IN ('uncertain','confirmed') AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
- AND (a.failure_detail LIKE 'full_review:%' OR a.failure_detail LIKE 'evidence_recheck:%')))
+ AND (a.failure_detail LIKE 'full_review:%' OR a.failure_detail LIKE 'evidence_recheck:%'
+ OR (a.review_scope='full' AND a.failure_detail=ANY($1) AND a.failure_detail LIKE 'full_review_queued:%'))))
  AND COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.org_id=a.org_id AND j.queue='agent' AND j.dedupe_key='code_review_recheck:'||a.id::text AND j.status IN ('pending','running'))
- ORDER BY a.created_at,a.id LIMIT 100 ON CONFLICT DO NOTHING`)
+ ORDER BY a.created_at,a.id LIMIT 100 ON CONFLICT DO NOTHING`, fullReviewRetirementDetails)
 	if err != nil {
 		return err
 	}
@@ -297,7 +335,7 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  WHERE a.review_scope='full' AND a.status IN ('running','publishing')
  AND ((a.result_origin IS NOT NULL AND (
    COALESCE(a.failure_detail,'') NOT LIKE 'operator_reconciliation_required:%'
-   OR (a.publication_state='uncertain' AND COALESCE(a.failure_detail,'')<>$1
+   OR (a.publication_state='uncertain' AND COALESCE(a.failure_detail,'') NOT IN ($1,$4,$5)
     AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL))))
  OR (a.result_origin IS NULL AND a.status='running' AND a.publication_state='not_started'
    AND a.publication_receipt IS NULL AND a.github_review_id IS NULL
@@ -319,7 +357,10 @@ func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error 
  UPDATE code_review_revision_assessments a SET failure_detail=$1 FROM enqueued e
  WHERE a.org_id=e.org_id AND a.session_id::text=e.payload->>'session_id'
  AND a.publication_key=e.payload->>'review_output_key' AND a.publication_state='uncertain'
- AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL)`, CodeReviewPublicationLegacyReceiptAttempted)
+ AND a.failure_detail IS DISTINCT FROM $2 AND NOT starts_with(COALESCE(a.failure_detail,''), $3::text)
+ AND EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=a.org_id AND m.id=a.metadata_id AND m.session_id=a.session_id AND m.github_review_id IS NOT NULL)`,
+		CodeReviewPublicationLegacyReceiptAttempted, CodeReviewPublicationFormalApprovalNotAttempted,
+		CodeReviewPublicationFormalApprovalRepairPendingPrefix, CodeReviewPublicationFormalApprovalFinalRepair, CodeReviewPublicationFormalApprovalRepairExpired)
 	if err != nil {
 		return err
 	}
@@ -476,6 +517,9 @@ func HasActiveCodeReviewSession(ctx context.Context, tx pgx.Tx, orgID, prID, ses
 }
 
 func hasActiveCodeReview(ctx context.Context, tx pgx.Tx, orgID, prID uuid.UUID, sessionID *uuid.UUID, enqueueGrace time.Duration) (bool, error) {
+	if held, err := NewCodeReviewStore(tx).HasUnresolvedLegacyRollingApproval(ctx, orgID, prID, sessionID, nil); err != nil || held {
+		return held, err
+	}
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=$1 AND a.pull_request_id=$2 AND ($4::uuid IS NULL OR a.session_id=$4) AND a.status IN ('reserved','running','publishing')) OR EXISTS(SELECT 1 FROM code_review_session_metadata m WHERE m.org_id=$1 AND m.pull_request_id=$2 AND ($4::uuid IS NULL OR m.session_id=$4) AND (
  EXISTS(SELECT 1 FROM session_threads t WHERE t.org_id=m.org_id AND t.session_id=m.session_id AND t.status IN ('pending','running','awaiting_input')) OR
@@ -518,6 +562,7 @@ func RevokeScheduledCodeReviews(ctx context.Context, tx pgx.Tx, orgID, prID uuid
      retry_at=NULL,last_error_at=NULL,retryable_failure=false,completed_at=COALESCE(completed_at,now())
  WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.head_sha<>$3
    AND ($4::uuid IS NULL OR m.session_id=$4) AND m.status IN ('queued','running')
+   AND NOT (`+unresolvedLegacyRollingApprovalSQL+`)
    AND NOT EXISTS(SELECT 1 FROM code_review_revision_assessments a
      WHERE a.org_id=m.org_id AND a.session_id=m.session_id
        AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL))`, orgID, prID, keepHead, sessionID)
@@ -535,8 +580,8 @@ func RevokeScheduledCodeReviews(ctx context.Context, tx pgx.Tx, orgID, prID uuid
 	var protected bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_session_metadata m
  WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.session_id=$3 AND m.status IN ('queued','running')
- AND EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=m.org_id AND a.session_id=m.session_id
- AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL)))`, orgID, prID, sessionID).Scan(&protected)
+ AND ((`+unresolvedLegacyRollingApprovalSQL+`) OR EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=m.org_id AND a.session_id=m.session_id
+ AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL))))`, orgID, prID, sessionID).Scan(&protected)
 	if err != nil {
 		return err
 	}

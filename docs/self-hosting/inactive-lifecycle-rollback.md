@@ -152,6 +152,9 @@ a worker image that understands the retained history before rolling back workers
 on their own. Record a compatible worker rollback target before activating
 repository writes or verified historical approval recovery.
 
+The scheduling runtime can process retained approval evidence at clean schema
+399. Repository revisions also require the repository-aware management API.
+
 Deploy schema 399 and the repository-policy-aware API and workers before enabling
 `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
 must use the same policy locks so a new GitHub approval observes a committed edit.
@@ -175,6 +178,77 @@ revision exists (including a reset) or a worker has recovered a verified histori
 approval. Select a rollback release that can resolve repository policy, apply
 organization changes to customized repositories, authorize historical reads by
 scope and honor recovered approvals.
+
+#### Cut over legacy rolling review publishers
+
+This step applies to installations where the outgoing worker can publish legacy
+approvals by editing a previous GitHub review and then sending a separate formal
+approval. Deployments with no such traffic can use the normal worker rollout.
+The repository settings write flag only governs policy edits. A normal rolling
+deploy starts candidate workers before it retires old generations, and the
+retirement check cannot account for publication retries queued without an owner.
+
+Pause affected legacy review intake, including automatic review requests and
+manual retries. Let outgoing workers finish the publications they already own
+and assess due retries through normal recovery. Leave unrelated queues serving
+through workers outside this cutover.
+
+Before the final receipt check, fence new claims by every outgoing worker
+generation that can consume the affected jobs. Use `worker-deployctl mark-draining`
+on those exact generations and verify the
+[drain intent and claim state](code-review-recovery.md#contain-old-worker-generations-before-retrying-reviews).
+Wait for any in-flight affected publications to finish their attempt. If an
+outgoing binary cannot prove it honors the claim fence, stop that generation
+gracefully before the final check. If those workers share a general queue, plan
+the hold for that worker pool. Unaffected installations do not need this hold.
+Do not start candidate workers until the post-fence inventory and provider
+checks are complete.
+
+Run this read-only query for each affected organization after the outgoing claim
+fence is in place. Set `org_id` and `inspect_since` as psql variables, with
+the latter covering the incident or rollout preparation window.
+
+```sql
+SELECT j.id AS job_id, j.status AS job_status, j.run_at, j.lease_expires_at,
+       m.repository_id, m.pull_request_id, m.session_id, m.head_sha,
+       m.review_output_key, m.status AS review_status, m.github_review_id,
+       j.payload->>'existing_github_review_id' AS rolling_review_id
+FROM jobs AS j
+JOIN code_review_session_metadata AS m
+  ON m.org_id = j.org_id AND m.session_id::text = j.payload->>'session_id'
+WHERE j.org_id = :'org_id'::uuid
+  AND j.job_type = 'run_code_review'
+  AND j.payload->>'existing_github_review_id' IS NOT NULL
+  AND NOT (j.payload ? 'legacy_publication')
+  AND NOT EXISTS (
+    SELECT 1 FROM code_review_revision_assessments AS a
+    WHERE a.org_id = m.org_id AND a.session_id = m.session_id
+      AND a.review_scope = 'full'
+  )
+  AND m.status <> 'completed'
+  AND (j.status IN ('pending', 'running') OR j.updated_at >= :'inspect_since'::timestamptz)
+ORDER BY j.updated_at DESC, j.id;
+```
+
+A queued job can already have written a summary, and the lack of a lease or
+stored GitHub review ID does not prove it never wrote. For each candidate,
+verify the current PR head, the GitHub App and rolling review ID, the original
+output marker, and any separately tagged formal approval on that same head.
+Let supported recovery settle a confirmed receipt. If the approving summary
+is present and the formal receipt is missing, keep the affected cutover
+blocked while resolving the original attempt. Restore a verified previous
+summary only with affirmative evidence the formal POST never started. Keep
+ambiguous attempts read-only for operator investigation. A fresh approval
+requires current eligibility.
+
+After any additional outgoing-worker recovery, reapply the claim fence, wait
+for in-flight publications, and repeat the final inventory and provider check.
+Start candidate workers only after all affected candidate attempts have settled
+or been shown never to have modified GitHub, and no outgoing worker can still
+claim or publish them. Resume affected intake once the upgraded workers are
+healthy. Preserve the original jobs, markers, and receipts through cutover.
+
+#### Migration 399 lock contention
 
 Migration 399 retries its table locks together for up to 30 seconds in either
 direction. Between attempts it releases every partial lock so existing reviews

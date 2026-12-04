@@ -74,6 +74,7 @@ func TestService_HandleReviewRequested(t *testing.T) {
 				require.True(t, result.Processed, "matching reviewer request should be processed")
 				require.False(t, result.Reused, "new PR head should create a fresh review")
 				require.Equal(t, 1, policies.saveCalls, "missing DB policy should be materialized for FK-backed audit")
+				require.Equal(t, metadata.created.RepositoryID, policies.requestedRepositoryID, "admission must resolve settings for the reviewed repository")
 				require.Equal(t, 1, metadata.staleCalls, "older running heads should be marked stale")
 				require.Equal(t, 1, sessions.createCalls, "service should create a normal 143 session")
 				require.Equal(t, models.SessionOriginCodeReview, sessions.created.Origin, "session should use code_review origin")
@@ -1337,8 +1338,9 @@ func newReviewRequestedInput(mutator func(*ReviewRequestedInput)) ReviewRequeste
 }
 
 type policyStub struct {
-	resolved  models.CodeReviewResolvedPolicy
-	saveCalls int
+	resolved              models.CodeReviewResolvedPolicy
+	saveCalls             int
+	requestedRepositoryID uuid.UUID
 }
 
 func newPolicyStub() *policyStub {
@@ -1346,13 +1348,18 @@ func newPolicyStub() *policyStub {
 	return &policyStub{resolved: models.CodeReviewResolvedPolicy{Config: cfg, Source: "default"}}
 }
 
-func (s *policyStub) ResolvePolicy(_ context.Context, _ uuid.UUID) (models.CodeReviewResolvedPolicy, error) {
+func (s *policyStub) ResolveRepositoryReviewPolicy(_ context.Context, _, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error) {
+	s.requestedRepositoryID = repositoryID
 	return s.resolved, nil
 }
 
-func (s *policyStub) SavePolicy(_ context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, _ *uuid.UUID) (models.CodeReviewPolicyRecord, error) {
-	s.saveCalls++
-	return models.CodeReviewPolicyRecord{ID: uuid.New(), OrgID: orgID, Version: 1, Enabled: config.Enabled, ApprovalMode: config.ApprovalMode}, nil
+func (s *policyStub) EnsureRepositoryReviewPolicy(_ context.Context, orgID, repositoryID uuid.UUID) (models.CodeReviewResolvedPolicy, error) {
+	s.requestedRepositoryID = repositoryID
+	if s.resolved.Policy == nil {
+		s.saveCalls++
+		s.resolved.Policy = &models.CodeReviewPolicyRecord{ID: uuid.New(), OrgID: orgID, Version: 1, Enabled: s.resolved.Config.Enabled, ApprovalMode: s.resolved.Config.ApprovalMode}
+	}
+	return s.resolved, nil
 }
 
 type metadataStub struct {

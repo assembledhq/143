@@ -28,31 +28,32 @@ func HistoricalRollingReviewRequiresFormalApproval(body string) bool {
 // update and the separate formal-approval marker must be found before approval
 // is recorded as confirmed.
 func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, false, false)
+	return s.reconcilePublication(ctx, req, false, false, nil)
 }
 
 // ReconcileLegacyPublicationReceipt is read-only and can link an App-owned
 // dismissed review as historical publication. It never confirms that approval.
 func (s *GitHubSubmitter) ReconcileLegacyPublicationReceipt(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, false, true)
+	return s.reconcilePublication(ctx, req, false, true, nil)
 }
 
 // ReconcileLegacyPublication can restore the previous rolling summary if the
 // approval was only written into its body. Call with the PR publication lock
 // held after permission to publish the staged decision has been revoked.
 func (s *GitHubSubmitter) ReconcileLegacyPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, true, true)
+	return s.reconcilePublication(ctx, req, true, true, nil)
 }
 
 // RepairIncompleteApprovalPublication verifies the original receipt and,
 // when it can establish and own the partial rolling update, restores the exact
 // previous body. The caller owns the PR publication lock and must establish
-// that this repair is authorized. This path never sends an approval.
-func (s *GitHubSubmitter) RepairIncompleteApprovalPublication(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, bool, error) {
-	return s.reconcilePublication(ctx, req, true, false)
+// that this repair is authorized. A non-nil beforeWrite runs after receipt and
+// ownership verification, just before restoring the body. This never approves.
+func (s *GitHubSubmitter) RepairIncompleteApprovalPublication(ctx context.Context, req SubmitReviewRequest, beforeWrite func() error) (SubmitReviewResult, bool, error) {
+	return s.reconcilePublication(ctx, req, true, false, beforeWrite)
 }
 
-func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitReviewRequest, restoreSummary, allowDismissed bool) (SubmitReviewResult, bool, error) {
+func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitReviewRequest, restoreSummary, allowDismissed bool, beforeWrite func() error) (SubmitReviewResult, bool, error) {
 	if s == nil || s.tokens == nil || req.InstallationID <= 0 || req.PullNumber <= 0 || req.OutputKey == "" || req.HeadSHA == "" {
 		return SubmitReviewResult{}, false, errors.New("incomplete assessment publication identity")
 	}
@@ -133,7 +134,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 					return result, false, ErrHistoricalRollingApprovalUnverified
 				}
 				if restoreSummary {
-					result.SummaryRestored, err = s.restoreLegacyPublicationSummary(ctx, token, owner, repo, req)
+					result.SummaryRestored, err = s.restoreLegacyPublicationSummary(ctx, token, owner, repo, req, beforeWrite)
 				}
 				return result, false, err
 			}
@@ -181,13 +182,18 @@ func (s *GitHubSubmitter) attachExistingReviewComments(ctx context.Context, toke
 
 // Restore only a body that still carries this attempt's marker. Restoring the
 // previous marker makes an ambiguous successful PUT harmless on retry.
-func (s *GitHubSubmitter) restoreLegacyPublicationSummary(ctx context.Context, token, owner, repo string, req SubmitReviewRequest) (bool, error) {
+func (s *GitHubSubmitter) restoreLegacyPublicationSummary(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, beforeWrite func() error) (bool, error) {
 	current, err := s.readOwnedReview(ctx, token, owner, repo, req.InstallationID, req.PullNumber, req.ExistingReviewID)
 	if err != nil {
 		return false, err
 	}
 	if !hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.OutputKey)) {
 		return req.PreviousOutputKey != "" && hasCodeReviewOutputMarker(current.Body, codeReviewOutputMarker(req.PreviousOutputKey)), nil
+	}
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return false, err
+		}
 	}
 	_, err = s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, legacyPublicationSummaryRestoreBody(req))
 	return err == nil, err

@@ -62,6 +62,7 @@ func TestCodeReviewPreflightCaptureFallback(t *testing.T) {
 		{name: "disabled assessment keeps ordinary refresh", disabled: true, syncs: 1},
 		{name: "missing capture keeps ordinary refresh", missing: true, syncs: 1},
 		{name: "incomplete fingerprint keeps ordinary refresh", cause: codereviewsvc.ErrAssessmentReuseUnavailable, captures: 1, syncs: 1},
+		{name: "disabled repository skips provider lifecycle refresh", cause: codereviewsvc.ErrAssessmentPolicyDisabled, want: codereviewsvc.ErrReviewIneligible, captures: 1},
 		{name: "ineligible capture preserves lifecycle refresh", cause: codereviewsvc.ErrReviewIneligible, want: codereviewsvc.ErrReviewIneligible, captures: 1, syncs: 1},
 		{name: "ineligible lifecycle refresh failure propagates", cause: codereviewsvc.ErrReviewIneligible, syncCause: providerFailure, want: providerFailure, captures: 1, syncs: 1},
 		{name: "capture failure never repeats provider work", cause: providerFailure, want: providerFailure, captures: 1},

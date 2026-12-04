@@ -800,15 +800,31 @@ func (s *CodeReviewStore) GetLatestByPullRequest(ctx context.Context, orgID, pul
 }
 
 func (s *CodeReviewStore) GetLatestCompletedByPullRequest(ctx context.Context, orgID, pullRequestID uuid.UUID) (models.CodeReviewSessionMetadata, error) {
+	return s.getLatestCompletedByPullRequest(ctx, orgID, pullRequestID, false)
+}
+
+// GetLatestPublishedReviewForStatus also includes a verified historical
+// publication with a usable GitHub link, even when the local verdict is unknown.
+func (s *CodeReviewStore) GetLatestPublishedReviewForStatus(ctx context.Context, orgID, pullRequestID uuid.UUID) (models.CodeReviewSessionMetadata, error) {
+	return s.getLatestCompletedByPullRequest(ctx, orgID, pullRequestID, true)
+}
+
+func (s *CodeReviewStore) getLatestCompletedByPullRequest(ctx context.Context, orgID, pullRequestID uuid.UUID, includeHistorical bool) (models.CodeReviewSessionMetadata, error) {
+	args := pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID}
+	verdictFilter := "decision IS NOT NULL"
+	if includeHistorical {
+		verdictFilter = "(decision IS NOT NULL OR (status_message = @historical_message AND github_review_id > 0 AND NULLIF(btrim(github_review_url), '') IS NOT NULL))"
+		args["historical_message"] = models.CodeReviewHistoricalPublicationMessage
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT `+codeReviewMetadataColumns+`
 		FROM code_review_session_metadata
 		WHERE org_id = @org_id
 		  AND pull_request_id = @pull_request_id
 		  AND status = 'completed'
-		  AND decision IS NOT NULL
+		  AND `+verdictFilter+`
 		ORDER BY created_at DESC, id DESC
-		LIMIT 1`, pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID})
+		LIMIT 1`, args)
 	if err != nil {
 		return models.CodeReviewSessionMetadata{}, fmt.Errorf("query latest completed code review by pull request: %w", err)
 	}

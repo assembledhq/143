@@ -45,6 +45,10 @@ func pauseExpiredCodeReviewPublication(ctx context.Context, stores *Stores, asse
 	if time.Since(assessment.CreatedAt) < db.CodeReviewPublicationReconciliationWindow {
 		return false, nil
 	}
+	if hasAssessmentFormalApprovalNotAttempted(assessment) {
+		pending, err := stores.CodeReviewAssessments.PrepareFinalApprovalRepair(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
+		return !pending, err
+	}
 	return stores.CodeReviewAssessments.PauseExpiredPublication(ctx, assessment.OrgID, assessment.ID, assessment.Generation, assessment.InputDigest)
 }
 
@@ -62,7 +66,9 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	if err != nil {
 		return false, err
 	}
-	if a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing) {
+	retirementReason := fullAssessmentRetirementReason(nil, stringPtrValue(a.FailureDetail))
+	ineligible := a.Status == models.CodeReviewAssessmentSuperseded && retirementReason != ""
+	if !ineligible && (a.ResultOrigin == nil || (a.Status != models.CodeReviewAssessmentRunning && a.Status != models.CodeReviewAssessmentPublishing)) {
 		return false, nil
 	}
 	if a.RepositoryID != job.RepositoryID || a.PullRequestID != job.PullRequestID || a.PolicyID != job.PolicyID || a.HeadSHA != job.HeadSHA || a.PublicationKey != job.OutputKey {
@@ -74,6 +80,12 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	}
 	if metadata.ID != job.MetadataID || metadata.ID != a.MetadataID || metadata.RepositoryID != a.RepositoryID || metadata.PullRequestID != a.PullRequestID || metadata.PolicyID != a.PolicyID || metadata.HeadSHA != a.HeadSHA || metadata.ReviewOutputKey != a.PublicationKey {
 		return true, fmt.Errorf("staged metadata differs from original controller identity: %w", db.ErrCodeReviewAssessmentState)
+	}
+	if ineligible {
+		if err := retireIneligibleFullReview(ctx, stores, services, job, &a.ID, retirementReason); err != nil {
+			return true, err
+		}
+		return true, errCodeReviewPublicationSuperseded
 	}
 	// Terminal metadata's orphan repair normally runs after this early recovery
 	// exit. A confirmed, reusable outcome must run that existing guarded path
@@ -92,7 +104,8 @@ func recoverStagedFullAssessment(ctx context.Context, stores *Stores, services *
 	}
 	// A legacy receipt is a reason to look up the exact publication, not proof
 	// of success. The publication callback performs only that read-only lookup.
-	if metadata.GitHubReviewID == nil {
+	if metadata.GitHubReviewID == nil || hasAssessmentFormalApprovalNotAttempted(a) ||
+		stringPtrValue(a.FailureDetail) == db.CodeReviewPublicationFormalApprovalRepairExpired {
 		if paused, err := pauseExpiredCodeReviewPublication(ctx, stores, a); paused || err != nil {
 			if paused && err == nil {
 				return true, errCodeReviewPublicationPaused
