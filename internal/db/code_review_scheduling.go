@@ -79,6 +79,18 @@ func (s *CodeReviewScheduleStore) GetLatestFullBaseline(ctx context.Context, org
 	return pgx.CollectOneRow(rows, pgx.RowToStructByName[models.CodeReviewAssessment])
 }
 
+// HasAcceptedReviewRetry reports explicit authorization bound to the retry's
+// replacement session, even when its inherited trigger was automatic.
+func (s *CodeReviewScheduleStore) HasAcceptedReviewRetry(ctx context.Context, orgID, repoID, prID, sessionID uuid.UUID) (bool, error) {
+	var accepted bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM code_review_requests
+			WHERE org_id=$1 AND repository_id=$2 AND pull_request_id=$3 AND session_id=$4
+			  AND source_kind='retry' AND status='satisfied' AND retry_of_session_id IS NOT NULL)
+	`, orgID, repoID, prID, sessionID).Scan(&accepted)
+	return accepted, err
+}
+
 func (s *CodeReviewScheduleStore) GetAssessmentByID(ctx context.Context, orgID, assessmentID uuid.UUID) (models.CodeReviewAssessment, error) {
 	rows, err := s.db.Query(ctx, `SELECT * FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, orgID, assessmentID)
 	if err != nil {

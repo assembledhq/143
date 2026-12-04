@@ -625,7 +625,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		if err != nil {
 			return err
 		}
-		if requesterID != nil && !policy.Config.Enabled {
+		if requestID != uuid.Nil && requesterID != nil && !policy.Config.Enabled {
 			return ErrReviewIneligible
 		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)

@@ -28,8 +28,13 @@ func (p *partialAssessmentApprovalPublisher) ReconcileAssessmentPublication(ctx 
 	return codereviewsvc.SubmitReviewResult{ID: request.ExistingReviewID}, false, err
 }
 
-func (p *partialAssessmentApprovalPublisher) RepairIncompleteApprovalPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+func (p *partialAssessmentApprovalPublisher) RepairIncompleteApprovalPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest, beforeWrite func() error) (codereviewsvc.SubmitReviewResult, bool, error) {
 	p.repairs = append(p.repairs, request)
+	if p.repairErr == nil && !p.repairFound && p.repairResult.SummaryRestored && beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return codereviewsvc.SubmitReviewResult{}, false, err
+		}
+	}
 	return p.repairResult, p.repairFound, p.repairErr
 }
 
@@ -198,6 +203,14 @@ func TestFullAssessmentRepairsProvenIncompleteApprovalPostgres(t *testing.T) {
 				require.Equal(t, before.FailureDetail, afterLease.FailureDetail, "expired lease must preserve the original pending deadline")
 				_, err = pool.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()+interval '5 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
 				require.NoError(t, err, "let a live controller finish the final repair")
+				publisher.repairErr = errors.New("GitHub rolling summary read unavailable")
+				require.ErrorIs(t, invoke(), publisher.repairErr, "preserve the read failure after initial verification")
+				afterRead, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
+				require.NoError(t, err, "read final repair progress after GitHub read failure")
+				require.Equal(t, before.FailureDetail, afterRead.FailureDetail, "the last read failure must not spend the final write")
+				publisher.repairErr = nil
+				publisher.repairs = nil
+				publisher.reconciliations = nil
 			}
 			result, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, &before,
 				models.CodeReviewDecisionApproved, "Unconfirmed approval", []codereviewsvc.PullRequestFile{}, nil)
