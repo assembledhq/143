@@ -562,6 +562,7 @@ func RevokeScheduledCodeReviews(ctx context.Context, tx pgx.Tx, orgID, prID uuid
      retry_at=NULL,last_error_at=NULL,retryable_failure=false,completed_at=COALESCE(completed_at,now())
  WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.head_sha<>$3
    AND ($4::uuid IS NULL OR m.session_id=$4) AND m.status IN ('queued','running')
+   AND NOT (`+unresolvedLegacyRollingApprovalSQL+`)
    AND NOT EXISTS(SELECT 1 FROM code_review_revision_assessments a
      WHERE a.org_id=m.org_id AND a.session_id=m.session_id
        AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL))`, orgID, prID, keepHead, sessionID)
@@ -579,8 +580,8 @@ func RevokeScheduledCodeReviews(ctx context.Context, tx pgx.Tx, orgID, prID uuid
 	var protected bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_session_metadata m
  WHERE m.org_id=$1 AND m.pull_request_id=$2 AND m.session_id=$3 AND m.status IN ('queued','running')
- AND EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=m.org_id AND a.session_id=m.session_id
- AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL)))`, orgID, prID, sessionID).Scan(&protected)
+ AND ((`+unresolvedLegacyRollingApprovalSQL+`) OR EXISTS(SELECT 1 FROM code_review_revision_assessments a WHERE a.org_id=m.org_id AND a.session_id=m.session_id
+ AND (a.publication_state IN ('uncertain','confirmed') OR a.publication_receipt IS NOT NULL OR a.github_review_id IS NOT NULL))))`, orgID, prID, sessionID).Scan(&protected)
 	if err != nil {
 		return err
 	}
