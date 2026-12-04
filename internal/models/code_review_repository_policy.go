@@ -73,6 +73,13 @@ type codeReviewAgentChoice struct {
 	ReasoningEffort ReasoningEffort `json:"reasoning_effort"`
 }
 
+func (c codeReviewAgentChoice) effectiveReasoningEffort() ReasoningEffort {
+	if c.ReasoningEffort == "" {
+		return ReasoningEffortHigh
+	}
+	return c.ReasoningEffort
+}
+
 type repositoryPolicySetting struct {
 	get func(CodeReviewPolicyConfig) any
 	set func(*CodeReviewPolicyConfig, json.RawMessage) error
@@ -171,10 +178,7 @@ var repositoryPolicySettings = map[string]repositoryPolicySetting{
 			}
 			c.AgentRoster.Orchestrator = choice.AgentType
 			c.AgentRoster.OrchestratorModel = choice.Model
-			c.AgentRoster.ReasoningEffort = choice.ReasoningEffort
-			if c.AgentRoster.ReasoningEffort == "" {
-				c.AgentRoster.ReasoningEffort = ReasoningEffortHigh
-			}
+			c.AgentRoster.ReasoningEffort = choice.effectiveReasoningEffort()
 			return nil
 		},
 	),
@@ -250,7 +254,7 @@ func setRepositoryReviewerCandidates(c *CodeReviewPolicyConfig, choices []codeRe
 	roster.ReviewerReasoningEfforts = make([]ReasoningEffort, len(choices))
 	for i, choice := range choices {
 		roster.Reviewers[i] = choice.AgentType
-		roster.ReviewerReasoningEfforts[i] = choice.ReasoningEffort
+		roster.ReviewerReasoningEfforts[i] = choice.effectiveReasoningEffort()
 		if choice.Model != nil {
 			models = append(models, *choice.Model)
 		}

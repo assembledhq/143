@@ -245,3 +245,109 @@ func TestDismissedApprovalIsOnlyALegacyPublicationReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestRollingReceiptCompletesWhenSelectedFindingsAreResolved(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		pageOne   []string
+		pageTwo   []string
+		wantPages int
+		wantIDs   []int64
+	}{
+		{name: "preferred markers skip trailing pagination failures", pageOne: []string{"first", "second"}, wantPages: 1, wantIDs: []int64{1, 2}},
+		{name: "preferred markers on later pages supersede aliases", pageOne: []string{"output\nfirst", "prior\nsecond"}, pageTwo: []string{"first", "second"}, wantPages: 2, wantIDs: []int64{11, 12}},
+		{name: "unresolved findings use the most recent available alias", pageOne: []string{"first", "prior\nsecond"}, pageTwo: []string{"output\nsecond"}, wantPages: 2, wantIDs: []int64{1, 11}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			commentPage := func(keys []string, offset int64) []githubReviewCommentItem {
+				result := make([]githubReviewCommentItem, 0, len(keys))
+				for i, key := range keys {
+					app := githubAppIdentity{ID: 143}
+					if tt.name == "preferred markers on later pages supersede aliases" && offset == 0 {
+						app.ID = 0 // Ownership resolution for unused aliases would fail.
+					}
+					result = append(result, githubReviewCommentItem{
+						ID: offset + int64(i) + 1, Body: withCodeReviewFindingMarker("Finding", key),
+						User: githubReviewAuthor{Type: "Bot"}, App: app,
+					})
+				}
+				return result
+			}
+			commentPages := 0
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, r.Method, "receipt recovery is read-only")
+				var content any = []any{}
+				header := make(http.Header)
+				status := http.StatusOK
+				switch r.URL.Path {
+				case "/repos/example/repo/pulls/2/reviews":
+					content = []githubReviewListItem{{ID: 9, State: "COMMENTED", User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("Summary", "output")}}
+				case "/repos/example/repo/pulls/2/comments":
+					commentPages++
+					if r.URL.Query().Get("page") == "2" {
+						if tt.pageTwo == nil {
+							status = http.StatusTooManyRequests
+						} else {
+							content = commentPage(tt.pageTwo, 10)
+						}
+					} else {
+						content = commentPage(tt.pageOne, 0)
+						header.Set("Link", "<https://api.github.com/repos/example/repo/pulls/2/comments?page=2>; rel=\"next\"")
+					}
+				}
+				payload, err := json.Marshal(content)
+				require.NoError(t, err, "encode GitHub response")
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(string(payload))), Request: r}, nil
+			})}
+			submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+			receipt, found, err := submitter.ReconcileAssessmentPublication(t.Context(), SubmitReviewRequest{
+				InstallationID: 1, Repository: "example/repo", PullNumber: 2, ExistingReviewID: 9,
+				HeadSHA: "head", OutputKey: "output", PreviousOutputKey: "prior", Decision: SubmitReviewDecisionCommentOnly,
+				Comments: []SubmitReviewComment{
+					{Path: "one.go", Line: 1, Body: "First", DedupeKey: "first"},
+					{Path: "two.go", Line: 2, Body: "Second", DedupeKey: "second"},
+				},
+			})
+			require.NoError(t, err, "matching the selected findings should settle the rolling publication")
+			require.True(t, found, "the verified summary is a publication receipt")
+			require.Equal(t, tt.wantPages, commentPages, "only remaining preferred finding markers justify another page")
+			var ids []int64
+			for _, comment := range receipt.Comments {
+				ids = append(ids, comment.ID)
+			}
+			require.Equal(t, tt.wantIDs, ids, "each selected finding has exactly one receipt")
+		})
+	}
+}
+
+func TestRollingSubmitDoesNotRewriteDismissedApproval(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, r.Method, "a previously published but dismissed approval cannot cause another provider write")
+		var content any
+		switch r.URL.Path {
+		case "/repos/example/repo/pulls/2/reviews/9":
+			content = githubReviewListItem{ID: 9, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: withCodeReviewOutputMarker("Original summary", "output")}
+		case "/repos/example/repo/pulls/2/reviews":
+			content = []githubReviewListItem{{
+				ID: 10, State: "DISMISSED", CommitID: "head", User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143},
+				Body: withCodeReviewOutputMarker("", "output:formal-approval"),
+			}}
+		default:
+			content = []any{}
+		}
+		payload, err := json.Marshal(content)
+		require.NoError(t, err, "encode GitHub response")
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(payload))), Request: r}, nil
+	})}
+	submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+	result, err := submitter.SubmitReview(t.Context(), SubmitReviewRequest{
+		InstallationID: 1, Repository: "example/repo", PullNumber: 2, ExistingReviewID: 9,
+		HeadSHA: "head", OutputKey: "output", Body: "Overwrite summary", Decision: SubmitReviewDecisionApproved,
+	})
+	require.ErrorContains(t, err, "existing formal approval was dismissed", "reject the active send and leave historical proof for recovery")
+	require.Nil(t, result.FormalApprovalID, "dismissal must not create an active approval receipt")
+}

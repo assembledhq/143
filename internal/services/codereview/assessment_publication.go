@@ -152,7 +152,7 @@ func (s *GitHubSubmitter) reconcilePublication(ctx context.Context, req SubmitRe
 			}
 		}
 		if req.ExistingReviewID != 0 {
-			comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, req.OutputKey, req.PreviousOutputKey, "")
+			comments, err := s.findReviewCommentsByMarker(ctx, token, owner, repo, req, "", req.OutputKey, req.PreviousOutputKey)
 			if err != nil {
 				return result, false, err
 			}
