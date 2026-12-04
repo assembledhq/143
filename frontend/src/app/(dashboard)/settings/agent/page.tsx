@@ -336,7 +336,13 @@ export default function AgentPage() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.codingCredentials.all });
       await queryClient.invalidateQueries({ queryKey: queryKeys.settings.all });
       closeAddModal();
-      if (defaultVisit !== null && isCurrentWorkspace(created.org_id, defaultVisit)) {
+      if (defaultVisit !== null) {
+        if (!isCurrentWorkspace(created.org_id, defaultVisit)) {
+          toast.warning("Credential added", {
+            description: "The workspace changed before it could be made the default. Open the credential in its original workspace and choose Set as default.",
+          });
+          return;
+        }
         const nextRows = moveRowToTop([created, ...rows], created.id);
         await reorderMutation.mutateAsync(nextRows);
       }

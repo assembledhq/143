@@ -93,6 +93,42 @@ describe("Agent settings page", () => {
     expect(model).toHaveTextContent("gpt-5.6-sol");
   });
 
+  it("explains how to finish Make default when the workspace changes during credential creation", async () => {
+    installHandlers();
+    const createdScopes: (string | null)[] = [];
+    const promotions: string[] = [];
+    const warning = vi.spyOn(notify, "warning");
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    server.use(
+      http.post("/api/v1/coding-credentials", async ({ request }) => {
+        createdScopes.push(request.headers.get("X-Active-Org-ID"));
+        await pending;
+        return HttpResponse.json({ id: "new-seat", org_id: "org-1", agent: "codex", priority: 2, status: "healthy" });
+      }),
+      http.patch("/api/v1/coding-credentials/reorder", () => { promotions.push("reorder"); return HttpResponse.json({}); }),
+      http.patch("/api/v1/settings", () => { promotions.push("settings"); return HttpResponse.json({}); }),
+    );
+    const user = userEvent.setup();
+    try {
+      renderWithProviders(<AgentPage />);
+      await user.click(screen.getByRole("button", { name: "Add auth" }));
+      const dialog = await screen.findByRole("dialog");
+      await user.click(within(dialog).getByRole("radio", { name: /API key/ }));
+      fireEvent.change(within(dialog).getByPlaceholderText("sk-..."), { target: { value: "synthetic-test-key" } });
+      await user.click(within(dialog).getByRole("combobox", { name: "Insertion point" }));
+      await user.click(screen.getByRole("option", { name: "Make default" }));
+      await user.click(within(dialog).getByRole("button", { name: "Save auth" }));
+      await waitFor(() => expect(createdScopes).toEqual(["org-1"]));
+      act(() => setActiveOrgId("org-2"));
+      release();
+      await waitFor(() => expect(warning).toHaveBeenCalledWith("Credential added", { description: expect.stringContaining("Set as default") }));
+      expect(promotions).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+
   it("reports and repairs an interrupted credential promotion in the original workspace", async () => {
     const partial = vi.spyOn(notify, "warning");
     installHandlers();

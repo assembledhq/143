@@ -119,6 +119,23 @@ describe("LLMPage", () => {
     await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledExactlyOnceWith({ settings: { llm_reasoning_effort: "high" } }));
   });
 
+  it("clears the saving indicator when the tab loses its workspace during a model save", async () => {
+    let finish!: () => void;
+    settingsUpdateMock.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    renderWithProviders(<LLMPage />);
+    const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+    await waitFor(() => expect(effort).toBeEnabled());
+    await userEvent.click(effort);
+    await userEvent.click(await screen.findByRole("option", { name: "High" }));
+    await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Saving…")).toBeVisible();
+    act(() => setActiveOrgId(null));
+    await act(async () => finish());
+    expect(effort).toBeDisabled();
+    expect(screen.queryByText("Saving…")).not.toBeInTheDocument();
+    expect(screen.queryByText("Saved")).not.toBeInTheDocument();
+  });
+
   it("recovers default model editing after the first settings read fails", async () => {
     settingsGetMock.mockRejectedValueOnce(new Error("Temporary network failure"));
     renderWithProviders(<LLMPage />);
