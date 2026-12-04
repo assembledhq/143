@@ -14,7 +14,7 @@ import (
 
 // ListRetryCandidates returns, per pull request, the latest failed attempt in
 // the filter window, oldest first. Rows are not pre-filtered by retry
-// eligibility: the caller derives a skip reason from the joined mirror facts so
+// eligibility: the caller derives a skip reason from the joined eligibility facts so
 // an operator can see why a failed review will not be retried. The newer
 // attempt and approval checks span all attempts, not just the window, matching
 // the retry service's latest-attempt and prior-approval guards.
@@ -52,41 +52,42 @@ func (s *CodeReviewStore) ListRetryCandidates(ctx context.Context, orgID uuid.UU
 			  AND (@trigger_source::text = '' OR trigger_source = @trigger_source::text)
 			ORDER BY pull_request_id, created_at DESC, id DESC
 		)
-		SELECT picked.*,
+		SELECT m.*,
 		       pr.github_repo,
 		       pr.github_pr_number,
 		       pr.status AS pull_request_status,
 		       health.head_sha AS current_head_sha,
+		       NOT `+codeReviewEffectivePolicyEnabledSQL+` AS policy_disabled,
 		       EXISTS (
 		           SELECT 1 FROM code_review_session_metadata newer
-		           WHERE newer.org_id = picked.org_id
-		             AND newer.pull_request_id = picked.pull_request_id
-		             AND (newer.created_at, newer.id) > (picked.created_at, picked.id)
+		           WHERE newer.org_id = m.org_id
+		             AND newer.pull_request_id = m.pull_request_id
+		             AND (newer.created_at, newer.id) > (m.created_at, m.id)
 		       ) AS has_newer_attempt,
 		       EXISTS (
 		           SELECT 1 FROM code_review_session_metadata approved
-		           WHERE approved.org_id = picked.org_id
-		             AND approved.pull_request_id = picked.pull_request_id
+		           WHERE approved.org_id = m.org_id
+		             AND approved.pull_request_id = m.pull_request_id
 		             AND approved.status = 'completed'
-		             AND approved.decision = 'approved'
+		             AND (approved.decision = 'approved' OR approved.provider_approval_verified)
 		             AND approved.github_review_id IS NOT NULL
 		           UNION ALL
 		           SELECT 1 FROM code_review_revision_assessments assessment
-		           WHERE assessment.org_id = picked.org_id
-		             AND assessment.pull_request_id = picked.pull_request_id
+		           WHERE assessment.org_id = m.org_id
+		             AND assessment.pull_request_id = m.pull_request_id
 		             AND assessment.status = 'completed'
 		             AND assessment.decision = 'approved'
 		             AND assessment.publication_state = 'confirmed'
 		             AND assessment.github_review_id IS NOT NULL
 		       ) AS pull_request_approved
-		FROM picked
+		FROM picked m
 		JOIN pull_requests pr
-		  ON pr.org_id = picked.org_id AND pr.id = picked.pull_request_id
+		  ON pr.org_id = m.org_id AND pr.id = m.pull_request_id
 		LEFT JOIN pull_request_health_current health
-		  ON health.org_id = picked.org_id AND health.pull_request_id = picked.pull_request_id
+		  ON health.org_id = m.org_id AND health.pull_request_id = m.pull_request_id
 		WHERE @after_created_at::timestamptz IS NULL
-		   OR (picked.created_at, picked.id) > (@after_created_at::timestamptz, @after_id::uuid)
-		ORDER BY picked.created_at, picked.id
+		   OR (m.created_at, m.id) > (@after_created_at::timestamptz, @after_id::uuid)
+		ORDER BY m.created_at, m.id
 		LIMIT @limit`, pgx.NamedArgs{
 		"org_id":           orgID,
 		"created_after":    filter.CreatedAfter,

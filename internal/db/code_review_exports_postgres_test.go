@@ -240,6 +240,38 @@ func TestCodeReviewExportPostgresConcurrentAcquisitionAndPaging(t *testing.T) {
 	require.ErrorIs(t, err, ErrReviewExportExpired, "expired acquisition cannot silently continue")
 }
 
+func TestCodeReviewExportPolicyProjectionPostgres(t *testing.T) {
+	t.Parallel()
+	f := newExportFixture(t)
+	f.legacy(t, uuid.New(), "2026-08-01", "2026-08-01", "retained-review", 101, nil)
+	store := NewCodeReviewExportStore(f.conn)
+	getPolicy := func(basis models.ReviewExportTimeBasis) json.RawMessage {
+		acquisition, err := store.Acquire(f.ctx, f.org, f.filters(basis))
+		require.NoError(t, err, "acquire a new frozen export over the retained review")
+		_, rows, err := store.Page(f.ctx, f.org, models.CodeReviewExportCursor{AcquisitionID: acquisition.ID}, 1)
+		require.NoError(t, err, "read the source evidence")
+		require.Len(t, rows, 1, "export should include the retained decision exactly once")
+		return rows[0].Policy
+	}
+	before := getPolicy(models.ReviewExportCreated)
+	f.exec(t, `ALTER TABLE code_review_policies
+		ADD COLUMN repository_overrides jsonb,
+		ADD COLUMN base_org_policy_id uuid,
+		ADD COLUMN repository_change_kind text`)
+	after := getPolicy(models.ReviewExportCompleted)
+	require.Equal(t, before, after, "historical raw policy bytes must not gain NULL repository edit fields")
+	f.exec(t, `UPDATE code_review_policies SET repository_id=$2, repository_overrides='{"enabled":false}',
+		base_org_policy_id=gen_random_uuid(), repository_change_kind='edit' WHERE id=$1`, f.policy, f.repo)
+	modern := getPolicy(models.ReviewExportCreatedOrCompleted)
+	var policy map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(modern, &policy), "modern retained policy should be valid JSON")
+	require.JSONEq(t, `"`+f.repo.String()+`"`, string(policy["repository_id"]), "modern execution identity should preserve its repository scope")
+	require.JSONEq(t, `{"max_additions":750}`, string(policy["risk_policy"]), "export should retain the recorded effective config")
+	require.NotContains(t, policy, "repository_overrides", "v1 exports retain execution policy without editor intent")
+	require.NotContains(t, policy, "base_org_policy_id", "v1 exports should not depend on editor origin metadata")
+	require.NotContains(t, policy, "repository_change_kind", "v1 exports should not depend on editor change metadata")
+}
+
 func TestCodeReviewExportPostgresBoundsAndMigration(t *testing.T) {
 	t.Parallel()
 	f := newExportFixture(t)

@@ -40,6 +40,8 @@ const reviewExportOverlap = `m.org_id=a.org_id AND m.repository_id=a.repository_
 // Every source payload and join is read in the same REPEATABLE READ transaction.
 // No live findings, current policy lookup, latest-head projection, or PR-status
 // filter participates. Alias payloads retain both representations of an overlap.
+// Policy evidence excludes repository edit metadata, preserving the v1 snapshot
+// shape and historical record digests across the repository policy migration.
 const reviewExportSources = `WITH review_event_groups AS MATERIALIZED (
  SELECT delivery.payload#>>'{pull_request,number}' AS pr_number,delivery.payload#>>'{review,id}' AS review_id,
  jsonb_agg(jsonb_build_object('delivery_id',delivery.id,'received_at',delivery.received_at,
@@ -68,7 +70,8 @@ const reviewExportSources = `WITH review_event_groups AS MATERIALIZED (
 
 ), candidates AS MATERIALIZED (
 SELECT jsonb_build_object('kind',s.kind,'id',s.id,'source',s.source,'legacy_aliases',s.legacy_aliases,
- 'policy',(SELECT to_jsonb(pol)-'org_id'-'active'-'created_by_user_id' FROM code_review_policies pol
+ 'policy',(SELECT to_jsonb(pol)-ARRAY['org_id','active','created_by_user_id',
+     'repository_overrides','base_org_policy_id','repository_change_kind'] FROM code_review_policies pol
    WHERE pol.org_id=@org_id AND pol.id=(s.source->>'policy_id')::uuid
      AND (pol.repository_id IS NULL OR pol.repository_id=@repository_id)),
  'provider_observations',COALESCE(events.observations,'[]'::jsonb) ||
