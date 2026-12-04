@@ -1,6 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, userEvent } from "@/test/test-utils";
-import { PolicyReviewersEditor } from "./repository-policy-fields";
+import { PolicyReviewersEditor, PolicyValueSummary } from "./repository-policy-fields";
+import type { CodeReviewDescriptionRequirement } from "@/lib/types";
+
+it.each<[Partial<CodeReviewDescriptionRequirement>, string]>([
+  [{ applies_when: { kind: "nontrivial", min_files_changed: 10, min_lines_changed: 1000 } },
+    "At least 2 files or 31 changed lines. Configured for 10 files or 1000 changed lines."],
+  [{ applies_when: { kind: "nontrivial", min_files_changed: 1, min_lines_changed: 5 } },
+    "At least 1 file or 5 changed lines"],
+  [{ applicability: "nontrivial" }, "At least 2 files or 31 changed lines"],
+  [{ applicability: "nontrivial", applies_when: { min_files_changed: 10 } }, "All pull requests"],
+  [{ applies_when: { kind: "nontrivial", path_patterns: ["web/**"] } },
+    "At least 2 files or 31 changed lines or a path matching web/**"],
+  [{ applies_when: { kind: "paths", path_patterns: ["web/**"], min_files_changed: 5 } },
+    "at least 5 files or a path matching web/**"],
+  [{ applies_when: { kind: "paths" } }, "All pull requests"],
+])("shows effective description requirement conditions for previews and history (%j)", (rule, expected) => {
+  renderWithProviders(<PolicyValueSummary value={{ title: "Test evidence", prompt: "Show test results.", ...rule }} />);
+  expect(screen.getByText(`General evidence · ${expected}`)).toBeVisible();
+});
 
 describe("ranked reviewer model selection", () => {
   const groups = [

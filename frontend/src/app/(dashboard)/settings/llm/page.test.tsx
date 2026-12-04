@@ -1,4 +1,6 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { act } from "@testing-library/react";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 import { renderWithProviders, screen, waitFor, userEvent, within } from "@/test/test-utils";
 import LLMPage from "./page";
 
@@ -15,6 +17,7 @@ const {
 } = vi.hoisted(() => ({
   settingsGetMock: vi.fn().mockResolvedValue({
     data: {
+      id: "org-1",
       name: "Test Org",
       settings: {
         default_llm_model: "gpt-5.4-mini",
@@ -78,7 +81,10 @@ async function openEditDialog(provider: "Anthropic" | "OpenAI" | "Gemini" | "Ope
 }
 
 describe("LLMPage", () => {
+  let previousOrg: string | null;
   beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId("org-1");
     settingsGetMock.mockClear();
     credentialsListMock.mockClear();
     credentialsListMock.mockResolvedValue({ data: [] });
@@ -93,6 +99,24 @@ describe("LLMPage", () => {
     auditLogsListMock.mockResolvedValue({ data: [], meta: {} });
     teamListMembersMock.mockClear();
     teamListMembersMock.mockResolvedValue({ data: [], meta: {} });
+  });
+
+  afterEach(() => act(() => setActiveOrgId(previousOrg)));
+
+  it("waits for the selected workspace before enabling model edits", async () => {
+    setActiveOrgId(null);
+    renderWithProviders(<LLMPage />);
+    const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+    expect(effort).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "LLM Model" })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Provider keys" })).toBeVisible();
+    expect(settingsGetMock).not.toHaveBeenCalled();
+    expect(settingsUpdateMock).not.toHaveBeenCalled();
+    act(() => setActiveOrgId("org-1"));
+    await waitFor(() => expect(effort).toBeEnabled());
+    await userEvent.click(effort);
+    await userEvent.click(await screen.findByRole("option", { name: "High" }));
+    await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledExactlyOnceWith({ settings: { llm_reasoning_effort: "high" } }));
   });
 
   it("renders the page header", async () => {

@@ -115,6 +115,7 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 	}{
 		{"repository policy is selected at intake and dispatch", testRepositoryPolicySchedule},
 		{"policy change keeps new same-head review requests pending", testSchedulingJoinAfterPolicyChange},
+		{"automatic policy replacement preserves pending Review now", testSchedulingPolicyReplacementPreservesReviewNow},
 		{"real concurrent startup respects one physical budget", testSchedulingSandboxBurst},
 		{"sandbox capacity wait preserves intake and clocks", testSchedulingSandboxCapacity},
 		{"evidence capacity loss preserves baseline and request age", testEvidenceCapacityLoss},
@@ -597,6 +598,67 @@ func testSchedulingJoinAfterPolicyChange(t *testing.T, pool *pgxpool.Pool, org, 
 	intake, err = service.HandleReviewRequested(ctx, delivery)
 	require.NoError(t, err, "redeliver the same reviewer-picker request after completion")
 	require.Equal(t, ReviewRequestedResult{Processed: true, Reused: true, SessionID: next.SessionID}, intake, "the GitHub delivery retains its completed new-policy session")
+}
+
+func testSchedulingPolicyReplacementPreservesReviewNow(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	t.Helper()
+	ctx := t.Context()
+	service, claim, originalID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	original, err := store.MarkRunning(ctx, org, originalID)
+	require.NoError(t, err, "keep the original review running on the unchanged PR head")
+	config := models.DefaultCodeReviewPolicyConfig()
+	zero := 0
+	config.SchedulingPolicy = &models.CodeReviewSchedulingPolicy{AutomaticReReview: new(false), QuietPeriodSeconds: &zero, MinimumIntervalSeconds: &zero}
+	current, err := store.SavePolicy(ctx, org, config, nil)
+	require.NoError(t, err, "disable automatic re-review through an organization revision while keeping explicit review enabled")
+	require.NotEqual(t, original.PolicyID, current.ID, "the original publication no longer has the active policy")
+
+	requester := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name) VALUES($1,$2,$3,'Reviewer')`, requester, org, requester.String()+"@example.test")
+	require.NoError(t, err, "seed the dashboard reviewer")
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &requester, Mode: models.CodeReviewReviewNow}
+	accepted, err := service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "accept Review now under the revised policy")
+	require.Equal(t, models.CodeReviewRequestQueued, accepted.Disposition, "an old-policy review must not satisfy the manual request")
+	before, err := service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read the manually queued intent")
+	require.NotNil(t, before.PendingRequestID, "the accepted request has a persisted identity")
+	var beforeIntent scheduledReviewIntent
+	require.NoError(t, json.Unmarshal(before.PendingInput, &beforeIntent), "decode original dispatch mode and force preference")
+
+	handoff := ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr, PriorSessionID: originalID,
+		TriggerSource: models.CodeReviewTriggerSourceAutoPolicy}
+	_, err = service.QueueCapturedIdentityReplacement(ctx, handoff)
+	require.NoError(t, err, "retire the old automatic publication without replacing the accepted human request")
+	after, err := service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read the intent selected for dispatch")
+	require.Equal(t, before.PendingRequestID, after.PendingRequestID, "the same accepted request must own the wake")
+	require.Equal(t, before.FirstPendingAt, after.FirstPendingAt, "preserve the original queue age")
+	var pending scheduledReviewIntent
+	require.NoError(t, json.Unmarshal(after.PendingInput, &pending), "decode the retained Review now intent")
+	require.True(t, reviewAdmissionIsExplicit(pending.Input), "the wake must retain human authority despite the automatic pause")
+	require.Equal(t, models.CodeReviewReviewNow, pending.Mode, "retain the requested review mode")
+	require.Equal(t, &requester, pending.RequesterID, "retain the human who authorized dispatch")
+	require.Equal(t, beforeIntent.Force, pending.Force, "the automatic handoff must not promote the user's request into a forced full review")
+	retired, err := store.GetBySessionID(ctx, org, originalID)
+	require.NoError(t, err, "read the handoff source")
+	require.Equal(t, models.CodeReviewSessionStatusStale, retired.Status, "retire the outdated automatic source")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type='run_code_review'
+		AND payload->>'session_id'=$2`, org, originalID.String())
+	require.NoError(t, err, "finish the retired review controller")
+
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}),
+		"dispatch the accepted manual review while automatic re-review stays disabled")
+	replacement, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the new current-policy review")
+	require.NotEqual(t, originalID, replacement.SessionID, "the outdated source cannot own the accepted request")
+	require.Equal(t, current.ID, replacement.PolicyID, "replacement uses the revised effective policy")
+	replay, err := service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "replay the accepted manual request after wake")
+	require.Equal(t, &replacement.SessionID, replay.SessionID, "original request identity resolves to the new review")
+	// Release the fixture's fleet-wide startup commitment before the next case.
+	completeSchedulingTeamReview(t, pool, org, replacement.SessionID)
 }
 
 type assessmentAdmissionNoCapture struct{}

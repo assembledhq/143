@@ -235,10 +235,17 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 		return nil
 	}
+	if metadata.Status == models.CodeReviewSessionStatusStale {
+		switch stringPtrValue(metadata.FailureReason) {
+		case fullAssessmentPolicyDisabledReason, fullAssessmentIneligibleReason, legacyApprovalWithdrawnReason:
+			return finishRetiredFullReview(ctx, stores, services, logger, job)
+		}
+	}
 	if codeReviewMetadataTerminal(metadata.Status) {
 		return nil
 	}
 	summaryRestored := false
+	var pendingInline codereviewsvc.SubmitReviewResult
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
 		locked := db.NewCodeReviewStore(tx)
 		if err := locked.LockLegacyCodeReviewPublicationJob(lockCtx, job.OrgID, jobID, token, job.SessionID, job.OutputKey); err != nil {
@@ -295,6 +302,10 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 		if _, err := locked.CompleteReview(lockCtx, job.OrgID, completion); err != nil {
 			return err
 		}
+		if result.InlineCommentsPending {
+			pendingInline = result
+			return nil
+		}
 		if len(result.Comments) > 0 {
 			findings, err := locked.ListFindings(lockCtx, job.OrgID, job.SessionID, true)
 			if err != nil {
@@ -317,6 +328,17 @@ func resumeLegacyCodeReviewPublication(ctx context.Context, stores *Stores, serv
 			return pendingLegacyCodeReviewReceipt("waiting for legacy review receipt after policy changed")
 		}
 		return classifyGitHubJobError(fmt.Errorf("recover legacy code review publication: %w", err), job.SessionID.String())
+	}
+	if pendingInline.InlineCommentsPending {
+		retryCodeReviewInlineLinks(ctx, services, request, &pendingInline)
+		if len(pendingInline.Comments) > 0 {
+			findings, err := stores.CodeReviews.ListFindings(ctx, job.OrgID, job.SessionID, true)
+			if err != nil {
+				logger.Warn().Err(err).Msg("load selected findings for inline receipt recovery")
+			} else {
+				markPostedCodeReviewFindings(ctx, stores.CodeReviews, job.OrgID, findings, nil, pendingInline.Comments)
+			}
+		}
 	}
 	pr, prErr := stores.PullRequests.GetByID(ctx, job.OrgID, job.PullRequestID)
 	if prErr == nil {

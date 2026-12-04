@@ -5309,6 +5309,16 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	if _, err := stores.CodeReviews.RecordGitHubReview(ctx, job.OrgID, job.SessionID, result.ID, result.URL, finalReviewBody); err != nil {
 		return codeReviewSubmission{}, true, fmt.Errorf("record submitted code review: %w", err)
 	}
+	if result.InlineCommentsPending {
+		inlineRequest := submitRequest
+		inlineRequest.RequirePublicationReceipt = true
+		// Legacy publication may send an earlier immutable request, or
+		// replace a checkpoint with a revalidated non-approval before send.
+		if !requirePublicationReceipt && job.LegacyPublication != nil {
+			inlineRequest = job.LegacyPublication.Request
+		}
+		retryCodeReviewInlineLinks(ctx, services, inlineRequest, &result)
+	}
 	markPostedCodeReviewFindings(ctx, stores.CodeReviews, job.OrgID, findings, changedFiles, result.Comments)
 	return codeReviewSubmission{
 		GitHubReviewID:    &result.ID,
@@ -5317,6 +5327,42 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 		FormalApprovalURL: result.FormalApprovalURL,
 		FinalReviewBody:   finalReviewBody,
 	}, !reconciled, nil
+}
+
+// Retry inline metadata only after the GitHub review identity has been recorded.
+// The original request remains scoped to the same publication and receipt.
+func retryCodeReviewInlineLinks(ctx context.Context, services *Services, req codereviewsvc.SubmitReviewRequest, result *codereviewsvc.SubmitReviewResult) {
+	if result.ID <= 0 || result.Dismissed || len(req.Comments) == 0 {
+		return
+	}
+	reader, ok := services.CodeReviews.(interface {
+		ReconcileAssessmentPublication(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	})
+	if !ok {
+		return
+	}
+	req.ExpectedReviewID = result.ID
+	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	linked, found, err := reader.ReconcileAssessmentPublication(retryCtx, req)
+	if err != nil || !found || linked.ID != result.ID || linked.Dismissed ||
+		int64PtrValue(linked.FormalApprovalID) != int64PtrValue(result.FormalApprovalID) || linked.InlineCommentsPending {
+		zerolog.Ctx(ctx).Warn().Err(err).Int64("github_review_id", result.ID).Msg("inline links remain unavailable for verified code review")
+		return
+	}
+	// A recovery lookup may list other comments from this App. Only a
+	// finding marker and path from the immutable request can link a result.
+	paths := make(map[string]string, len(req.Comments))
+	for _, comment := range req.Comments {
+		if comment.DedupeKey != "" {
+			paths[comment.DedupeKey] = comment.Path
+		}
+	}
+	for _, comment := range linked.Comments {
+		if path, ok := paths[comment.DedupeKey]; ok && path == comment.Path && comment.ID > 0 {
+			result.Comments = append(result.Comments, comment)
+		}
+	}
 }
 
 func int64PtrValue(value *int64) int64 {

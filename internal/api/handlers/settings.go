@@ -351,6 +351,10 @@ func staticEgressEnableTransition(beforeRaw, afterRaw json.RawMessage) (bool, er
 
 func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	orgID := middleware.OrgIDFromContext(r.Context())
+	if !activeOrgHeaderMatches(r, orgID) {
+		writeError(w, r, http.StatusConflict, "SETTINGS_ORG_MISMATCH", "Switch back to the organization to save these settings.")
+		return
+	}
 	logger := zerolog.Ctx(r.Context())
 	var req struct {
 		Name     *string          `json:"name"`

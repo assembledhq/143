@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/select";
 
 export interface DefaultModelCardProps {
+  disabled?: boolean;
   value: string;
   reasoningEffort: string;
   modelGroups: { label: string; models: readonly string[] }[];
@@ -27,6 +28,7 @@ export interface DefaultModelCardProps {
 }
 
 export function DefaultModelCard({
+  disabled = false,
   value,
   reasoningEffort,
   modelGroups,
@@ -47,7 +49,7 @@ export function DefaultModelCard({
         <div className="space-y-3">
           <div className="space-y-2">
             <Label htmlFor="llm-model">Default model</Label>
-            <Select value={value} onValueChange={onChange} disabled={!hasModels}>
+            <Select value={value} onValueChange={onChange} disabled={disabled || !hasModels}>
               <SelectTrigger id="llm-model" aria-label="LLM Model">
                 <SelectValue placeholder="Select a model" />
               </SelectTrigger>
@@ -86,6 +88,7 @@ export function DefaultModelCard({
           <div className="space-y-2">
             <Label htmlFor="reasoning-effort">Reasoning effort</Label>
             <Select
+              disabled={disabled}
               value={reasoningEffort || "none"}
               onValueChange={(v) => onReasoningChange(v === "none" ? "" : v)}
             >

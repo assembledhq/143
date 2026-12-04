@@ -340,6 +340,8 @@ func TestInternalCodeReviewHandler_PolicyFallsBackToDefault(t *testing.T) {
 	t.Parallel()
 
 	fx := newInternalCodeReviewFixture(t, models.AgentCapabilityReviewFeedback)
+	publicCapabilities := map[string]bool{"repository_policy_writes": true, "review_history": true}
+	fx.handler.SetPolicyCapabilities(func() map[string]bool { return publicCapabilities })
 	fx.mock.ExpectQuery("FROM code_review_policies").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{
@@ -353,13 +355,11 @@ func TestInternalCodeReviewHandler_PolicyFallsBackToDefault(t *testing.T) {
 	fx.handler.Policy(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code, "policy should resolve: %s", rec.Body.String())
-	var resp struct {
-		Data struct {
-			Source string `json:"source"`
-		} `json:"data"`
-	}
+	var resp models.SingleResponse[models.CodeReviewResolvedPolicy]
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), "policy response should be JSON")
 	require.Equal(t, "default", resp.Data.Source, "orgs without a saved policy should resolve the default config")
+	require.Equal(t, map[string]bool{"repository_policy_writes": false, "review_history": true}, resp.Data.Capabilities, "the agent's organization read must not advertise a repository writer")
+	require.True(t, publicCapabilities["repository_policy_writes"], "the agent response must leave public write availability intact")
 	require.NoError(t, fx.mock.ExpectationsWereMet(), "policy should query the active org policy")
 }
 
