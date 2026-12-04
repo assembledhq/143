@@ -843,6 +843,72 @@ it("retains a scoped draft when the write route is unavailable without falling b
   expect(legacyWrites).not.toHaveBeenCalled();
 });
 
+it("restores confirmed guidance when the administrator discards a rejected prompt", async () => {
+  mockCodeReviewBaseHandlers();
+  const guidance = "Last confirmed organization guidance.";
+  const writes: unknown[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, config: { ...policy.config, automated_approval_policy: guidance } } })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Policy changed" } }, { status: 409 });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  const field = within(await screen.findByRole("region", { name: "Automated approval policy" })).getByRole("textbox");
+  await waitFor(() => expect(field).toBeEnabled());
+  act(() => { field.focus(); fireEvent.change(field, { target: { value: "Rejected guidance." } }); fireEvent.blur(field); });
+  await userEvent.click(await screen.findByRole("button", { name: "Discard draft" }));
+  await waitFor(() => expect(field).toHaveValue(guidance));
+  expect(screen.queryByRole("button", { name: "Retry draft" })).not.toBeInTheDocument();
+  expect(writes).toHaveLength(1);
+});
+
+it("retains a pending numeric policy edit when the save refresh fails", async () => {
+  mockCodeReviewBaseHandlers();
+  const queryClient = createTestQueryClient();
+  let readStatus = 200;
+  let releaseSave!: () => void;
+  const firstSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+  const writes: unknown[] = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => readStatus === 200
+      ? HttpResponse.json({ data: { ...policy, policy: { version: writes.length ? 2 : 1 } } })
+      : HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Refresh failed" } }, { status: readStatus })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request, params }) => {
+      writes.push({ org: params.orgID, body: await request.json() });
+      if (writes.length === 1) await firstSave;
+      return HttpResponse.json({ data: { org_id: "org-1", version: 2 } });
+    }),
+  );
+  renderWithProviders(<CodeReviewsPage />, { queryClient, searchParams: { tab: "policy" } });
+  try {
+    await userEvent.click(await screen.findByRole("button", { name: /Approval criteria/i }));
+    const field = screen.getByRole("spinbutton", { name: "Files changed" });
+    const clear = screen.getByRole("button", { name: "Restore recommended policy" });
+    await waitFor(() => expect(clear).toBeEnabled());
+    await userEvent.click(clear);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    act(() => {
+      fireEvent.change(field, { target: { value: "17" } });
+      readStatus = 503;
+      releaseSave();
+    });
+    const retry = await screen.findByRole("button", { name: "Retry draft" }, { timeout: 5000 });
+    expect(retry).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    readStatus = 200;
+    await act(async () => queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.policy }));
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(writes.slice(1)).toEqual([{
+      org: "org-1", body: { config: { risk_policy: { max_files_changed: 17 } }, expected_version: 2, source: "manual" },
+    }]));
+  } finally {
+    releaseSave();
+  }
+});
+
 it.each(["retry", "discard"])("keeps an organization draft through a network failure during retry (%s)", async (outcome) => {
   mockCodeReviewBaseHandlers();
   const prompt = "Retain this guidance while offline.";
@@ -889,7 +955,7 @@ it.each(["retry", "discard"])("keeps an organization draft through a network fai
 
 it.each([false, true])("reconciles a lost PATCH response before retrying the remaining organization draft (partial=%s)", async (partial) => {
   mockCodeReviewBaseHandlers();
-  const guidance = "Already saved guidance.";
+  const guidance = "  Already saved guidance.\n";
   const instructions = "Still pending instructions.";
   let saved = { ...policy.config };
   const writes: Array<Partial<CodeReviewPolicyConfig>> = [];
@@ -899,7 +965,7 @@ it.each([false, true])("reconciles a lost PATCH response before retrying the rem
       const { config } = await request.json() as { config: Partial<CodeReviewPolicyConfig> };
       writes.push(config);
       if (writes.length === 1) {
-        saved = { ...saved, ...config };
+        saved = { ...saved, ...config, automated_approval_policy: config.automated_approval_policy?.trim() ?? saved.automated_approval_policy };
         return HttpResponse.error();
       }
       if (writes.length === 2) return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", message: "Temporarily unavailable" } }, { status: 503 });

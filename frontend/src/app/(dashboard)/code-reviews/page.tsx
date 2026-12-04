@@ -935,7 +935,14 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
   });
   const policyQuery = useQuery({
     queryKey: queryKeys.codeReviews.policy,
-    queryFn: () => api.codeReviews.getPolicy(),
+    queryFn: async () => {
+      const response = await api.codeReviews.getPolicy();
+      if (response.requestOrganizationId === policyDraftOrg && response.data.org_id === policyDraftOrg) {
+        const { automated_approval_policy, review_instructions } = response.data.config;
+        persistedPromptsRef.current = { scope: policyDraftOrg, automated_approval_policy, review_instructions };
+      }
+      return response;
+    },
     enabled: Boolean(policyDraftOrg),
   });
   const settingsQuery = useQuery({
@@ -1182,8 +1189,6 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.codeReviews.lists() });
     },
   });
-  const readLatestConfig = (): CodeReviewPolicyConfig | null =>
-    readOrganizationPolicy(policyDraftOrg)?.data.config ?? (verifiedPolicy ? config : null);
   const canWritePolicyWorkspace = () =>
     drafts.isActive() && getActiveOrgId() === policyDraftOrg && Boolean(readOrganizationPolicy(policyDraftOrg));
   const setupGitHubTrigger = useMutation({
@@ -1339,36 +1344,30 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
     [config, editingRequirementKey],
   );
   const editingRequirement = editingRequirementIndex >= 0 && config ? config.description_policy.requirements[editingRequirementIndex] : null;
-  // Build a fully-merged config from the freshest cache value. Returns null
-  // only before the policy has loaded (controls are disabled until then).
-  const draftFrom = (mutate: (next: CodeReviewPolicyConfig) => void): CodeReviewPolicyConfig | null => {
-    const base = readLatestConfig();
-    if (!base) return null;
+  // A numeric debounce can finish after a failed refresh. Its scoped cached
+  // configuration is still a draft base. Sending the draft requires a fresh read.
+  const buildConfig = (mutate: (next: CodeReviewPolicyConfig) => void): CodeReviewPolicyConfig => {
+    const base = readOrganizationPolicy(policyDraftOrg)?.data.config ?? config;
+    if (!base) throw new Error("A policy edit requires a loaded organization policy");
     const next = clonePolicy(base);
     mutate(next);
     drafts.organizationByConfig.set(next, policyDraftOrg);
     return trackPolicyDraft(base, next);
   };
-  // Instant commit for toggles/selects/buttons.
+  const saveOrganizationDraft = (next: CodeReviewPolicyConfig) => {
+    if (!drafts.isActive()) return;
+    if (!readWritableOrganizationPolicy(policyDraftOrg)) {
+      drafts.settleOrganization(policyDraftOrg, next, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Retry this draft when administrator access to its organization is verified."));
+      return;
+    }
+    autosave.save(next);
+  };
   const commitPolicy = (mutate: (next: CodeReviewPolicyConfig) => void, source: CodeReviewPolicyEditSource = "manual") => {
     if (!drafts.isActive() || !canEditPolicy) return;
-    const next = draftFrom(mutate);
-    if (next) {
-      drafts.sourceByConfig.set(next, source);
-      setInvalidPolicyField(null);
-      if (!readWritableOrganizationPolicy(policyDraftOrg)) {
-        drafts.settleOrganization(policyDraftOrg, next, new ApiError("CODE_REVIEW_POLICY_ORG_MISMATCH", "Retry this draft when administrator access to its organization is verified."));
-        return;
-      }
-      autosave.save(next);
-    }
-  };
-  // toPatch builder for numeric fields, which require a non-null payload. Safe
-  // because numeric inputs are disabled until the policy has loaded.
-  const buildConfig = (mutate: (next: CodeReviewPolicyConfig) => void): CodeReviewPolicyConfig => {
-    const next = draftFrom(mutate);
-    if (!next) return config as CodeReviewPolicyConfig;
-    return next;
+    const next = buildConfig(mutate);
+    drafts.sourceByConfig.set(next, source);
+    setInvalidPolicyField(null);
+    saveOrganizationDraft(next);
   };
   const commitRequirementByKey = (
     key: string,
@@ -1806,9 +1805,17 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                       if (retry) autosave.save(retry);
                     }}>Retry draft</Button>
                   </DisabledTooltip>
-                  <Button type="button" size="sm" variant="outline" onClick={() =>
-                    drafts.discardOrganization(policyDraftOrg)
-                  }>Discard draft</Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => {
+                    const rejected = policyPatchFor(organizationDraftError.draft);
+                    for (const field of ["review_instructions", "automated_approval_policy"] as const) {
+                      const editor = promptDraftsRef.current[field];
+                      const value = rejected[field];
+                      if (editor && typeof value === "string" && codeReviewPromptValuesEqual(editor.value, value)) {
+                        editor.replace(persistedPromptsRef.current[field]);
+                      }
+                    }
+                    drafts.discardOrganization(policyDraftOrg);
+                  }}>Discard draft</Button>
                 </div>
               </div> : null}
               <fieldset disabled={!canEditPolicy} className="space-y-6">
@@ -1888,7 +1895,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                   schedulingEnabled={visiblePolicy?.capabilities?.scheduling === true}
                   continuationAvailable={visiblePolicy?.capabilities?.conditional_recheck === true}
                   config={config}
-                  autosave={autosave}
+                  autosave={{ ...autosave, save: saveOrganizationDraft }}
                   buildConfig={buildConfig}
                   commitPolicy={commitPolicy}
                   codeReviewModelGroups={codeReviewModelGroups}
@@ -2012,7 +2019,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
               requirement={editingRequirement}
               canDelete={(config?.description_policy.requirements.length ?? 0) > 1}
               disabled={!config}
-              autosave={autosave}
+              autosave={{ ...autosave, save: saveOrganizationDraft }}
               buildConfig={buildConfig}
               open={Boolean(canEditPolicy && editingRequirement)}
               onOpenChange={(open) => {

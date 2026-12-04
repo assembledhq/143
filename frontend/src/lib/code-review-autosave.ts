@@ -29,7 +29,15 @@ export function savedPolicyFields(draft: CodeReviewPolicyConfig, saved: CodeRevi
   const config = saved as unknown as PolicyPatch;
   const applied = replaceEqualDeep(config, policyMerge(config, policyPatchFor(draft)));
   const valueAt = (root: PolicyPatch, path: string[]) => path.reduce<unknown>((value, key) => isObject(value) ? value[key] : undefined, root);
-  return policyFieldEdits(draft).filter(({ path }) => valueAt(config, path) === valueAt(applied, path));
+  return policyFieldEdits(draft).filter(({ path }) => {
+    const current = valueAt(config, path);
+    const requested = valueAt(applied, path);
+    if (path.length === 1 && (path[0] === "review_instructions" || path[0] === "automated_approval_policy") &&
+        typeof current === "string" && typeof requested === "string") {
+      return current.trim() === requested.trim();
+    }
+    return current === requested;
+  });
 }
 
 export function policyMerge(target: PolicyPatch, patch: PolicyPatch): PolicyPatch {
