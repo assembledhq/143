@@ -1487,10 +1487,10 @@ func TestSandboxEgressGate(t *testing.T) {
 	t.Parallel()
 	const all = "172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129"
 	for _, tc := range []struct {
-		name, listen, reconcile, mode string
-		marker, capability            bool
-		wantErr                       string
-		wantReconcile                 bool
+		name, listen, reconcile, mode    string
+		marker, capability, noDeployMode bool
+		wantErr                          string
+		wantReconcile                    bool
 	}{
 		{name: "nothing deferred", listen: all},
 		{name: "probed already (capability, no marker)", listen: "0.0.0.0:3130 *:3129", capability: true},
@@ -1498,6 +1498,7 @@ func TestSandboxEgressGate(t *testing.T) {
 		{name: "egress off, proxy down, nothing deferred", mode: "off"},
 		{name: "egress off but a probe was deferred", mode: "off", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
 		{name: "deferred probe now passes", listen: all, marker: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
+		{name: "deferred probe passes without DEPLOY_MODE (provisioning)", listen: all, marker: true, noDeployMode: true, reconcile: `rm -f "$MARKER"; touch "$CAP"`, wantReconcile: true},
 		{name: "probe deferred again", listen: all, marker: true, reconcile: `:`, wantErr: "didn't run through sandbox-egress-proxy", wantReconcile: true},
 		{name: "probe fails", listen: all, marker: true, reconcile: `exit 1`, wantErr: "probe through sandbox-egress-proxy failed", wantReconcile: true},
 	} {
@@ -1527,13 +1528,17 @@ func TestSandboxEgressGate(t *testing.T) {
 				"STATIC_EGRESS_PROBE_DEFERRED_MARKER="+marker,
 				"STATIC_EGRESS_CAPABILITY_FILE="+capFile,
 				"RECONCILE_WORKER_HOST="+reconcile,
-				"DEPLOY_MODE=maintenance",
 				"DEPLOY_MODE_FILE="+filepath.Join(dir, "deploy-mode"),
 				"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
 				"EGRESS_MODE_FILE="+filepath.Join(dir, "mode"),
 			)
 			if tc.mode != "" {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(tc.mode+"\n"), 0o644))
+			}
+			if !tc.noDeployMode {
+				cmd.Env = append(cmd.Env, "DEPLOY_MODE=maintenance")
+			} else {
+				cmd.Env = append(cmd.Env, "DEPLOY_MODE=")
 			}
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "defer-request"), []byte("1\n"), 0o644))
 			out, err := cmd.CombinedOutput()

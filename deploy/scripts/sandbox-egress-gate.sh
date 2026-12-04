@@ -86,7 +86,11 @@ if [ -n "${DEPLOY_MODE:-}" ]; then
   # sudo drops the environment; reconciliation reads the mode from here.
   printf '%s %s\n' "$DEPLOY_MODE" "$(date +%s)" > "$DEPLOY_MODE_FILE"
 fi
-cleanup() { [ -n "${DEPLOY_MODE:-}" ] && rm -f "$DEPLOY_MODE_FILE"; }
+cleanup() {
+  if [ -n "${DEPLOY_MODE:-}" ]; then
+    rm -f "$DEPLOY_MODE_FILE"
+  fi
+}
 trap cleanup EXIT
 sudo_cmd=()
 if [ "$(id -u)" -ne 0 ]; then

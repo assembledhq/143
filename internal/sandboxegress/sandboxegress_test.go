@@ -675,3 +675,65 @@ func TestServerModeFileUnreadableFailsClosed(t *testing.T) {
 	require.NoError(t, os.Remove(modeFile))
 	assert.Equal(t, ModeLog, e.srv.mode.fresh(time.Now()), "missing means log")
 }
+
+// pipeDialer hands the proxy an upstream that never reads, so the proxy's
+// writes block (sustained backpressure).
+type pipeDialer struct{ held chan net.Conn }
+
+func (d pipeDialer) DialUpstream(context.Context, netip.AddrPort, bool) (net.Conn, error) {
+	proxySide, upstreamSide := net.Pipe()
+	d.held <- upstreamSide // keep it open, never read
+	return proxySide, nil
+}
+
+// A write blocked on an upstream that never drains times out, and the
+// connection slot is released, even after the sandbox has gone away.
+func TestServerReleasesSlotWhenUpstreamWriteBlocks(t *testing.T) {
+	t.Parallel()
+	held := make(chan net.Conn, 4)
+	t.Cleanup(func() {
+		close(held)
+		for c := range held {
+			_ = c.Close()
+		}
+	})
+	for _, proto := range []Protocol{ProtocolHTTP, ProtocolTLS} {
+		t.Run(string(proto), func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, ModeEnforce, false, func(c *Config) {
+				c.Dialer = pipeDialer{held: held}
+				c.StreamIdle = 300 * time.Millisecond
+				c.HalfCloseIdle = 300 * time.Millisecond
+			})
+			l := e.listener
+			if proto == ProtocolTLS {
+				// Re-serve the same listener address as TLS by handling one
+				// connection directly.
+				l.Protocol = ProtocolTLS
+			}
+			client, server := net.Pipe()
+			done := make(chan struct{})
+			go func() {
+				e.srv.handle(context.Background(), &addrConn{Conn: server, remote: "127.0.0.1:40000"}, l)
+				close(done)
+			}()
+			if proto == ProtocolTLS {
+				go func() {
+					c := tls.Client(client, &tls.Config{ServerName: "allowed.example.com", InsecureSkipVerify: true}) //nolint:gosec // never completes
+					_ = c.Handshake()
+				}()
+			} else {
+				go func() {
+					_, _ = io.WriteString(client, "POST / HTTP/1.1\r\nHost: allowed.example.com\r\nContent-Length: 5\r\n\r\nhello")
+				}()
+			}
+			time.Sleep(100 * time.Millisecond)
+			_ = client.Close() // the sandbox goes away while the proxy's write is stuck
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler still blocked in a write after the idle limit")
+			}
+		})
+	}
+}

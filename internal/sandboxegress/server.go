@@ -414,8 +414,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	if l.Protocol == ProtocolHTTP && !passthrough {
 		// Plain HTTP can carry more requests on the same connection. Check
 		// each one (not only the first) before forwarding it.
-		s.spliceWith(conn, upstream, func(clientReader io.Reader) error {
-			return forwardHTTPRequests(upstream, io.MultiReader(bytes.NewReader(prefix), clientReader), func(reqHost string) string {
+		s.spliceWith(conn, upstream, func(clientReader io.Reader, upstreamWriter io.Writer) error {
+			return forwardHTTPRequests(upstreamWriter, io.MultiReader(bytes.NewReader(prefix), clientReader), func(reqHost string) string {
 				if h, err := NormalizeHostname(reqHost); err != nil || h != strings.ToLower(strings.TrimSuffix(host, ".")) {
 					return "host_changed"
 				}
@@ -427,9 +427,13 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		})
 		return
 	}
+	// The bytes read while sniffing go first; bound the write like the rest
+	// of the stream so an upstream that never reads can't hold the slot.
+	_ = upstream.SetWriteDeadline(s.cfg.Now().Add(s.cfg.StreamIdle))
 	if _, err := upstream.Write(prefix); err != nil {
 		return
 	}
+	_ = upstream.SetWriteDeadline(time.Time{})
 	s.splice(conn, upstream)
 }
 
@@ -482,13 +486,19 @@ func (s *Server) resolvePublic(ctx context.Context, host string) (netip.Addr, er
 
 // spliceWith copies upstream to client raw and runs c2u for the client to
 // upstream direction.
-func (s *Server) spliceWith(client, upstream net.Conn, c2u func(clientReader io.Reader) error) {
+func (s *Server) spliceWith(client, upstream net.Conn, c2u func(clientReader io.Reader, upstreamWriter io.Writer) error) {
 	st := newStreamState(s.cfg.StreamIdle, s.cfg.HalfCloseIdle)
 	done := make(chan struct{}, 2)
 	go func() {
 		buf := copyBuffers.Get().(*[]byte)
-		_, _ = io.CopyBuffer(client, idleReader{conn: upstream, st: st}, *buf)
+		_, err := io.CopyBuffer(idleWriter{conn: client, st: st}, idleReader{conn: upstream, st: st}, *buf)
 		copyBuffers.Put(buf)
+		if err != nil {
+			// Timed out or failed: close both sides so the other direction
+			// (possibly blocked in a write) ends and its slot is released.
+			_ = client.Close()
+			_ = upstream.Close()
+		}
 		closeWrite(client)
 		st.halfClose(client, upstream)
 		done <- struct{}{}
@@ -497,7 +507,12 @@ func (s *Server) spliceWith(client, upstream net.Conn, c2u func(clientReader io.
 		// On a refused request nothing more is forwarded: half-close the
 		// upstream so responses to requests already sent still reach the
 		// client, then the connection ends.
-		_ = c2u(idleReader{conn: client, st: st})
+		err := c2u(idleReader{conn: client, st: st}, idleWriter{conn: upstream, st: st})
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			_ = client.Close()
+			_ = upstream.Close()
+		}
 		closeWrite(upstream)
 		st.halfClose(client, upstream)
 		done <- struct{}{}
@@ -522,8 +537,15 @@ func (s *Server) splice(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
 		buf := copyBuffers.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, idleReader{conn: src, st: st}, *buf)
+		_, err := io.CopyBuffer(idleWriter{conn: dst, st: st}, idleReader{conn: src, st: st}, *buf)
 		copyBuffers.Put(buf)
+		if err != nil {
+			// Timed out (a stalled read or a write the peer stopped
+			// draining) or failed: close both sides, so the other direction
+			// can't stay blocked in a write and hold the slot.
+			_ = a.Close()
+			_ = b.Close()
+		}
 		closeWrite(dst)
 		st.halfClose(a, b)
 		done <- struct{}{}
@@ -568,6 +590,23 @@ func (st *streamState) halfClose(conns ...net.Conn) {
 	for _, c := range conns {
 		_ = c.SetReadDeadline(time.Now().Add(st.halfIdleFor))
 	}
+}
+
+// idleWriter writes to conn with the stream's idle limit as a deadline, so a
+// write the peer never drains (backpressure after the other side has gone)
+// times out instead of blocking forever.
+type idleWriter struct {
+	conn net.Conn
+	st   *streamState
+}
+
+func (w idleWriter) Write(p []byte) (int, error) {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(w.st.idle()))
+	n, err := w.conn.Write(p)
+	if n > 0 {
+		w.st.touch()
+	}
+	return n, err
 }
 
 // idleReader reads from conn with a deadline that moves with activity in
