@@ -19,6 +19,13 @@
 # Runs as root, or as the deploy user with sudo for reconciliation.
 # DEPLOY_MODE (routine|maintenance) is handed to reconciliation like
 # deploy.sh does; unset means reconciliation's own default.
+#
+# RECONCILE_WORKER_HOST names the reconciliation command (fleet workers:
+# reconcile-worker-host.sh; make single-node-up: the checkout's
+# prepare-single-node.sh, which knows its own paths and networks), and
+# SANDBOX_EGRESS_GATE_RECONCILE_ENV lists variables to hand it through sudo,
+# which drops the environment (file locations only, never secret values).
+# SANDBOX_EGRESS_GATE_SUDO is the sudo command (default: sudo -n).
 
 set -euo pipefail
 
@@ -96,9 +103,16 @@ cleanup() {
 trap cleanup EXIT
 sudo_cmd=()
 if [ "$(id -u)" -ne 0 ]; then
-  sudo_cmd=(sudo -n)
+  # Non-interactive for deploys; make single-node-up lets sudo prompt.
+  read -r -a sudo_cmd <<< "${SANDBOX_EGRESS_GATE_SUDO:-sudo -n}"
 fi
-if ! "${sudo_cmd[@]}" "$RECONCILE" 143-sandbox; then
+reconcile_env=()
+for var in ${SANDBOX_EGRESS_GATE_RECONCILE_ENV:-}; do
+  if [[ "$var" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -n "${!var:-}" ]; then
+    reconcile_env+=("$var=${!var}")
+  fi
+done
+if ! "${sudo_cmd[@]}" env "${reconcile_env[@]}" "$RECONCILE" 143-sandbox; then
   echo "ERROR: the static-egress probe through sandbox-egress-proxy failed; not starting the worker." >&2
   exit 1
 fi

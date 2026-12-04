@@ -532,6 +532,46 @@ func TestPublishOrgHostsKeepsFileOnLoadError(t *testing.T) {
 	assert.Equal(t, "org-a\ta.example.com\n", string(data), "a failed load leaves the previous list")
 }
 
+// Two worker generations publishing the same file are serialized from the
+// database read to the file replacement, so a publish that read before a
+// host was removed can't replace the newer list afterwards.
+func TestPublishOrgHostsSerializesReadAndWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "org-hosts.tsv")
+	oldReadStarted, releaseOld := make(chan struct{}), make(chan struct{})
+	oldDone := make(chan struct{})
+	go func() {
+		defer close(oldDone)
+		publishOrgHostsOnce(context.Background(), path, func(context.Context) (map[string][]string, error) {
+			close(oldReadStarted)
+			<-releaseOld // read before the removal, then stall
+			return map[string][]string{"org-a": {"a.example.com", "revoked.example.com"}}, nil
+		}, zerolog.Nop())
+	}()
+	<-oldReadStarted
+
+	newRead := make(chan struct{})
+	newDone := make(chan struct{})
+	go func() {
+		defer close(newDone)
+		publishOrgHostsOnce(context.Background(), path, func(context.Context) (map[string][]string, error) {
+			close(newRead)
+			return map[string][]string{"org-a": {"a.example.com"}}, nil
+		}, zerolog.Nop())
+	}()
+	select {
+	case <-newRead:
+		t.Fatal("the second publish read the database while the first held the lock")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(releaseOld)
+	<-oldDone
+	<-newDone
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "org-a\ta.example.com\n", string(data), "the later read wins")
+}
+
 // Enforce mode checks every HTTP request on a connection, not only the first.
 func TestServerChecksEveryHTTPRequest(t *testing.T) {
 	t.Parallel()

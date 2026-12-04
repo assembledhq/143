@@ -351,7 +351,13 @@ single-node-up:
 	@# Start the sandbox egress proxy first and gate the API/worker on it: with
 	@# egress in log or enforce mode, sandbox web traffic goes through it.
 	docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d --no-deps sandbox-egress-proxy
-	@./deploy/scripts/sandbox-egress-gate.sh || { echo "Refusing to start: sandbox-egress-proxy isn't ready. Inspect: docker compose -f docker-compose.single-node.yml logs sandbox-egress-proxy"; exit 1; }
+	@# If host preparation deferred the static-egress probe (the proxy wasn't
+	@# running yet), the gate re-runs this checkout's preparation, as root,
+	@# with the same single-node and static-egress file locations.
+	@RECONCILE_WORKER_HOST="$(CURDIR)/deploy/scripts/prepare-single-node.sh" \
+		SANDBOX_EGRESS_GATE_SUDO=sudo \
+		SANDBOX_EGRESS_GATE_RECONCILE_ENV="SINGLE_NODE_ENV_FILE SINGLE_NODE_DEFAULT_NETWORK SINGLE_NODE_COMPOSE_FILE SINGLE_NODE_DATA_DIR STATIC_EGRESS_ENV_FILE STATIC_EGRESS_SECRETS_FILE" \
+		./deploy/scripts/sandbox-egress-gate.sh || { echo "Refusing to start: sandbox-egress-proxy isn't ready or static egress didn't verify. Inspect: docker compose -f docker-compose.single-node.yml logs sandbox-egress-proxy"; exit 1; }
 	docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d
 
 single-node-down:

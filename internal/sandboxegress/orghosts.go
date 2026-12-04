@@ -100,21 +100,35 @@ func WriteOrgHostsFile(path string, orgHosts map[string][]string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// publishOrgHostsOnce loads the org hosts and replaces the file, holding a
+// host-wide lock from before the database read until the file is replaced.
+// During a blue/green deploy two worker generations publish the same file;
+// without the lock, a publish that read before an admin removed a host
+// could replace the newer list afterwards, and the proxy would accept that
+// stale list as freshly published.
+func publishOrgHostsOnce(ctx context.Context, path string, load func(context.Context) (map[string][]string, error), logger zerolog.Logger) {
+	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	unlock, err := lockOrgHosts(lctx, path)
+	if err != nil {
+		logger.Warn().Err(err).Str("path", path).Msg("sandbox egress: could not lock the org egress hosts file; keeping the previous list")
+		return
+	}
+	defer unlock()
+	hosts, err := load(lctx)
+	if err != nil {
+		logger.Warn().Err(err).Msg("sandbox egress: could not load org egress hosts; keeping the previous list")
+		return
+	}
+	if err := WriteOrgHostsFile(path, hosts); err != nil {
+		logger.Warn().Err(err).Str("path", path).Msg("sandbox egress: could not write org egress hosts")
+	}
+}
+
 // PublishOrgHosts writes the org hosts file now and then every interval
 // until ctx is done. If loading fails the previous file stays in place.
 func PublishOrgHosts(ctx context.Context, path string, interval time.Duration, load func(context.Context) (map[string][]string, error), logger zerolog.Logger) {
-	publish := func() {
-		lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		hosts, err := load(lctx)
-		if err != nil {
-			logger.Warn().Err(err).Msg("sandbox egress: could not load org egress hosts; keeping the previous list")
-			return
-		}
-		if err := WriteOrgHostsFile(path, hosts); err != nil {
-			logger.Warn().Err(err).Str("path", path).Msg("sandbox egress: could not write org egress hosts")
-		}
-	}
+	publish := func() { publishOrgHostsOnce(ctx, path, load, logger) }
 	publish()
 	t := time.NewTicker(interval)
 	defer t.Stop()

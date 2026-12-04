@@ -1706,6 +1706,50 @@ func TestSandboxEgressGate(t *testing.T) {
 	}
 }
 
+// sudo drops the environment, so the gate hands the variables it is told to
+// (file locations) to reconciliation explicitly, and nothing else.
+func TestSandboxEgressGateHandsVariablesThroughSudo(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("the gate doesn't use sudo as root")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "ss"), []byte(fakeSSScript), 0o755))
+	// A sudo that clears the environment, like the real one.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "fakesudo"), []byte("#!/usr/bin/env bash\nexec env -i PATH=\"$PATH\" \"$@\"\n"), 0o755))
+	marker, capFile, seen := filepath.Join(dir, "deferred"), filepath.Join(dir, "capable"), filepath.Join(dir, "seen")
+	require.NoError(t, os.WriteFile(marker, nil, 0o644))
+	reconcile := filepath.Join(dir, "prepare.sh")
+	require.NoError(t, os.WriteFile(reconcile, []byte("#!/usr/bin/env bash\n"+
+		"printf '%s|%s|%s\\n' \"${SINGLE_NODE_COMPOSE_FILE:-}\" \"${STATIC_EGRESS_ENV_FILE:-}\" \"${UNLISTED:-}\" > \""+seen+"\"\n"+
+		"rm -f \""+marker+"\"; touch \""+capFile+"\"\n"), 0o755))
+	script, err := filepath.Abs("scripts/sandbox-egress-gate.sh")
+	require.NoError(t, err)
+	cmd := exec.Command("bash", script)
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FAKE_SS_LISTEN=172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129",
+		"SANDBOX_EGRESS_GATE_TIMEOUT_SECONDS=2",
+		"STATIC_EGRESS_PROBE_DEFERRED_MARKER="+marker,
+		"STATIC_EGRESS_CAPABILITY_FILE="+capFile,
+		"RECONCILE_WORKER_HOST="+reconcile,
+		"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
+		"EGRESS_MODE_FILE="+filepath.Join(dir, "mode"),
+		"SANDBOX_EGRESS_GATE_SUDO=fakesudo",
+		"SANDBOX_EGRESS_GATE_RECONCILE_ENV=SINGLE_NODE_COMPOSE_FILE STATIC_EGRESS_ENV_FILE SINGLE_NODE_DATA_DIR",
+		"SINGLE_NODE_COMPOSE_FILE=/srv/143/docker-compose.single-node.yml",
+		"STATIC_EGRESS_ENV_FILE=/srv/143/static-egress.env",
+		"UNLISTED=not-passed",
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	got, err := os.ReadFile(seen)
+	require.NoError(t, err)
+	require.Equal(t, "/srv/143/docker-compose.single-node.yml|/srv/143/static-egress.env|\n", string(got), "listed variables that are set reach reconciliation; others don't")
+}
+
 // make single-node-up starts the egress proxy and runs the egress gate before
 // starting the combined API and worker.
 func TestSingleNodeUpGatesOnEgressProxy(t *testing.T) {
@@ -1721,6 +1765,9 @@ func TestSingleNodeUpGatesOnEgressProxy(t *testing.T) {
 	require.Positive(t, gate)
 	require.Less(t, proxyUp, gate)
 	require.Less(t, gate, fullUp, "the API/worker start only after the gate passes")
+	require.Contains(t, target, `RECONCILE_WORKER_HOST="$(CURDIR)/deploy/scripts/prepare-single-node.sh"`, "a deferred probe is retried through this checkout's preparation, not the fleet path")
+	require.Contains(t, target, "SANDBOX_EGRESS_GATE_SUDO=sudo", "sudo may prompt in an interactive make")
+	require.Contains(t, target, `SANDBOX_EGRESS_GATE_RECONCILE_ENV="SINGLE_NODE_ENV_FILE SINGLE_NODE_DEFAULT_NETWORK SINGLE_NODE_COMPOSE_FILE SINGLE_NODE_DATA_DIR STATIC_EGRESS_ENV_FILE STATIC_EGRESS_SECRETS_FILE"`)
 
 	// Every startup instruction points at the gated target.
 	for _, path := range []string{"scripts/prepare-single-node.sh", "../docker-compose.single-node.yml", "../.env.single-node.example"} {
