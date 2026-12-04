@@ -1429,20 +1429,23 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, strings.Index(script, `touch "$PROBE_DEFERRED_MARKER"`), probeIdx, "deferring leaves a marker")
 	require.Less(t, strings.Index(script, `rm -f "$PROBE_DEFERRED_MARKER"`), capabilityIdx, "a probe that ran clears the marker before publishing the capability")
 
-	// deploy.sh re-runs reconciliation once the proxy is up, before the new
-	// worker starts, so the probe still gates the deploy.
+	// After support services are recreated, deploy.sh gates the worker
+	// rollout on the replacement proxy and re-probes static egress through it.
 	deploy, err := os.ReadFile("scripts/deploy.sh")
 	require.NoError(t, err)
 	d := string(deploy)
 	recreate := strings.Index(d, "      recreate_worker_other_services\n")
-	rerun := strings.Index(d, "if [ -e /run/143/static-egress-probe-deferred ]; then")
+	gate := strings.Index(d, "for want in 172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129; do")
+	rerun := strings.Index(d, "if [ -e /run/143/static-egress-probe-deferred ] || [ -e /etc/143/static-egress-capable ]; then")
 	rolling := strings.Index(d, "# Rolling deploy for both api and frontend on the app role.")
 	require.Positive(t, recreate)
+	require.Positive(t, gate, "always waits for the replacement proxy's listeners on both bridges")
 	require.Positive(t, rerun)
-	require.Less(t, recreate, rerun, "the deferred probe re-runs after support services (the proxy) are recreated")
+	require.Less(t, recreate, gate)
+	require.Less(t, gate, rerun, "the probe runs only once the replacement listens")
 	require.Less(t, rerun, rolling, "and before the worker rollout")
-	require.Contains(t, d[rerun:rolling], "sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox")
-	require.Contains(t, d[rerun:rolling], "exit 1", "a failing deferred probe stops the deploy")
-	require.Contains(t, d[rerun:rolling], "did not start listening within 60s", "waits (bounded) for the proxy before re-probing")
-	require.Contains(t, d[rerun:rolling], "was deferred again", "requires that the probe actually ran")
+	block := d[gate:rolling]
+	require.Contains(t, block, "isn't listening on both sandbox bridges after 60s")
+	require.Contains(t, block, "sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox")
+	require.Contains(t, block, "the capability isn't published", "requires that the probe actually ran and published the capability")
 }

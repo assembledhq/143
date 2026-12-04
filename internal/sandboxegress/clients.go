@@ -98,6 +98,15 @@ func newFileCache[T any](path string, interval time.Duration, parse func(io.Read
 	return &fileCache[T]{path: path, interval: interval, parse: parse, missing: missing}
 }
 
+// fresh re-reads the file now, ignoring the reload interval.
+func (c *fileCache[T]) fresh(now time.Time) T {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checked = time.Time{}
+	c.modTime = time.Time{} // force a re-parse even if the mtime is unchanged
+	return c.refresh(now)
+}
+
 func (c *fileCache[T]) get(now time.Time) T {
 	v, _ := c.getWithModTime(now)
 	return v

@@ -2923,38 +2923,46 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
       recreate_worker_other_services
-      # Host reconciliation deferred the static-egress probe because egress is
-      # enforced and sandbox-egress-proxy (a support service) wasn't up yet.
-      # It is now: reconcile again so the probe gates this deploy and
-      # publishes the static-egress capability before the new worker starts.
-      if [ -e /run/143/static-egress-probe-deferred ]; then
-        # Compose returns before the proxy listens: wait (bounded) for its
-        # static-bridge listener, then require that the probe really ran (it
-        # clears the marker) before the new worker starts.
-        proxy_ready=false
-        for _ in $(seq 1 60); do
-          if ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE '(172\.31\.0\.1|0\.0\.0\.0|\*):3130'; then
-            proxy_ready=true
+      # sandbox-egress-proxy was just recreated. Gate the worker rollout on
+      # the replacement: with the redirect active, sandboxes on this worker
+      # have no web egress if it failed to start (for example on a malformed
+      # operator allowlist), and the old proxy no longer covers for it.
+      proxy_ready=false
+      for _ in $(seq 1 60); do
+        listening="$(ss -Hltn 2>/dev/null | awk '{print $4}')"
+        proxy_ready=true
+        for want in 172.30.0.1:3130 172.30.0.1:3129 172.31.0.1:3130 172.31.0.1:3129; do
+          port="${want##*:}"
+          if ! printf '%s\n' "$listening" | grep -qxE "(${want%:*}|0\.0\.0\.0|\*):${port}"; then
+            proxy_ready=false
             break
           fi
-          sleep 1
         done
-        if [ "$proxy_ready" != true ]; then
-          echo "ERROR: sandbox-egress-proxy did not start listening within 60s; the static-egress probe can't run. Not starting the new worker." >&2
-          echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
-          exit 1
-        fi
-        echo "Re-running worker host reconciliation for the deferred static-egress probe..."
+        [ "$proxy_ready" = true ] && break
+        sleep 1
+      done
+      if [ "$proxy_ready" != true ]; then
+        echo "ERROR: the recreated sandbox-egress-proxy isn't listening on both sandbox bridges after 60s; not starting the new worker." >&2
+        echo "  Inspect: docker logs 143-sandbox-egress-proxy-1" >&2
+        exit 1
+      fi
+      # On a static-egress worker, re-probe through the replacement proxy
+      # (host reconciliation probed through the old one, or deferred because
+      # none was listening), so the published capability reflects the proxy
+      # sandboxes will use. Reconciliation clears the deferral marker and
+      # republishes the capability only when the probe passes.
+      if [ -e /run/143/static-egress-probe-deferred ] || [ -e /etc/143/static-egress-capable ]; then
+        echo "Re-running worker host reconciliation to probe static egress through the new sandbox-egress-proxy..."
         # Same mode handoff as run_worker_host_reconcile: sudo drops the env.
         printf '%s %s\n' "${DEPLOY_MODE:-maintenance}" "$(date +%s)" > /opt/143/.deploy-mode
         if ! sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox; then
           rm -f /opt/143/.deploy-mode
-          echo "ERROR: the deferred static-egress probe failed; not starting the new worker." >&2
+          echo "ERROR: the static-egress probe through the new sandbox-egress-proxy failed; not starting the new worker." >&2
           exit 1
         fi
         rm -f /opt/143/.deploy-mode
-        if [ -e /run/143/static-egress-probe-deferred ]; then
-          echo "ERROR: the static-egress probe was deferred again; the capability isn't published. Not starting the new worker." >&2
+        if [ -e /run/143/static-egress-probe-deferred ] || [ ! -e /etc/143/static-egress-capable ]; then
+          echo "ERROR: the static-egress probe didn't run through the new sandbox-egress-proxy; the capability isn't published. Not starting the new worker." >&2
           exit 1
         fi
       fi

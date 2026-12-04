@@ -383,17 +383,35 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		return
 	}
 	defer upstream.Close()
+	// The dial can take seconds. Before sending anything, apply the policy as
+	// it is now: a log-mode pass-through is dropped if the host has switched
+	// to enforce meanwhile, and any other stream needs its grant still.
+	if s.mode.fresh(s.cfg.Now()) == ModeEnforce {
+		if passthrough {
+			ev.Warn().Str("decision", "blocked").Msg("sandbox egress stream closed: the host switched to enforce mode")
+			return
+		}
+		if d, _ := s.Decide(clientIP, host); !d.Allowed {
+			ev.Warn().Str("decision", "blocked").Str("reason", d.Reason).Msg("sandbox egress blocked")
+			return
+		}
+	}
 	if decision.Allowed {
 		ev.Debug().Str("decision", "allowed").Str("upstream", target.String()).Msg("sandbox egress allowed")
+	}
+	if passthrough || decision.Reason != "base_allowlist" {
+		// Re-check streams whose grant can change, from before the first
+		// byte is sent: log-mode pass-throughs (closed at the switch to
+		// enforce) and org or container grants (closed when the host is no
+		// longer allowed). The platform list only changes with a proxy
+		// restart, which ends every stream anyway.
+		stop := make(chan struct{})
+		defer close(stop)
+		go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
 	}
 	if l.Protocol == ProtocolHTTP && !passthrough {
 		// Plain HTTP can carry more requests on the same connection. Check
 		// each one (not only the first) before forwarding it.
-		if passthrough || decision.Reason != "base_allowlist" {
-			stop := make(chan struct{})
-			defer close(stop)
-			go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
-		}
 		s.spliceWith(conn, upstream, func(clientReader io.Reader) error {
 			return forwardHTTPRequests(upstream, io.MultiReader(bytes.NewReader(prefix), clientReader), func(reqHost string) string {
 				if h, err := NormalizeHostname(reqHost); err != nil || h != strings.ToLower(strings.TrimSuffix(host, ".")) {
@@ -409,15 +427,6 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 	}
 	if _, err := upstream.Write(prefix); err != nil {
 		return
-	}
-	if passthrough || decision.Reason != "base_allowlist" {
-		// Re-check streams whose grant can change: log-mode pass-throughs
-		// (closed at the switch to enforce) and org or container grants
-		// (closed when the host is no longer allowed). The platform list
-		// only changes with a proxy restart, which ends every stream anyway.
-		stop := make(chan struct{})
-		defer close(stop)
-		go s.recheck(stop, ev, clientIP, host, passthrough, conn, upstream)
 	}
 	s.splice(conn, upstream)
 }

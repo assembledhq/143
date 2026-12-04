@@ -625,3 +625,33 @@ func TestServerClosesIdleAndHalfClosedStreams(t *testing.T) {
 		return e.srv.active == 0
 	}, 3*time.Second, 20*time.Millisecond, "the connection slot is released")
 }
+
+type slowDialer struct {
+	inner Dialer
+	delay time.Duration
+}
+
+func (d slowDialer) DialUpstream(ctx context.Context, addr netip.AddrPort, static bool) (net.Conn, error) {
+	time.Sleep(d.delay)
+	return d.inner.DialUpstream(ctx, addr, static)
+}
+
+// A log-mode pass-through whose dial finishes after the host switched to
+// enforce sends nothing to the old target.
+func TestServerDropsPassthroughWhenEnforcedDuringDial(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, ModeLog, false, func(c *Config) {
+		c.OriginalDst = fixedOrigDst{netip.MustParseAddrPort("93.184.215.99:80")}.get
+		c.Dialer = slowDialer{inner: c.Dialer, delay: 500 * time.Millisecond}
+	})
+	c, err := net.Dial("tcp", env.ln.Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: other.example.com\r\n\r\n")
+	require.NoError(t, err)
+	time.Sleep(150 * time.Millisecond) // the proxy is now dialing
+	require.NoError(t, os.WriteFile(filepath.Join(env.dir, "mode"), []byte("enforce\n"), 0o644))
+	out, _ := io.ReadAll(c)
+	assert.Empty(t, string(out), "nothing reached the upstream: the stream was dropped after the dial")
+}
