@@ -85,11 +85,23 @@ type Config struct {
 	MaxOrgHostsAge time.Duration
 }
 
+// Memory budget. The compose files give the proxy 1 GiB with GOMEMLIMIT at
+// 768 MiB. Measured worst cases per connection, including goroutine stacks
+// and the upstream socket:
+//   - about 200 KiB for a client that stalls partway through an HTTP request
+//     head of many small headers (maxHTTPHeadBytes plus read-ahead), which
+//     only the stream idle timeout ends;
+//   - about 180 KiB for a client that stalls partway through a 64 KiB
+//     ClientHello (the sniff has a 10s deadline);
+//   - about 40 KiB for an HTTP connection between requests. A spliced TLS
+//     stream holds two 16 KiB copy buffers.
+//
+// 3072 connections at 200 KiB is 600 MiB, under the soft limit with room
+// for the runtime. 3072 is 64 for each of the 48 sandboxes on the largest
+// provisioned worker, so each can use its full share at once; on a denser
+// custom worker they share the total.
 const (
-	// 4096 streams at ~48 KiB each (buffers and goroutines) fit the proxy's
-	// 512 MiB limit; 64 per sandbox lets 64 sandboxes saturate their share
-	// before any is refused, well above a worker's sandbox capacity.
-	defaultMaxConns          = 4096
+	defaultMaxConns          = 3072
 	defaultMaxConnsPerClient = 64
 	defaultPolicyRecheck     = 2 * time.Second
 )
@@ -415,7 +427,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		// Plain HTTP can carry more requests on the same connection. Check
 		// each one (not only the first) before forwarding it.
 		s.spliceWith(conn, upstream, func(clientReader io.Reader, upstreamWriter io.Writer) error {
-			return forwardHTTPRequests(upstreamWriter, io.MultiReader(bytes.NewReader(prefix), clientReader), func(reqHost string) string {
+			// Don't keep the sniffed bytes for the connection's lifetime:
+			// the reader drops them once they're forwarded.
+			first := bytes.NewReader(prefix)
+			prefix = nil
+			return forwardHTTPRequests(upstreamWriter, io.MultiReader(first, clientReader), func(reqHost string) string {
 				if h, err := NormalizeHostname(reqHost); err != nil || h != strings.ToLower(strings.TrimSuffix(host, ".")) {
 					return "host_changed"
 				}

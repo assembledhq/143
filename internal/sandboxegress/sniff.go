@@ -12,25 +12,31 @@ import (
 	"time"
 )
 
-// maxSniffBytes caps how much a client may send before the proxy has a
-// hostname. A ClientHello or an HTTP request head larger than this is
-// refused.
-const maxSniffBytes = 64 << 10
+// maxClientHelloBytes caps how much a TLS client may send before the proxy
+// has a hostname (a ClientHello is a few KiB in practice). maxHTTPHeadBytes
+// caps an HTTP request head, the same total nginx accepts by default; it is
+// lower because parsing many small header lines costs several times their
+// size. Larger ones are refused. See the memory budget in server.go.
+const (
+	maxClientHelloBytes = 64 << 10
+	maxHTTPHeadBytes    = 32 << 10
+)
 
 var errSniffLimit = errors.New("client sent too much data before a hostname")
 
 // recordingReader reads from r and keeps a copy of every byte so the bytes
 // can be replayed to the upstream server once the hostname is known.
 type recordingReader struct {
-	r   io.Reader
-	buf bytes.Buffer
+	r     io.Reader
+	limit int
+	buf   bytes.Buffer
 }
 
 func (rr *recordingReader) Read(p []byte) (int, error) {
-	if rr.buf.Len() >= maxSniffBytes {
+	if rr.buf.Len() >= rr.limit {
 		return 0, errSniffLimit
 	}
-	if room := maxSniffBytes - rr.buf.Len(); len(p) > room {
+	if room := rr.limit - rr.buf.Len(); len(p) > room {
 		p = p[:room]
 	}
 	n, err := rr.r.Read(p)
@@ -57,7 +63,7 @@ var errHelloRead = errors.New("client hello read")
 // hostname ("" when the client sent none) and every byte read, which must be
 // forwarded to the upstream server unchanged.
 func ReadTLSServerName(r io.Reader) (string, []byte, error) {
-	rec := &recordingReader{r: r}
+	rec := &recordingReader{r: r, limit: maxClientHelloBytes}
 	var serverName string
 	var sawHello bool
 	// The handshake never completes: GetConfigForClient aborts it once the
@@ -81,7 +87,7 @@ func ReadTLSServerName(r io.Reader) (string, []byte, error) {
 // ReadHTTPHost reads an HTTP/1.x request head from r and returns the Host
 // (without port) and every byte read.
 func ReadHTTPHost(r io.Reader) (string, []byte, error) {
-	rec := &recordingReader{r: r}
+	rec := &recordingReader{r: r, limit: maxHTTPHeadBytes}
 	req, err := http.ReadRequest(bufio.NewReaderSize(rec, 4096))
 	if err != nil {
 		return "", rec.buf.Bytes(), err

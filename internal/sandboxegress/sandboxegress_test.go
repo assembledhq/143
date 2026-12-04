@@ -2,6 +2,7 @@ package sandboxegress
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -112,6 +113,19 @@ func TestReadHTTPHost(t *testing.T) {
 	assert.Equal(t, "pypi.org", host)
 	assert.True(t, strings.HasPrefix(raw, string(prefix)), "recorded bytes are a prefix of the stream")
 	assert.Contains(t, string(prefix), "User-Agent: t\r\n\r\n")
+}
+
+// Request heads up to maxHTTPHeadBytes are read; larger ones are refused.
+func TestReadHTTPHostHeadLimit(t *testing.T) {
+	t.Parallel()
+	head := func(pad int) string {
+		return "GET / HTTP/1.1\r\nHost: pypi.org\r\nX-Pad: " + strings.Repeat("p", pad) + "\r\n\r\n"
+	}
+	host, _, err := ReadHTTPHost(strings.NewReader(head(maxHTTPHeadBytes - 100)))
+	require.NoError(t, err)
+	assert.Equal(t, "pypi.org", host)
+	_, _, err = ReadHTTPHost(strings.NewReader(head(maxHTTPHeadBytes)))
+	require.ErrorIs(t, err, errSniffLimit)
 }
 
 func TestParseClientsAndARP(t *testing.T) {
@@ -566,6 +580,43 @@ func TestForwardHTTPRequestsRefusesUpgradesAndHugeHeads(t *testing.T) {
 	post := "POST /up HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + body
 	require.NoError(t, forwardHTTPRequests(&dst, strings.NewReader(post), func(string) string { return "" }, zerolog.Nop()))
 	assert.Equal(t, post, dst.String(), "large bodies stream through (they aren't held as one block)")
+
+	// A large (but allowed) head grows the unforwarded buffer; later
+	// requests on the connection still go through byte for byte after the
+	// forwarder gives that buffer back.
+	dst.Reset()
+	big := "GET /big HTTP/1.1\r\nHost: a.example.com\r\nX-Pad: " + strings.Repeat("p", 30<<10) + "\r\n\r\n"
+	small := "POST /s HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nhello"
+	stream := big + small + big + small
+	require.NoError(t, forwardHTTPRequests(&dst, strings.NewReader(stream), func(string) string { return "" }, zerolog.Nop()))
+	assert.Equal(t, stream, dst.String())
+
+	// A later head that doesn't fit the unforwarded-bytes limit is refused.
+	dst.Reset()
+	over := "GET /a HTTP/1.1\r\nHost: a.example.com\r\n\r\nGET /b HTTP/1.1\r\nHost: a.example.com\r\nX-Pad: " + strings.Repeat("p", maxUnforwardedBytes) + "\r\n\r\n"
+	require.ErrorIs(t, forwardHTTPRequests(&dst, strings.NewReader(over), func(string) string { return "" }, zerolog.Nop()), errRequestHeadSize)
+}
+
+// After forwarding a large request head, the forwarder keeps only the
+// read-ahead, not a buffer the size of the head (idle connections must stay
+// small: see the memory budget in server.go).
+func TestMeterReaderForwardGivesBackLargeBuffer(t *testing.T) {
+	t.Parallel()
+	head := make([]byte, 30<<10)
+	for i := range head {
+		head[i] = byte(i)
+	}
+	m := &meterReader{buf: append([]byte(nil), head...)}
+	var dst bytes.Buffer
+	require.NoError(t, m.forward(&dst, 100))
+	assert.Equal(t, head[:len(head)-100], dst.Bytes(), "everything but the read-ahead is forwarded")
+	assert.Equal(t, head[len(head)-100:], m.buf, "the read-ahead is kept for the next request")
+	assert.LessOrEqual(t, cap(m.buf), 2*httpReadBuffer, "the large buffer is given back")
+	assert.Zero(t, m.sent)
+
+	require.NoError(t, m.forward(&dst, 0))
+	assert.Equal(t, head, dst.Bytes())
+	assert.Empty(t, m.buf)
 }
 
 func TestServerOrgGrantsExpireWhenNotRepublished(t *testing.T) {

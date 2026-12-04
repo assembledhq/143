@@ -108,6 +108,9 @@ services:
       disable: true
     environment:
       SANDBOX_EGRESS_BRIDGES: "143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static"
+      # Soft limit below the container's: the connection limits are sized
+      # so worst-case buffers fit under it (internal/sandboxegress/server.go).
+      GOMEMLIMIT: "768MiB"
     volumes:
       - /etc/143/sandbox-egress:/etc/143/sandbox-egress:ro
       - /run/143/sandbox-egress:/run/143/sandbox-egress:ro
@@ -115,7 +118,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1G
           cpus: "1.0"
 
   worker:
