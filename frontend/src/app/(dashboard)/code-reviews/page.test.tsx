@@ -1004,6 +1004,7 @@ it.each([false, true])("refreshes policy when a retried PATCH commits after retu
     await waitFor(() => expect(approvals()).toBeEnabled());
     await user.click(approvals());
     await waitFor(() => expect(retry()).toBeEnabled());
+    expect(within(screen.getByRole("region", { name: "Retained draft values" })).getByText("Approve acceptable PRs")).toBeVisible();
     await user.click(retry());
     await waitFor(() => expect(writes).toHaveLength(2));
     expect(discard()).toBeDisabled();
@@ -1400,7 +1401,7 @@ it("discards an in-flight legacy response after changing workspaces", async () =
   expect(screen.getByDisplayValue("Instructions for org-2.")).toBeDisabled();
 });
 
-it("keeps a repository draft locked after returning to its committed revision until the save responds", async () => {
+it.each(["committed", "stale cached", "stale in flight"])("refreshes a pending repository save after returning to a %s revision", async (returningRead) => {
   mockCodeReviewBaseHandlers();
   const clients = Array.from({ length: 3 }, createTestQueryClient);
   const base = repositoryPolicyFixture(repo.id);
@@ -1408,15 +1409,27 @@ it("keeps a repository draft locked after returning to its committed revision un
   const writes: RepositoryPolicyPatch[] = [];
   let release!: () => void;
   const response = new Promise<void>((resolve) => { release = resolve; });
+  let releaseRead!: () => void;
+  const slowRead = new Promise<void>((resolve) => { releaseRead = resolve; });
+  let returning = false;
+  let returningReadStarted = false;
   server.use(
     http.get("/api/v1/code-review-policies", ({ request }) => HttpResponse.json({
       data: { ...policy, org_id: request.headers.get("X-Active-Org-ID"), capabilities: { repository_policy_writes: true } },
     })),
-    http.get("/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: current })),
+    http.get("/api/v1/repositories/repo-1/code-review-policy", async () => {
+      const snapshot = current;
+      if (returning && !returningReadStarted) {
+        returningReadStarted = true;
+        if (returningRead === "stale in flight") await slowRead;
+      }
+      return HttpResponse.json({ data: snapshot });
+    }),
     http.get("/api/v1/repositories/repo-1/code-review-policy/versions", () => HttpResponse.json({ data: [], meta: {} })),
     http.patch("/api/v1/repositories/repo-1/code-review-policy", async ({ request }) => {
       const patch = await request.json() as RepositoryPolicyPatch;
       writes.push(patch);
+      if (returningRead !== "committed") await response;
       current = { ...base, overridden_keys: ["review_instructions"], effective_policy_version: 1,
         revision: { ...base.revision, repository_version: 1 }, config: { ...base.config, review_instructions: String(patch.set.review_instructions) } };
       await response;
@@ -1433,14 +1446,21 @@ it("keeps a repository draft locked after returning to its committed revision un
     await waitFor(() => expect(writes).toHaveLength(1));
 
     act(() => { setActiveOrgId("org-2"); rerender(<DashboardDrafts><h1>Other workspace</h1></DashboardDrafts>); });
+    returning = true;
     act(() => { setActiveOrgId("org-1"); rerender(workspace(2)); });
-    expect(await screen.findByText("1 customized")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Discard draft" })).toBeDisabled();
+    await waitFor(() => expect(returningReadStarted).toBe(true));
+    if (returningRead !== "stale in flight") {
+      expect(await screen.findByText(returningRead === "committed" ? "1 customized" : "0 customized")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Discard draft" })).toBeDisabled();
+    }
     expect(screen.queryByRole("button", { name: "Keep draft on current revision" })).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Additional review instructions" })).not.toBeInTheDocument();
 
     await act(async () => release());
-    await userEvent.click(await screen.findByRole("button", { name: "Edit Additional review instructions" }));
+    const edit = await screen.findByRole("button", { name: "Edit Additional review instructions" });
+    await waitFor(() => expect(edit).toBeEnabled());
+    await act(async () => releaseRead());
+    await userEvent.click(edit);
     expect(field()).toHaveValue("First revision");
     fireEvent.change(field(), { target: { value: "Second, unsaved revision" } });
     expect(screen.getByRole("button", { name: "Save repository changes" })).toBeEnabled();
@@ -1448,6 +1468,7 @@ it("keeps a repository draft locked after returning to its committed revision un
     expect(writes).toEqual([{ expected_revision: base.revision, set: { review_instructions: "First revision" }, inherit: [] }]);
   } finally {
     release();
+    releaseRead();
     for (const client of clients) client.clear();
   }
 });
@@ -1509,6 +1530,49 @@ it("restores a repository draft after workspace navigation and clears it on an a
   expect(write).not.toHaveBeenCalled();
 });
 
+it("shows the retained eligible team before retrying after a newer list is rejected", async () => {
+  mockCodeReviewBaseHandlers();
+  const user = userEvent.setup();
+  const writes: Array<{ config: Partial<CodeReviewPolicyConfig>; expected_version: number }> = [];
+  server.use(
+    http.get("/api/v1/code-review-policies", () => HttpResponse.json({ data: { ...policy, policy: { version: 2 } } })),
+    http.patch("/api/v1/organizations/:orgID/code-review-policy", async ({ request }) => {
+      writes.push(await request.json() as typeof writes[number]);
+      if (writes.length === 1) {
+        return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", message: "Policy changed" } }, { status: 409 });
+      }
+      if (writes.length === 2) {
+        return HttpResponse.json({ error: { code: "CODE_REVIEW_POLICY_INVALID", message: "Invalid GitHub team", details: { field: "risk_policy.eligible_author_teams" } } }, { status: 400 });
+      }
+      return HttpResponse.json({ data: { org_id: "org-1", version: 3 } });
+    }),
+  );
+
+  renderWithProviders(<CodeReviewsPage />, { searchParams: { tab: "policy" } });
+  await user.click(await screen.findByRole("button", { name: /Paths, authors & checks/i }));
+  await user.click(screen.getByRole("combobox", { name: "GitHub author type" }));
+  await user.click(screen.getByRole("option", { name: "Team" }));
+  const input = screen.getByRole("textbox", { name: "Eligible GitHub author" });
+  await user.type(input, "acme/release");
+  await user.click(screen.getByRole("button", { name: "Add author" }));
+
+  const retry = await screen.findByRole("button", { name: "Retry draft" });
+  await waitFor(() => expect(retry).toBeEnabled());
+  await user.type(input, "invalid");
+  await user.click(screen.getByRole("button", { name: "Add author" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  await waitFor(() => expect(retry).toBeEnabled());
+
+  const retained = within(screen.getByRole("region", { name: "Retained draft values" }));
+  expect(retained.getByText("Eligible GitHub teams")).toBeVisible();
+  expect(retained.getByText("acme/release")).toBeVisible();
+  expect(retained.queryByText("invalid")).not.toBeInTheDocument();
+  await user.click(retry);
+  await waitFor(() => expect(writes).toHaveLength(3));
+  expect(writes.at(-1)?.expected_version).toBe(2);
+  expect(writes.at(-1)?.config).toEqual({ risk_policy: { eligible_author_teams: ["acme/platform", "acme/release"] } });
+});
+
 it.each([
   { code: "CODE_REVIEW_POLICY_WRITE_UNAVAILABLE", status: 503, unrelated: false },
   { code: "CODE_REVIEW_POLICY_VERSION_CONFLICT", status: 409, unrelated: true },
@@ -1539,6 +1603,7 @@ it.each([
   };
   await edit("Automated approval policy", "First approval draft");
   await screen.findByRole("button", { name: "Retry draft" });
+  expect(within(screen.getByRole("region", { name: "Retained draft values" })).getByText("First approval draft")).toBeVisible();
   if (unrelated) {
     await userEvent.click(screen.getByRole("button", { name: "Add instructions" }));
     await edit("Additional review instructions (optional)", "Keep this separate draft");

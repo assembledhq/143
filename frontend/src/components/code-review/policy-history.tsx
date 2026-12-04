@@ -570,7 +570,7 @@ function policyReason(version: CodeReviewPolicyVersionSummary): string {
   }
 }
 
-function formatPolicyValue(value: unknown): string {
+export function formatPolicyValue(value: unknown): string {
   if (value === null || value === undefined || value === "") return "Not set";
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "string" || typeof value === "number") return String(value);

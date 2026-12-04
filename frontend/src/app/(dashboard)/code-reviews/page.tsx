@@ -80,7 +80,7 @@ import { ScheduledReviews } from "@/components/code-review/scheduling";
 import { PolicyInheritanceConflict } from "@/components/code-review/policy-inheritance-conflict";
 import { RepositoryPolicyEditor } from "@/components/code-review/repository-policy-editor";
 import { PolicySelect } from "@/components/code-review/repository-policy-fields";
-import { CodeReviewPolicyHistory } from "@/components/code-review/policy-history";
+import { CodeReviewPolicyHistory, formatPolicyValue } from "@/components/code-review/policy-history";
 import { SortableTableHeader } from "@/components/sortable-table-header";
 import {
   ALL_OUTCOMES,
@@ -93,7 +93,8 @@ import {
   formatReviewTurnaround,
   type CodeReviewFilterValues,
 } from "@/components/code-review-overview";
-import { applyCodeReviewPolicyOptimistic, trackPolicyDraft, policyPatchFor } from "@/lib/code-review-autosave";
+import { applyCodeReviewPolicyOptimistic, trackPolicyDraft, policyFieldEdits, policyPatchFor } from "@/lib/code-review-autosave";
+import { policyFieldLabel } from "@/lib/repository-review-policy";
 import { getCodingAgentReasoningOptions } from "@/lib/coding-agent-reasoning";
 import { AGENTS_BY_KEY, availableAgentModelGroups, modelOptionLabel, pmUsableResolvedCredentials, type AgentModelGroup } from "@/lib/agents";
 import type {
@@ -1826,6 +1827,7 @@ function CodeReviewsWorkspace({ policyDraftOrg }: { policyDraftOrg: string }) {
                   ? <PolicyInheritanceConflict error={organizationDraftError.error} organizationID={policyDraftOrg} repositoryName={policyRepositoryName}
                       onSelectRepository={(id) => void setPolicyRepositoryID(id)} />
                   : <ErrorNotice title={organizationDraftError.error.message} description="Your changes are available to retry on the latest version." />}
+                <RetainedPolicyDraftValues draft={organizationDraftError.draft} />
                 <div className="flex flex-wrap gap-2">
                   <DisabledTooltip disabled={retryPending || autosave.status === "saving"} content="Wait for the save to finish.">
                     <Button type="button" size="sm" variant="outline" disabled={retryPending || autosave.status === "saving" || !canEditPolicy} onClick={async () => {
@@ -3035,6 +3037,37 @@ function PolicySummary({ config }: { config: CodeReviewPolicyConfig | null }) {
   );
 }
 
+const approvalModeLabels = {
+  comment_only: "Comment only",
+  approve_acceptable: "Approve acceptable PRs",
+};
+
+function RetainedPolicyDraftValues({ draft }: { draft: CodeReviewPolicyConfig }) {
+  return (
+    <section aria-label="Retained draft values" className="space-y-2 rounded-md bg-surface-recessed p-3 text-sm">
+      <p className="font-medium">Retained draft values</p>
+      <dl className="space-y-2">
+        {policyFieldEdits(draft).map(({ path, value }) => {
+          const key = path.join(".");
+          const displayValue = key === "approval_mode" && (value === "comment_only" || value === "approve_acceptable")
+            ? approvalModeLabels[value]
+            : value;
+          return (
+            <div key={key}>
+              <dt className="font-medium">{policyFieldLabel(key).replaceAll("_", " ")}</dt>
+              <dd className="max-h-32 overflow-auto whitespace-pre-wrap break-words text-muted-foreground">
+                {Array.isArray(displayValue) && displayValue.length > 0 && displayValue.every((item) => typeof item === "string")
+                  ? <ul className="list-disc pl-5">{displayValue.map((item, index) => <li key={index}>{item}</li>)}</ul>
+                  : formatPolicyValue(displayValue)}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </section>
+  );
+}
+
 function OutcomeControl({
   config,
   disabled,
@@ -3052,12 +3085,12 @@ function OutcomeControl({
   }> = [
     {
       value: "comment",
-      title: "Comment only",
+      title: approvalModeLabels.comment_only,
       description: "The bot reviews PRs and leaves feedback without approving.",
     },
     {
       value: "approve",
-      title: "Approve acceptable PRs",
+      title: approvalModeLabels.approve_acceptable,
       description: "The bot can approve when the PR passes this policy.",
     },
   ];
