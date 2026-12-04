@@ -510,8 +510,8 @@ func TestDockerFileReader_ReadFileContext(t *testing.T) {
 			expectErr: true,
 		},
 		{
-			name:   "preserves tabs in file content",
-			client: newMockClient("L5\tcol1\tcol2\nT5\n", 0),
+			name:     "preserves tabs in file content",
+			client:   newMockClient("L5\tcol1\tcol2\nT5\n", 0),
 			filePath: "main.go",
 			line:     5,
 			above:    0,

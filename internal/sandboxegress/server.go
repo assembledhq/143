@@ -187,9 +187,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, l Listener) {
 		Str("bridge", l.Bridge).
 		Str("client_ip", clientIP.String()).
 		Str("org_id", client.OrgID).
-		Str("container_id", client.ContainerID).
+		Str("sandbox_container_id", client.ContainerID).
 		Str("protocol", string(l.Protocol)).
-		Str("host", host).
+		// Not "host": Vector keeps that key for the Docker host name.
+		Str("dest_host", host).
 		Str("reason", decision.Reason).
 		Logger()
 
@@ -303,7 +304,7 @@ func (s *Server) LogKernelDrop(d KernelDrop) {
 		Str("bridge_if", d.In).
 		Str("client_ip", d.Src.String()).
 		Str("org_id", client.OrgID).
-		Str("container_id", client.ContainerID).
+		Str("sandbox_container_id", client.ContainerID).
 		Str("dst_ip", d.Dst.String()).
 		Str("protocol", strings.ToLower(d.Proto)).
 		Str("dst_port", d.DstPort).

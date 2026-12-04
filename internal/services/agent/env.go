@@ -858,7 +858,8 @@ func (e *AgentEnv) ResolveForModelWithCredential(ctx context.Context, orgID uuid
 			setAuthBlockedEnv(merged, block)
 		}
 		// No startup version checks or model catalog refreshes from pi.dev,
-		// which isn't on the egress allowlist (VIR-259).
+		// which isn't on the egress allowlist (VIR-259). Pi releases without
+		// the flag ignore it; their pi.dev requests are then blocked.
 		merged["PI_OFFLINE"] = "1"
 	case models.AgentTypeOpenCode:
 		cfg, credential, authoritative, lookupErr := e.resolveOpenCodeProviderConfigWithCredential(ctx, orgID, userID, modelOverride)

@@ -19,6 +19,7 @@ func TestSandboxEgressHosts(t *testing.T) {
 			"MEZMO_BASE_URL":     "http://10.1.2.3:8080",
 			"PAGERDUTY_API_URL":  "",
 			"GITHUB_TOKEN":       "https://ignored.example.com",
+			"REPO_THING_API_URL": "https://not-on-the-key-list.example.com",
 		},
 	)
 	assert.Equal(t, []string{"*.example.org", "143.example.com", "api.stripe.com", "llm-gateway.example.com"}, got,

@@ -296,6 +296,9 @@ services:
     devices:
       - /dev/kmsg:/dev/kmsg:r
     read_only: true
+    # The server image's healthcheck probes the API port; the proxy has none.
+    healthcheck:
+      disable: true
     environment:
       SANDBOX_EGRESS_BRIDGES: "143-sandbox=172.30.0.0/24,143-sandbox-static-egress=172.31.0.0/24:static"
     volumes:

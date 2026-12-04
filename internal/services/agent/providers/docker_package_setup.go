@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/assembledhq/143/internal/sandboxegress"
 	"github.com/google/uuid"
 	"io"
 	"os"
@@ -202,11 +203,11 @@ func npmSetupLabels(sb *agent.Sandbox, credentials []npmSetupCredential) map[str
 		SandboxLabelSessionID: sb.SessionID,
 		SandboxLabelCreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	registries := make(map[string]string, len(credentials))
-	for i, c := range credentials {
-		registries[fmt.Sprintf("NPM_REGISTRY_%d_BASE_URL", i)] = c.Registry
+	registries := make([]string, 0, len(credentials))
+	for _, c := range credentials {
+		registries = append(registries, sandboxegress.HostFromURL(c.Registry))
 	}
-	if hosts := SandboxEgressHosts(nil, registries); len(hosts) > 0 {
+	if hosts := SandboxEgressHosts(registries, nil); len(hosts) > 0 {
 		labels[SandboxLabelEgressHosts] = strings.Join(hosts, ",")
 	}
 	return labels

@@ -842,10 +842,26 @@ func sandboxContainerLabels(cfg agent.SandboxConfig, createdAt time.Time) map[st
 	return labels
 }
 
+// sandboxEgressURLEnvKeys are the sandbox env vars whose URL host the sandbox
+// may reach: the 143 API and endpoints an org admin configures for model
+// providers and integrations. An explicit list, so no other env value (for
+// example one a repository's configuration can influence) can widen egress.
+var sandboxEgressURLEnvKeys = []string{
+	"INTERNAL_API_URL",
+	"ANTHROPIC_BASE_URL",
+	"OPENAI_BASE_URL",
+	"OPENROUTER_BASE_URL",
+	"OPENCODE_BASE_URL",
+	"MEZMO_BASE_URL",
+	"PAGERDUTY_API_URL",
+	"SENTRY_BASE_URL",
+	"LINEAR_API_URL",
+	"CIRCLECI_BASE_URL",
+}
+
 // SandboxEgressHosts returns the extra egress hosts for a sandbox: the org's
-// egress_allowed_hosts plus the host of every *_BASE_URL / *_API_URL the
-// sandbox is configured with (org-configured model, registry and integration
-// endpoints), validated, de-duplicated and sorted.
+// egress_allowed_hosts plus the host of each configured endpoint in
+// sandboxEgressURLEnvKeys, validated, de-duplicated and sorted.
 func SandboxEgressHosts(orgHosts []string, env map[string]string) []string {
 	seen := map[string]struct{}{}
 	add := func(rule string) {
@@ -858,10 +874,8 @@ func SandboxEgressHosts(orgHosts []string, env map[string]string) []string {
 			add(rule)
 		}
 	}
-	for k, v := range env {
-		if strings.HasSuffix(k, "_BASE_URL") || strings.HasSuffix(k, "_API_URL") {
-			add(sandboxegress.HostFromURL(v))
-		}
+	for _, k := range sandboxEgressURLEnvKeys {
+		add(sandboxegress.HostFromURL(env[k]))
 	}
 	out := make([]string, 0, len(seen))
 	for h := range seen {

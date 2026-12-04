@@ -41,9 +41,9 @@ raw.githubusercontent.com
 release-assets.githubusercontent.com
 github-releases.githubusercontent.com
 media.githubusercontent.com
-# Git LFS object storage.
+# Git LFS object storage. (Not github-cloud.s3.amazonaws.com: S3 picks the
+# bucket from the Host header, so allowing that SNI would open other buckets.)
 github-cloud.githubusercontent.com
-github-cloud.s3.amazonaws.com
 
 # --- Package registries (repo bootstrap, preview installs, npm setup) ---
 registry.npmjs.org
