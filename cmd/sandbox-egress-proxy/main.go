@@ -144,11 +144,11 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 		}
 		gateway := subnet.Addr().Next() // Docker gives the bridge the first host address
 		for _, p := range []struct {
-			port  int
+			port  uint16
 			proto sandboxegress.Protocol
 		}{{tlsPort, sandboxegress.ProtocolTLS}, {httpPort, sandboxegress.ProtocolHTTP}} {
 			cfg.Listeners = append(cfg.Listeners, sandboxegress.Listener{
-				Addr:     netip.AddrPortFrom(gateway, uint16(p.port)),
+				Addr:     netip.AddrPortFrom(gateway, p.port),
 				Protocol: p.proto,
 				Bridge:   name,
 				Subnet:   subnet,
@@ -159,7 +159,8 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 
 	rules := sandboxegress.BaseRules()
 	allowlistFile := envOr2(getenv, "SANDBOX_EGRESS_ALLOWLIST_FILE", "/etc/143/sandbox-egress/allowlist")
-	if f, err := os.Open(allowlistFile); err == nil {
+	f, err := os.Open(allowlistFile) // #nosec G304 -- operator-configured path on the host
+	if err == nil {
 		extra, parseErr := sandboxegress.ParseAllowlistFile(f)
 		_ = f.Close()
 		if parseErr != nil {
@@ -191,16 +192,16 @@ func configFromEnv(getenv func(string) string) (proxyConfig, error) {
 	return cfg, nil
 }
 
-func portEnv(getenv func(string) string, key string, def int) (int, error) {
+func portEnv(getenv func(string) string, key string, def uint16) (uint16, error) {
 	v := strings.TrimSpace(getenv(key))
 	if v == "" {
 		return def, nil
 	}
-	p, err := strconv.Atoi(v)
-	if err != nil || p < 1 || p > 65535 {
+	p, err := strconv.ParseUint(v, 10, 16)
+	if err != nil || p == 0 {
 		return 0, fmt.Errorf("%s: invalid port %q", key, v)
 	}
-	return p, nil
+	return uint16(p), nil
 }
 
 func envOr(key, def string) string { return envOr2(os.Getenv, key, def) }
@@ -247,7 +248,8 @@ func staticEgressConfig(getenv func(string) string, defMark int, defIface string
 		}
 		checked = time.Now()
 		mark, iface = defMark, defIface
-		if data, err := os.ReadFile(path); err == nil {
+		data, err := os.ReadFile(path) // #nosec G304 -- operator-configured path on the host
+		if err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
 				if !ok {

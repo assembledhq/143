@@ -79,7 +79,8 @@ func OriginalDst(conn net.Conn) (netip.AddrPort, error) {
 	var sockErr error
 	err = raw.Control(func(fd uintptr) {
 		size := uint32(unsafe.Sizeof(sa))
-		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_IP, 80 /* SO_ORIGINAL_DST */, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&size)), 0)
+		// x/sys has no wrapper for SO_ORIGINAL_DST's sockaddr_in result.
+		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_IP, 80 /* SO_ORIGINAL_DST */, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&size)), 0) // #nosec G103 -- fixed-size sockaddr_in buffer
 		if errno != 0 {
 			sockErr = errno
 		}

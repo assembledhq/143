@@ -13,7 +13,7 @@ import (
 // FollowKernelDrops reads /dev/kmsg from its current end and calls fn for
 // every egress firewall log line until ctx is done.
 func FollowKernelDrops(ctx context.Context, path string, fn func(KernelDrop)) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- /dev/kmsg, or a test fixture
 	if err != nil {
 		return err
 	}

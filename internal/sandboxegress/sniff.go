@@ -60,7 +60,9 @@ func ReadTLSServerName(r io.Reader) (string, []byte, error) {
 	rec := &recordingReader{r: r}
 	var serverName string
 	var sawHello bool
-	err := tls.Server(readOnlyConn{r: rec}, &tls.Config{
+	// The handshake never completes: GetConfigForClient aborts it once the
+	// ClientHello is parsed, so no TLS session is negotiated here.
+	err := tls.Server(readOnlyConn{r: rec}, &tls.Config{ // #nosec G402 -- only parses the ClientHello
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			serverName = hello.ServerName
 			sawHello = true
