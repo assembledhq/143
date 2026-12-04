@@ -65,6 +65,9 @@ func (h *CodeReviewHandler) GetRepositoryPolicy(w http.ResponseWriter, r *http.R
 type repositoryOverrideSet map[string]json.RawMessage
 
 func (s *repositoryOverrideSet) UnmarshalJSON(raw []byte) error {
+	if *s != nil {
+		return &models.CodeReviewPolicyValidationError{Field: "set", Message: "set may be specified only once"}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
@@ -230,7 +233,7 @@ func (h *CodeReviewHandler) emitRepositoryPolicyAudit(r *http.Request, state mod
 	case edit.RestorePolicyID != nil:
 		action = models.AuditActionCodeReviewPolicyRestored
 		sourceValue = "restore"
-	case edit.Reset || state.EffectivePolicyID == nil || *state.EffectivePolicyID != *state.EditPolicyID:
+	case state.EditChangeKind != nil && *state.EditChangeKind == models.CodeReviewRepositoryPolicyReset:
 		action = models.AuditActionCodeReviewPolicyReset
 		sourceValue = "reset"
 	}

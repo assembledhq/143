@@ -82,11 +82,16 @@ func TestInternalMetaToolSourceCodeReviewHistoryUpdatePolicyArgumentErrors(t *te
 		{name: "config must not be empty", args: `{"config":"{}","expected_version":1,"reason":"r"}`, expected: "config must be a JSON object"},
 		{name: "expected_version required", args: `{"config":"{\"enabled\":true}","reason":"r"}`, expected: "expected_version is required"},
 		{name: "reason required", args: `{"config":"{\"enabled\":true}","expected_version":1}`, expected: "reason is required"},
+		{name: "repository scope even when versions match", args: `{"scope":"session_repository","config":"{\"enabled\":false}","expected_version":1,"reason":"r"}`, expected: `unknown field "scope"`},
+		{name: "repository identity rejected", args: `{"repository_id":"mock","config":"{\"enabled\":false}","expected_version":1,"reason":"r"}`, expected: `unknown field "repository_id"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			source := NewInternalMetaToolSource(staticToolSource{}, "token", "https://143.dev")
+			source := newInternalMetaHTTPTestSource(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("invalid policy arguments must not reach the organization PUT")
+				w.WriteHeader(http.StatusOK)
+			}))
 			result := source.CallTool(context.Background(), "code_review_history_update_policy", json.RawMessage(tt.args))
 			require.True(t, result.IsError, "invalid arguments should fail before hitting the API")
 			require.Contains(t, result.Content[0].Text, tt.expected, "error should explain the invalid argument")

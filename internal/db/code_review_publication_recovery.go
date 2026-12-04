@@ -3,11 +3,10 @@ package db
 import (
 	"context"
 	"errors"
-
-	"github.com/jackc/pgx/v5"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // CodeReviewPublicationReconciliationWindow is measured from creation, not the last retry. An
