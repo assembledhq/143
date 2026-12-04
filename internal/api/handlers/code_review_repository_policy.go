@@ -61,39 +61,13 @@ func (h *CodeReviewHandler) GetRepositoryPolicy(w http.ResponseWriter, r *http.R
 	writeRepositoryPolicy(w, state, h.PolicyCapabilities())
 }
 
-// repositoryOverrideSet detects duplicate keys before decoding operations into a map.
 type repositoryOverrideSet map[string]json.RawMessage
 
 func (s *repositoryOverrideSet) UnmarshalJSON(raw []byte) error {
-	if *s != nil {
-		return &models.CodeReviewPolicyValidationError{Field: "set", Message: "set may be specified only once"}
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
+	if len(raw) == 0 || raw[0] != '{' {
 		return &models.CodeReviewPolicyValidationError{Field: "set", Message: "set must be an object"}
 	}
-	values := make(map[string]json.RawMessage)
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		key, ok := token.(string)
-		if !ok {
-			return &models.CodeReviewPolicyValidationError{Field: "set", Message: "expected a policy setting key"}
-		}
-		if _, exists := values[key]; exists {
-			return &models.CodeReviewPolicyValidationError{Field: key, Message: "duplicate policy setting"}
-		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return err
-		}
-		values[key] = value
-	}
-	*s = values
-	return nil
+	return json.Unmarshal(raw, (*map[string]json.RawMessage)(s))
 }
 
 type repositoryPolicyExpectedRevision struct {
@@ -106,6 +80,56 @@ type repositoryPolicyEditRequest struct {
 	Set              repositoryOverrideSet             `json:"set"`
 	Inherit          []string                          `json:"inherit"`
 	Source           models.CodeReviewPolicyEditSource `json:"source"`
+}
+
+func (r *repositoryPolicyEditRequest) UnmarshalJSON(raw []byte) error {
+	members := json.NewDecoder(bytes.NewReader(raw))
+	members.UseNumber()
+	if err := validateRepositoryPolicyJSONMembers(members); err != nil {
+		return err
+	}
+	type request repositoryPolicyEditRequest
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*request)(r))
+}
+
+// Scan object members before typed decoding can merge or overwrite values.
+func validateRepositoryPolicyJSONMembers(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			token, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key := token.(string) // JSON object keys are strings.
+			// encoding/json accepts case-insensitive aliases for struct fields.
+			foldedKey := strings.ToLower(strings.ToUpper(key))
+			if _, duplicate := seen[foldedKey]; duplicate {
+				return &models.CodeReviewPolicyValidationError{Field: foldedKey, Message: "duplicate policy request member"}
+			}
+			seen[foldedKey] = struct{}{}
+			if err := validateRepositoryPolicyJSONMembers(decoder); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for decoder.More() {
+			if err := validateRepositoryPolicyJSONMembers(decoder); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = decoder.Token()
+	return err
 }
 
 func (h *CodeReviewHandler) PatchRepositoryPolicy(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +189,6 @@ func (h *CodeReviewHandler) editRepositoryPolicy(w http.ResponseWriter, r *http.
 	}
 	var req repositoryPolicyEditRequest
 	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		var validation *models.CodeReviewPolicyValidationError
 		if errors.As(err, &validation) {

@@ -11016,7 +11016,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
-      "source_sha256": "83a3c65a0ad9c43db1f9483a9be0ac273f7c61223cd744df7b17e28d6b62163e",
+      "source_sha256": "fb39bf3f91efb041104831497702dd84c37980515c80ff1a1ce55602f6c5edfe",
       "operation": "Publish a saved review or reconcile its GitHub receipt",
       "owner": "Code review publication worker",
       "predicate": "Check the current repository policy after external evidence capture and live approval checks, under the shared organization and repository publication policy fences. Assessment jobs also verify generation, input digest, state and lease.",

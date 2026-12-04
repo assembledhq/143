@@ -171,6 +171,69 @@ approval. Select a rollback release that can resolve repository policy, apply
 organization changes to customized repositories, authorize historical reads by
 scope and honor recovered approvals.
 
+#### Cut over legacy rolling review publishers
+
+This step applies to installations where the outgoing worker can publish legacy
+approvals by editing a previous GitHub review and then sending a separate formal
+approval. Deployments with no such traffic can use the normal worker rollout.
+The repository settings write flag only governs policy edits. A normal rolling
+deploy starts candidate workers before it retires old generations, and the
+retirement check cannot account for publication retries queued without an owner.
+
+Before starting candidate workers, pause intake for the affected legacy review
+paths, including automatic review requests and manual retries, while the
+outgoing workers can still finish their owned reviews and due retries. Leave
+unrelated queues serving. Confirm no new affected review is admitted and inspect
+both active jobs and recently ended attempts. Run this read-only query for each
+affected organization. Set `org_id` and `inspect_since` as psql variables, with
+the latter covering the incident or rollout preparation window.
+
+```sql
+SELECT j.id AS job_id, j.status AS job_status, j.run_at, j.lease_expires_at,
+       m.repository_id, m.pull_request_id, m.session_id, m.head_sha,
+       m.review_output_key, m.status AS review_status, m.github_review_id,
+       j.payload->>'existing_github_review_id' AS rolling_review_id
+FROM jobs AS j
+JOIN code_review_session_metadata AS m
+  ON m.org_id = j.org_id AND m.session_id::text = j.payload->>'session_id'
+WHERE j.org_id = :'org_id'::uuid
+  AND j.job_type = 'run_code_review'
+  AND j.payload->>'existing_github_review_id' IS NOT NULL
+  AND NOT (j.payload ? 'legacy_publication')
+  AND NOT EXISTS (
+    SELECT 1 FROM code_review_revision_assessments AS a
+    WHERE a.org_id = m.org_id AND a.session_id = m.session_id
+      AND a.review_scope = 'full'
+  )
+  AND m.status <> 'completed'
+  AND (j.status IN ('pending', 'running') OR j.updated_at >= :'inspect_since'::timestamptz)
+ORDER BY j.updated_at DESC, j.id;
+```
+
+A queued job can already have written a summary, and the lack of a lease or
+stored GitHub review ID does not prove it never wrote. For each candidate,
+verify the current PR head, the GitHub App and rolling review ID, the original
+output marker, and any separately tagged formal approval on that same head.
+Let supported recovery settle a confirmed receipt. If the approving summary
+is present and the formal receipt is missing, keep the affected cutover
+blocked while resolving the original attempt. Restore a verified previous
+summary only with affirmative evidence the formal POST never started. Keep
+ambiguous attempts read-only for operator investigation. A fresh approval
+requires current eligibility.
+
+Resume the affected intake after all candidate attempts have settled or been
+shown never to have modified GitHub, no outgoing worker can claim new legacy
+publication work, and the upgraded worker is healthy. Keep the original jobs,
+markers, and receipts during the transition.
+
+#### Migration 399 lock contention
+
+Migration 399 retries its table locks together for up to 30 seconds in either
+direction. Between attempts it releases every partial lock so existing reviews
+and repository deletions can finish. If contention exhausts that window,
+inspect the migration error and ledger before retrying. The recovery procedure
+below applies only to the two named downgrade refusals.
+
 #### Recovering after migration 399 refuses a downgrade
 
 If `migrate down` starts at clean version 399 and reports `repository code review

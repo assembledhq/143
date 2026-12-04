@@ -137,7 +137,7 @@ export function updatePolicyDraft(
   draft: RepositoryPolicyDraft | undefined,
   key: string,
   operation: { type: "set"; value: unknown; source?: FieldEditSource } | { type: "inherit" },
-): RepositoryPolicyDraft {
+): RepositoryPolicyDraft | undefined {
   const set = { ...draft?.set };
   const fieldSources = { ...draft?.fieldSources };
   const inherit = (draft?.inherit ?? []).filter((item) => item !== key);
@@ -152,7 +152,9 @@ export function updatePolicyDraft(
       fieldSources[key] = "manual";
     }
   }
-  return { expected_revision: draft?.expected_revision ?? policy.revision, set, inherit, fieldSources };
+  return Object.keys(set).length || inherit.length
+    ? { expected_revision: draft?.expected_revision ?? policy.revision, set, inherit, fieldSources }
+    : undefined;
 }
 
 export function repositoryPolicyPatch({ expected_revision, set, inherit, fieldSources }: RepositoryPolicyDraft): RepositoryPolicyPatch {
