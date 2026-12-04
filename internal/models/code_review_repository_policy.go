@@ -19,16 +19,17 @@ type CodeReviewRepositoryPolicyRevision struct {
 }
 
 type CodeReviewRepositoryPolicy struct {
-	RepositoryID           uuid.UUID                          `json:"repository_id"`
-	Config                 CodeReviewPolicyConfig             `json:"config"`
-	OrganizationConfig     CodeReviewPolicyConfig             `json:"organization_config"`
-	OverriddenKeys         []string                           `json:"overridden_keys"`
-	Revision               CodeReviewRepositoryPolicyRevision `json:"revision"`
-	EffectivePolicyID      *uuid.UUID                         `json:"effective_policy_id"`
-	EffectivePolicyVersion *int                               `json:"effective_policy_version"`
-	Capabilities           map[string]bool                    `json:"capabilities"`
-	EditPolicyID           *uuid.UUID                         `json:"-"`
-	ChangedKeys            []string                           `json:"-"`
+	RepositoryID           uuid.UUID                             `json:"repository_id"`
+	Config                 CodeReviewPolicyConfig                `json:"config"`
+	OrganizationConfig     CodeReviewPolicyConfig                `json:"organization_config"`
+	OverriddenKeys         []string                              `json:"overridden_keys"`
+	Revision               CodeReviewRepositoryPolicyRevision    `json:"revision"`
+	EffectivePolicyID      *uuid.UUID                            `json:"effective_policy_id"`
+	EffectivePolicyVersion *int                                  `json:"effective_policy_version"`
+	Capabilities           map[string]bool                       `json:"capabilities"`
+	EditPolicyID           *uuid.UUID                            `json:"-"`
+	EditChangeKind         *CodeReviewRepositoryPolicyChangeKind `json:"-"`
+	ChangedKeys            []string                              `json:"-"`
 }
 
 // CodeReviewRepositoryPolicyRevisionChange identifies the child revision

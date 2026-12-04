@@ -468,6 +468,7 @@ func (s *CodeReviewStore) EditRepositoryReviewPolicy(
 	}
 	result := state.forEditor(repoID)
 	result.EditPolicyID = &record.ID
+	result.EditChangeKind = record.RepositoryChangeKind
 	result.ChangedKeys = changedKeys
 	return result, nil
 }
