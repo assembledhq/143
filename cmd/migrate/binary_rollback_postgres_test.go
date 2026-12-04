@@ -295,8 +295,12 @@ func TestRepositoryPolicyMigrationLockOrderPostgres(t *testing.T) {
 					  AND query LIKE '%DO $acquire_review_policy_locks$%')`).Scan(&retrying)
 				return err == nil && retrying
 			}, 5*time.Second, 10*time.Millisecond, "observe the migration backing off after the lock conflict")
-			_, err = tx.Exec(ctx, "LOCK TABLE "+tt.secondLock+" NOWAIT")
-			require.NoError(t, err, "the serving transaction can take its second lock while the migration backs off")
+			// A retry can briefly acquire a partial lock after the observer sees
+			// PgSleep. Allow that short retry while bounding a retained lock.
+			_, err = tx.Exec(ctx, "SET LOCAL lock_timeout = '500ms'")
+			require.NoError(t, err, "bound the serving transaction's second lock wait")
+			_, err = tx.Exec(ctx, "LOCK TABLE "+tt.secondLock)
+			require.NoError(t, err, "the migration must release partial locks so the serving transaction can take its second lock")
 			require.NoError(t, tx.Rollback(ctx), "release both locks held by the serving transaction")
 
 			select {
