@@ -92,7 +92,7 @@ func TestLoad_UsesDefaults(t *testing.T) {
 	require.True(t, cfg.PagerDutyIntegrationEnabled, "Load should enable PagerDuty integration by default")
 	require.True(t, cfg.CodeReviewDisputeReassessmentsEnabled, "Load should enable guarded dispute reassessments by default")
 	require.Equal(t, 1000, cfg.CodeReviewDisputeMaxActiveReassessments, "Load should retain a positive operator-wide reassessment ceiling by default")
-	require.Equal(t, 2, cfg.CodeReviewCodexReviewsPerCredential, "Load should pace Codex review admission per subscription by default")
+	require.Equal(t, 9, cfg.CodeReviewCodexReviewsPerCredential, "Load should pace Codex review admission per subscription by default")
 	require.True(t, cfg.AgentPRPublicationEnabled, "Load should enable agent PR publication after staged rollout")
 	require.True(t, cfg.AgentPRPromptEnabled, "Load should enable the agent PR prompt after staged rollout")
 	require.True(t, cfg.PrePRReviewEnabled, "Load should enable pre-PR review after staged rollout")
