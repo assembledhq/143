@@ -1441,6 +1441,18 @@ func (h *SessionHandler) PublishChangesetStack(w http.ResponseWriter, r *http.Re
 		writeError(w, r, http.StatusConflict, "EMPTY_STACK", "the session has no publishable pull requests")
 		return
 	}
+	// A draft split leaves the primary holding the whole unsplit diff, so
+	// publishing now could open a pull request for files meant for another
+	// changeset or for omission. Refuse before recording any intent.
+	draftSplit, err := h.changesetStore.HasDraftSplit(r.Context(), orgID, sessionID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "SPLIT_STATUS_FAILED", "failed to load split status", err)
+		return
+	}
+	if draftSplit {
+		writeError(w, r, http.StatusConflict, "SPLIT_NOT_ACCEPTED", "accept the split before publishing the stack")
+		return
+	}
 	var req struct {
 		Draft      *bool  `json:"draft"`
 		AuthorMode string `json:"author_mode"`

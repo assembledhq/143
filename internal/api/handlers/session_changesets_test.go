@@ -178,6 +178,7 @@ func TestSessionHandlerPublishChangesetStackUsesCoordinator(t *testing.T) {
 				"main", "main", &firstBranch, nil, &firstHead, nil, nil, &firstWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now).
 			AddRow(secondID, orgID, sessionID, false, 1, "Second", "", models.ChangesetStatusReady,
 				firstBranch, firstBranch, &secondBranch, &firstID, &secondHead, nil, nil, &secondWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now))
+	expectDraftSplit(mock, orgID, sessionID, false)
 	coordinator := &internalPRCoordinatorStub{result: &publicationintent.PublicationIntentResult{
 		Status: publicationintent.ResultPRQueued, SessionID: sessionID,
 	}}
@@ -226,6 +227,7 @@ func TestSessionHandlerPublishChangesetStackReportsPartialRejection(t *testing.T
 				"main", "main", &firstBranch, nil, &firstHead, nil, nil, &firstWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now).
 			AddRow(secondID, orgID, sessionID, false, 1, "Second", "", models.ChangesetStatusReady,
 				firstBranch, firstBranch, &secondBranch, &firstID, &secondHead, nil, nil, &secondWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now))
+	expectDraftSplit(mock, orgID, sessionID, false)
 	coordinator := &internalPRCoordinatorStub{
 		result:     &publicationintent.PublicationIntentResult{Status: publicationintent.ResultPRQueued, SessionID: sessionID},
 		failOnCall: 2,
@@ -272,6 +274,7 @@ func TestSessionHandlerPublishChangesetStackRejectsBeforeAnyIntent(t *testing.T)
 		WillReturnRows(pgxmock.NewRows(sessionChangesetColumns).
 			AddRow(firstID, orgID, sessionID, true, 0, "First", "", models.ChangesetStatusReady,
 				"main", "main", &firstBranch, nil, &firstHead, nil, nil, &firstWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now))
+	expectDraftSplit(mock, orgID, sessionID, false)
 	coordinator := &internalPRCoordinatorStub{
 		failOnCall: 1,
 		failWith:   &publicationintent.Error{Code: publicationintent.ErrorSessionNotEligible, Err: errors.New("session cannot create a new pull request")},
@@ -288,6 +291,53 @@ func TestSessionHandlerPublishChangesetStackRejectsBeforeAnyIntent(t *testing.T)
 	require.Equal(t, http.StatusConflict, w.Code, "an entirely rejected stack should keep the typed conflict: %s", w.Body.String())
 	require.Contains(t, w.Body.String(), string(publicationintent.ErrorSessionNotEligible), "the conflict should retain the coordinator's error code")
 	require.NoError(t, mock.ExpectationsWereMet(), "stack endpoint should consume the scoped session and changeset queries")
+}
+
+func expectDraftSplit(mock pgxmock.PgxPoolIface, orgID, sessionID uuid.UUID, draft bool) {
+	mock.ExpectQuery("(?s)SELECT EXISTS .*FROM session_changeset_split_plans.*status = 'draft'").
+		WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID}).
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(draft))
+}
+
+// Until a split is accepted the primary still holds the whole session diff,
+// so publishing the stack would open a pull request for the unsplit work.
+func TestSessionHandlerPublishChangesetStackRejectsDraftSplit(t *testing.T) {
+	t.Parallel()
+
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err, "test should create database mock")
+	t.Cleanup(mock.Close)
+	orgID, sessionID := uuid.New(), uuid.New()
+	primaryID, childID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	mock.ExpectQuery("SELECT .+ FROM sessions").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionColumns).AddRow(retrySessionRow(
+			sessionID, orgID, models.SessionStatusCompleted, nil, nil, models.SandboxStateSnapshotted, nil, now,
+		)...))
+	primaryBranch, childBranch, childWorktree := "143/primary", "143/child", "/workspace/child"
+	mock.ExpectQuery("SELECT .*FROM session_changesets").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(sessionChangesetColumns).
+			AddRow(primaryID, orgID, sessionID, true, 0, "Primary", "", models.ChangesetStatusReady,
+				"main", "main", &primaryBranch, nil, nil, nil, nil, nil, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now).
+			AddRow(childID, orgID, sessionID, false, 1, "Child", "", models.ChangesetStatusReady,
+				primaryBranch, primaryBranch, &childBranch, &primaryID, nil, nil, nil, &childWorktree, nil, nil, nil, nil, false, models.PRCreationStateIdle, nil, now, now))
+	expectDraftSplit(mock, orgID, sessionID, true)
+	coordinator := &internalPRCoordinatorStub{result: &publicationintent.PublicationIntentResult{
+		Status: publicationintent.ResultPRQueued, SessionID: sessionID,
+	}}
+	h := newSessionHandler(t, mock)
+	h.SetChangesetStore(db.NewSessionChangesetStore(mock))
+	h.SetPublicationIntentCoordinator(coordinator, true)
+	req := changesetRequest(http.MethodPost, "/sessions/"+sessionID.String()+"/changesets/publish-stack", sessionID.String(), nil, orgID, `{"author_mode":"auto"}`)
+	req = req.WithContext(middleware.WithActiveRole(req.Context(), string(models.RoleMember)))
+	w := httptest.NewRecorder()
+
+	h.PublishChangesetStack(w, req)
+
+	require.Equal(t, http.StatusConflict, w.Code, "a draft split should block stack publication: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "SPLIT_NOT_ACCEPTED", "the conflict should tell the caller to accept the split first")
+	require.Empty(t, coordinator.requests, "no changeset, the primary included, should get a publication intent")
+	require.NoError(t, mock.ExpectationsWereMet(), "stack endpoint should check the split before recording intents")
 }
 
 func TestSessionHandlerListChangesetsHandlesSessionLookupErrors(t *testing.T) {
