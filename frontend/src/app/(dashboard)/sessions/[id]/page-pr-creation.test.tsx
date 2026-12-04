@@ -241,8 +241,9 @@ describe('SessionDetailPage PR creation', () => {
         status: 'external_update_detected',
         target_branch: 'main',
         base_branch: 'main',
+        // The primary pull request uses the session workspace, so the API
+        // never reports a worktree_path for it.
         working_branch: '143/session-branch',
-        worktree_path: '/workspace/session',
         created_at: '2026-07-15T12:00:00Z',
         updated_at: '2026-07-15T12:00:00Z',
       }],
@@ -268,6 +269,9 @@ describe('SessionDetailPage PR creation', () => {
     await user.click(within(notice).getByRole('button', { name: 'Reconcile with agent' }));
     const composer = await screen.findByPlaceholderText('Send a follow-up message...');
     expect((composer as HTMLTextAreaElement).value).toContain(`143-tools changesets import-remote --changeset ${changesetID}`);
+    // Messages that target a changeset must name a materialized worktree;
+    // the primary is edited in the session workspace, so it is not targeted.
+    expect(screen.queryByTestId('composer-changeset-target')).not.toBeInTheDocument();
   });
 
   it('shows durable publication recovery state while GitHub reconciliation is active', async () => {

@@ -6458,7 +6458,10 @@ export function SessionDetailContent({ id }: { id: string }) {
     : null;
   const requestSelectedChangesetRecovery = () => {
     if (!selectedChangeset || !selectedChangesetRecoveryMessage) return;
-    setComposerChangesetID(selectedChangeset.id);
+    // Only split pull requests have their own worktree; the agent edits the
+    // primary in the session workspace, and the message API rejects a target
+    // changeset that has no worktree.
+    setComposerChangesetID(selectedBranchChangesetID ?? null);
     setComposerMessage(selectedChangesetRecoveryMessage);
     focusComposerFromKeyboard();
   };
