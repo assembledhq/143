@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/assembledhq/143/internal/crypto"
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/services/packagecredentials"
+	"github.com/golang-migrate/migrate/v4"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -238,6 +241,77 @@ func TestHistoricalApprovalRuntimeRollbackPostgres(t *testing.T) {
 		FROM code_review_session_metadata WHERE org_id=$1 AND id=$2`, fixture.org, review).Scan(&verified, &unknown),
 		"the rollback refusal must preserve the review and its evidence")
 	require.True(t, verified && unknown, "GitHub approval and the unknown local verdict must both survive")
+}
+
+func TestRepositoryPolicyDowngradeSeesApprovalCommittedDuringLockRetryPostgres(t *testing.T) {
+	t.Parallel()
+	migration, observer := newContentMigrationPostgres(t, false)
+	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "install schema 399")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	fixture := seedCallerIntentMigrationLegacy(t, ctx, observer)
+	review := seedCallerDispatchStatusMigrationMetadata(t, ctx, observer, fixture)
+	writer, err := pgx.ConnectConfig(ctx, observer.Config())
+	require.NoError(t, err, "open a separate approval recovery writer")
+	t.Cleanup(func() { require.NoError(t, writer.Close(context.Background()), "close the recovery writer") })
+	tx, err := writer.Begin(ctx)
+	require.NoError(t, err, "begin a concurrent approval recovery")
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	_, err = tx.Exec(ctx, `UPDATE code_review_session_metadata
+		SET status='completed', github_review_id=42, completed_at=now(), provider_approval_verified=true
+		WHERE org_id=$1 AND id=$2`, fixture.org, review)
+	require.NoError(t, err, "hold an uncommitted historical approval while the downgrade starts")
+
+	isolated, err := contentMigrationDatabaseURL(os.Getenv("TEST_DATABASE_URL"), observer.Config().Database)
+	require.NoError(t, err, "target the same disposable database for rollback")
+	dsn, err := url.Parse(isolated)
+	require.NoError(t, err, "parse the migration connection")
+	options := dsn.Query()
+	options.Set("default_transaction_isolation", "repeatable read")
+	dsn.RawQuery = options.Encode()
+	source, err := filepath.Abs("../../migrations")
+	require.NoError(t, err, "find the actual migration SQL")
+	downgrade, err := migrate.New("file://"+source, dsn.String())
+	require.NoError(t, err, "open the actual migration driver with a repeatable-read default")
+	t.Cleanup(func() {
+		sourceErr, dbErr := downgrade.Close()
+		require.NoError(t, sourceErr, "close the downgrade source")
+		require.NoError(t, dbErr, "close the downgrade driver")
+	})
+	done := make(chan struct{})
+	var downgradeErr error
+	go func() {
+		defer close(done)
+		downgradeErr = downgrade.Steps(-1)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("downgrade did not finish after the writer unlocked")
+		}
+	})
+	require.Eventually(t, func() bool {
+		var retrying bool
+		err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname=current_database() AND wait_event='PgSleep'
+			  AND query LIKE '%DO $acquire_review_policy_locks$%')`).Scan(&retrying)
+		return err == nil && retrying
+	}, 5*time.Second, 10*time.Millisecond, "observe the downgrade retrying the table locks")
+	require.NoError(t, tx.Commit(ctx), "commit historical approval after the downgrade's first lock attempt")
+	select {
+	case <-done:
+		require.ErrorContains(t, downgradeErr, "verified historical code review approvals are durable",
+			"the downgrade guard must use a snapshot that includes the writer's commit")
+	case <-ctx.Done():
+		t.Fatal("downgrade did not finish before the test deadline")
+	}
+	requireCallerIntentMigrationLedger(t, ctx, migration, observer, repositoryPolicySchemaVersion-1, true)
+	var retained bool
+	require.NoError(t, observer.QueryRow(ctx, `SELECT provider_approval_verified
+		FROM code_review_session_metadata WHERE org_id=$1 AND id=$2`, fixture.org, review).Scan(&retained),
+		"verify the approval column and row survived the refused downgrade")
+	require.True(t, retained, "the concurrent approval is durable")
 }
 
 func TestRepositoryPolicyMigrationLockOrderPostgres(t *testing.T) {
