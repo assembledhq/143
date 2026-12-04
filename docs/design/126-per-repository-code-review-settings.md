@@ -4,9 +4,9 @@
 
 ## Implementation status
 
-The dashboard, repository policy API, versioned storage and runtime readers implement the contracts below. Organization settings keep their existing autosave behavior. Repository changes use **Save repository changes** so an administrator can review all affected settings and apply dependent edits together. Reset and restore previews use `POST /reset/preview` and `POST /versions/{policy_id}/restore/preview` under the repository policy route.
+Migration 399 adds repository policy storage and verified historical approval evidence. The model supports typed override composition, and downgrade checks protect the newly stored history. The versioned writers, runtime policy readers, API and dashboard described below are pending.
 
-Repository writes default to disabled. The remaining release step is to deploy schema 399 and compatible API and worker binaries, record the minimum rollback release, then enable `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED` on the serving API. The [rollback procedure](../self-hosting/inactive-lifecycle-rollback.md) describes the schema and binary constraints.
+Deploy schema 399 and compatible API and worker binaries before enabling repository writes. Record the compatible release as the minimum rollback target. The [rollback procedure](../self-hosting/inactive-lifecycle-rollback.md) describes the schema and binary constraints.
 
 ## Product decision
 
