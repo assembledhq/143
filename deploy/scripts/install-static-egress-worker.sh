@@ -133,11 +133,22 @@ egress_mode() {
 egress_proxy_listening() {
   ss -Hltn 2>/dev/null | awk '{print $4}' | grep -qxE "(${EGRESS_GATEWAY//./\\.}|0\.0\.0\.0|\*):3130"
 }
+# A maintenance deploy asks for the proxy-dependent probe to be deferred
+# (it recreates the proxy afterwards and probes through the replacement in
+# sandbox-egress-gate.sh, which clears this request first).
+PROBE_DEFER_REQUEST="${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"
+defer_requested() {
+  local ts
+  ts="$(cat "$PROBE_DEFER_REQUEST" 2>/dev/null || true)"
+  [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+  [ $(( $(date +%s) - ts )) -le 7200 ] # ignore a request left by a deploy that died
+}
 PROBE_VIA_PROXY=false
 [ "$(egress_mode)" != off ] && PROBE_VIA_PROXY=true
 PROBE_DEFERRED=false
-if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_VIA_PROXY" = true ] && ! egress_proxy_listening; then
-  echo "WARNING: sandbox egress goes through sandbox-egress-proxy, which isn't listening yet; deferring the static egress probe until the proxy starts." >&2
+if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ] && [ "$PROBE_VIA_PROXY" = true ] \
+  && { ! egress_proxy_listening || defer_requested; }; then
+  echo "WARNING: sandbox egress goes through sandbox-egress-proxy, which isn't listening yet or is about to be replaced; deferring the static egress probe until the new proxy is up." >&2
   PROBE_DEFERRED=true
   mkdir -p "$(dirname "$PROBE_DEFERRED_MARKER")"
   touch "$PROBE_DEFERRED_MARKER"

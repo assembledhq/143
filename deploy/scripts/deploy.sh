@@ -145,6 +145,16 @@ esac
 
 printf '%s %s\n' "$DEPLOY_MODE" "$(date +%s)" > "$DEPLOY_MODE_FILE"
 trap 'rm -f "$DEPLOY_MODE_FILE"' EXIT
+# A maintenance deploy recreates sandbox-egress-proxy after this
+# reconciliation and then runs sandbox-egress-gate.sh, which probes static
+# egress through the replacement. Ask reconciliation to defer the
+# proxy-dependent probe so a broken old proxy can't stop the deploy that
+# replaces it. Routine deploys keep the proxy, so they probe through it now.
+if [ "$DEPLOY_MODE" = maintenance ]; then
+  date +%s > /opt/143/.static-egress-probe-defer
+else
+  rm -f /opt/143/.static-egress-probe-defer
+fi
 sudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox
 REMOTE
 }

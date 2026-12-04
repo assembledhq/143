@@ -1407,7 +1407,7 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	data, err := os.ReadFile("scripts/install-static-egress-worker.sh")
 	require.NoError(t, err)
 	script := string(data)
-	deferIdx := strings.Index(script, "if [ \"${STATIC_EGRESS_SKIP_PROBES:-false}\" != \"true\" ] && [ \"$PROBE_VIA_PROXY\" = true ] && ! egress_proxy_listening; then")
+	deferIdx := strings.Index(script, "  && { ! egress_proxy_listening || defer_requested; }; then")
 	probeIdx := strings.Index(script, "if ! observed_ip=\"$(docker run --rm --network \"$STATIC_EGRESS_NETWORK\"")
 	earlyExit := strings.Index(script, "if [ \"$PROBE_DEFERRED\" = true ]; then")
 	capabilityIdx := strings.Index(script, "tmp_capability=\"${CAPABILITY_FILE}.tmp\"")
@@ -1419,6 +1419,7 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, earlyExit, capabilityIdx, "a deferred probe exits before rewriting the capability file")
 	require.Contains(t, script, `EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"`, "same mode file as sandbox-firewall.sh")
 	require.Contains(t, script, `[ "$(egress_mode)" != off ] && PROBE_VIA_PROXY=true`, "log and enforce both probe through the proxy")
+	require.Contains(t, script, `PROBE_DEFER_REQUEST="${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"`, "a maintenance deploy's request defers the proxy-dependent probe")
 	require.Contains(t, script, `probe_connect_to="${EGRESS_GATEWAY}:3130"`, "the probe connects to the proxy explicitly, proving the proxied route")
 	require.Contains(t, script, `--connect-to "$host:443:$PROBE_CONNECT_TO"`)
 	recordIdx := strings.Index(script, "STATIC_EGRESS_WG_INTERFACE=${WG_INTERFACE}")
@@ -1442,6 +1443,9 @@ func TestStaticEgressProbeDefersWhileEnforcedProxyIsDown(t *testing.T) {
 	require.Less(t, recreate, gate, "the gate runs once the replacement proxy has been started")
 	require.Less(t, gate, rolling, "and before the worker rollout")
 	require.Contains(t, d, `scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh"`, "deploy ships the gate")
+	reconcileFn := d[strings.Index(d, "run_worker_host_reconcile() {"):strings.Index(d, "remote_shell_quote() {")]
+	require.Contains(t, reconcileFn, "if [ \"$DEPLOY_MODE\" = maintenance ]; then\n  date +%s > /opt/143/.static-egress-probe-defer\nelse\n  rm -f /opt/143/.static-egress-probe-defer\nfi\nsudo -n /opt/143/deploy/scripts/reconcile-worker-host.sh 143-sandbox",
+		"maintenance reconciliation defers the proxy-dependent probe (the gate runs it through the replacement); routine reconciliation probes now")
 	require.Contains(t, d, "mv /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh")
 
 	// Fresh provisioning and cloud-init start the proxy, run the gate, and
@@ -1512,7 +1516,9 @@ func TestSandboxEgressGate(t *testing.T) {
 				"RECONCILE_WORKER_HOST="+reconcile,
 				"DEPLOY_MODE=maintenance",
 				"DEPLOY_MODE_FILE="+filepath.Join(dir, "deploy-mode"),
+				"STATIC_EGRESS_PROBE_DEFER_REQUEST="+filepath.Join(dir, "defer-request"),
 			)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "defer-request"), []byte("1\n"), 0o644))
 			out, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
 				require.Error(t, err, string(out))
@@ -1524,6 +1530,10 @@ func TestSandboxEgressGate(t *testing.T) {
 			require.Equal(t, tc.wantReconcile, statErr == nil, "reconciliation called: %s", out)
 			_, modeErr := os.Stat(filepath.Join(dir, "deploy-mode"))
 			require.True(t, os.IsNotExist(modeErr), "the deploy-mode handoff file is removed")
+			if !strings.Contains(tc.wantErr, "listening") {
+				_, reqErr := os.Stat(filepath.Join(dir, "defer-request"))
+				require.True(t, os.IsNotExist(reqErr), "the gate clears the deploy's defer request before probing")
+			}
 		})
 	}
 }

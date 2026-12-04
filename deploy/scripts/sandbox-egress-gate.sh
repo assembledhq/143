@@ -48,6 +48,10 @@ until proxy_listening; do
 done
 echo "sandbox-egress-proxy is listening on both sandbox bridges."
 
+# The deploy's request to defer the proxy-dependent probe has done its job:
+# the probe runs now (below), through this proxy.
+rm -f "${STATIC_EGRESS_PROBE_DEFER_REQUEST:-/opt/143/.static-egress-probe-defer}"
+
 if [ ! -e "$PROBE_DEFERRED_MARKER" ] && [ ! -e "$CAPABILITY_FILE" ]; then
   exit 0 # not a static-egress worker
 fi
