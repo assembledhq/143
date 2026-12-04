@@ -170,6 +170,51 @@ describe("useAutosave", () => {
     }
   });
 
+  it("expires an old visit's unsent edit and orders the returning workspace's writes after its outstanding request", async () => {
+    const previous = getActiveOrgId();
+    setActiveOrgId("org-a");
+    const returningClient = new QueryClient();
+    const key = ["settings"];
+    const routing = (value: boolean) => ({ settings: { opencode_routing: { require_openrouter: value } } });
+    const initial = { settings: { max_session_duration_seconds: 3600 } };
+    const writes: Array<{ org: string | null; patch: unknown }> = [];
+    let release!: () => void;
+    const firstResponse = new Promise<void>((resolve) => { release = resolve; });
+    let settings = { ...initial.settings, ...routing(true).settings };
+    server.use(http.patch("/api/v1/settings", async ({ request }) => {
+      const patch = await request.json() as { settings: Partial<typeof settings> };
+      writes.push({ org: request.headers.get("X-Active-Org-ID"), patch });
+      if (writes.length === 1) await firstResponse;
+      settings = { ...settings, ...patch.settings };
+      return HttpResponse.json({ data: { id: "org-a", settings } });
+    }));
+    try {
+      queryClient.setQueryData(key, { data: { id: "org-a", settings: routing(true).settings } });
+      const first = renderHook(useOrgSettingsAutosave, { wrapper: makeWrapper(queryClient) });
+      act(() => first.result.current.save(initial));
+      await waitFor(() => expect(writes).toEqual([{ org: "org-a", patch: initial }]));
+      act(() => first.result.current.save(routing(false)));
+      first.unmount();
+      act(() => { setActiveOrgId("org-b"); setActiveOrgId("org-a"); });
+      returningClient.setQueryData(key, { data: { id: "org-a", settings } });
+      const current = renderHook(useOrgSettingsAutosave, { wrapper: makeWrapper(returningClient) });
+      act(() => current.result.current.save(routing(false)));
+      await waitFor(() => expect(returningClient.getQueryData(key)).toMatchObject({ data: routing(false) }));
+      act(() => current.result.current.save(routing(true)));
+      expect(writes).toEqual([{ org: "org-a", patch: initial }]);
+      await act(async () => release());
+      await waitFor(() => expect(current.result.current.status).toBe("saved"));
+      await waitFor(() => expect(returningClient.getQueryData(key)).toMatchObject({ data: routing(true) }));
+      expect(writes).toEqual([initial, routing(false), routing(true)].map((patch) => ({ org: "org-a", patch })));
+      expect(settings.opencode_routing.require_openrouter).toBe(true);
+      expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Return to the original workspace"));
+    } finally {
+      release();
+      act(() => setActiveOrgId(previous));
+      returningClient.clear();
+    }
+  });
+
   it("debounces successive calls when debounceMs > 0", async () => {
     const mutationFn = vi.fn().mockResolvedValue(undefined);
     const { result } = renderHook(

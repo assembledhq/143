@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act } from "@testing-library/react";
 import {
   renderWithProviders,
@@ -8,6 +8,7 @@ import {
   userEvent,
 } from "@/test/test-utils";
 import RuntimeSettingsPage from "./page";
+import { getActiveOrgId, setActiveOrgId } from "@/lib/active-org";
 
 const {
   settingsGetMock,
@@ -43,6 +44,7 @@ vi.mock("@/lib/api", () => ({
 }));
 
 describe("RuntimeSettingsPage", () => {
+  let previousOrg: string | null;
   async function openSessionLifecycleControls(user = userEvent.setup()) {
     await user.click(
       await screen.findByRole("button", {
@@ -53,6 +55,8 @@ describe("RuntimeSettingsPage", () => {
   }
 
   beforeEach(() => {
+    previousOrg = getActiveOrgId();
+    setActiveOrgId("org-1");
     settingsGetMock.mockReset();
     settingsUpdateMock.mockReset();
     settingsNetworkStatusMock.mockReset();
@@ -127,6 +131,24 @@ describe("RuntimeSettingsPage", () => {
         },
       },
     });
+  });
+
+  afterEach(() => {
+    act(() => setActiveOrgId(previousOrg));
+  });
+
+  it("opens the controls only after the tab has selected its workspace", async () => {
+    setActiveOrgId(null);
+    renderWithProviders(<RuntimeSettingsPage />);
+    expect(screen.getByText("Selecting workspace before loading sandbox settings…")).toBeVisible();
+    expect(screen.queryByLabelText("Concurrent agent runs")).not.toBeInTheDocument();
+    expect(settingsGetMock).not.toHaveBeenCalled();
+    act(() => setActiveOrgId("org-1"));
+    await waitFor(() => expect(screen.getByLabelText("Static egress IP")).toBeChecked());
+    await userEvent.click(screen.getByLabelText("Static egress IP"));
+    await waitFor(() => expect(settingsUpdateMock).toHaveBeenCalledExactlyOnceWith({
+      settings: { sandbox_network: { static_egress_enabled: false } },
+    }));
   });
 
   it("shows advisory fleet capacity next to the concurrent agent runs range", async () => {

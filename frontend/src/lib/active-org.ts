@@ -5,6 +5,18 @@
 // in ./api.ts reads the same key.
 
 const ACTIVE_ORG_KEY = 'active_org_id';
+let selectionVersion = 0;
+export const WORKSPACE_CHANGED_MESSAGE = 'The workspace changed before this edit could be saved. Return to the original workspace to try again.';
+
+// Distinguish returning to an organization from staying in it. Queued work
+// belongs to the visit when the user edited, even if the tab returns to it.
+export function getActiveOrgSelectionVersion(): number {
+  return selectionVersion;
+}
+
+export function isCurrentWorkspace(id: string | null, version: number): boolean {
+  return getActiveOrgId() === id && getActiveOrgSelectionVersion() === version;
+}
 
 export const ACTIVE_ORG_CHANGED_EVENT = 'active-org-changed';
 export const ORG_MEMBERSHIP_REVOKED_EVENT = 'org-membership-revoked';
@@ -20,6 +32,7 @@ export function getActiveOrgId(): string | null {
 
 export function setActiveOrgId(id: string | null): void {
   if (typeof window === 'undefined') return;
+  const previous = getActiveOrgId();
   try {
     if (id) {
       window.sessionStorage.setItem(ACTIVE_ORG_KEY, id);
@@ -29,6 +42,7 @@ export function setActiveOrgId(id: string | null): void {
   } catch {
     return;
   }
+  if (id !== previous) selectionVersion++;
   window.dispatchEvent(new CustomEvent(ACTIVE_ORG_CHANGED_EVENT, { detail: { id } }));
 }
 
