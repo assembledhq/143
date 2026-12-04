@@ -9996,6 +9996,75 @@ func TestRunAgent_CodexSubscriptionUsageLimitRetriesWithFallbackCredential(t *te
 	require.NotContains(t, codingCreds.rateLimitedIDs, apiCredID, "RunAgent should not mark the successful API-key fallback rate-limited")
 }
 
+// TestRunAgent_CodexThrottledReconnectFailsOverToAnotherSubscription covers
+// the result the Codex adapter returns after stopping a throttled reconnect:
+// the orchestrator must mark the credential that ran and retry the same turn
+// on the next subscription in the pool.
+func TestRunAgent_CodexThrottledReconnectFailsOverToAnotherSubscription(t *testing.T) {
+	t.Parallel()
+
+	orgID := testOrg()
+	issue := testIssue(orgID)
+	run := testRun(orgID, issue.ID)
+	run.AgentType = models.AgentTypeCodex
+
+	throttledID := uuid.New()
+	healthyID := uuid.New()
+	subscription := func(id uuid.UUID, priority int, token string) models.DecryptedCodingCredential {
+		return models.DecryptedCodingCredential{
+			ID:        id,
+			OrgID:     orgID,
+			Provider:  models.ProviderOpenAISubscription,
+			Priority:  priority,
+			Status:    models.CodingCredentialStatusActive,
+			CreatedAt: time.Now(),
+			Config: models.OpenAISubscriptionConfig{
+				AccessToken:  token,
+				RefreshToken: token + "-refresh",
+				ExpiresAt:    time.Now().Add(time.Hour),
+			},
+		}
+	}
+	codingCreds := &mockCodingCredentialProvider{
+		resolvable: map[models.ProviderName][]models.DecryptedCodingCredential{
+			models.ProviderOpenAISubscription: {
+				subscription(throttledID, 1, "throttled-access"),
+				subscription(healthyID, 2, "healthy-access"),
+			},
+		},
+	}
+	d := defaultDeps()
+	d.adapter.name = models.AgentTypeCodex
+	d.codexAuth = nil
+	d.codingCreds = codingCreds
+
+	throttled := "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"
+	var seenTokens []string
+	d.adapter.executeFn = func(ctx context.Context, sandbox *agent.Sandbox, prompt *agent.AgentPrompt, logCh chan<- agent.LogEntry) (*agent.AgentResult, error) {
+		var auth struct {
+			Tokens struct {
+				AccessToken string `json:"access_token"`
+			} `json:"tokens"`
+		}
+		require.NoError(t, json.Unmarshal(d.provider.Files["/home/sandbox/.codex/auth.json"], &auth), "each attempt should run with a valid Codex auth file")
+		seenTokens = append(seenTokens, auth.Tokens.AccessToken)
+		if len(seenTokens) == 1 {
+			return &agent.AgentResult{
+				ExitCode:          130,
+				Error:             "codex CLI exited with code 130: " + throttled,
+				CredentialFailure: &agent.CredentialFailureSignal{RateLimited: true, Message: throttled},
+			}, nil
+		}
+		return &agent.AgentResult{Summary: "review finished on the healthy subscription", ExitCode: 0}, nil
+	}
+
+	err := buildOrchestrator(d).RunAgent(context.Background(), run)
+	require.NoError(t, err, "a throttled reconnect should fail over instead of failing the run")
+	require.Equal(t, []string{"throttled-access", "healthy-access"}, seenTokens, "the retry should execute on the next subscription in the pool")
+	require.Contains(t, codingCreds.rateLimitedIDs, throttledID, "the throttled subscription should be marked so new picks skip it")
+	require.NotContains(t, codingCreds.rateLimitedIDs, healthyID, "the subscription that finished the turn should stay available")
+}
+
 func TestRunAgent_CancelReturnsToIdle(t *testing.T) {
 	t.Parallel()
 

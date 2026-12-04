@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/assembledhq/143/internal/services/agent"
 )
@@ -57,6 +58,23 @@ type InteractiveRunSpec struct {
 	// returned via InteractiveRunResult.Stderr so adapters can surface
 	// them in error messages.
 	OnStderr LineHandler
+
+	// StderrTap observes each non-empty stderr line while the runtime still
+	// buffers stderr into InteractiveRunResult.Stderr. Ignored when OnStderr
+	// is set or the transport merges stderr into stdout.
+	StderrTap LineHandler
+
+	// Abort lets the adapter's own line handlers stop the command early,
+	// for example when the CLI is stuck retrying a throttled credential.
+	// Closing the channel delivers the profile's graceful interrupt and
+	// force-stops the command if it is still running after AbortGrace.
+	// runInteractiveCommand still waits for the command to exit, so callers
+	// never race a surviving process. Nil disables early abort.
+	Abort <-chan struct{}
+
+	// AbortGrace bounds how long an aborted command may take to exit after
+	// the graceful interrupt. Zero uses defaultAbortGrace.
+	AbortGrace time.Duration
 }
 
 // InteractiveRunResult is the shared outcome of an interactive agent run.
@@ -66,7 +84,19 @@ type InteractiveRunResult struct {
 	// OnStderr. Bounded only by what the CLI emits — adapters should treat
 	// it as best-effort diagnostic context, not raw user input.
 	Stderr []byte
+	// Aborted reports that InteractiveRunSpec.Abort fired before the
+	// command exited on its own.
+	Aborted bool
+	// AbortErr is the interrupt or force-stop failure observed while
+	// aborting. The command has still exited when runInteractiveCommand
+	// returns; adapters log this as diagnostic context.
+	AbortErr error
 }
+
+const (
+	defaultAbortGrace  = 10 * time.Second
+	abortSignalTimeout = 30 * time.Second
+)
 
 const maxStreamLineBytes = 16 * 1024 * 1024
 
@@ -172,11 +202,43 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 				}
 				return
 			}
+			if spec.StderrTap != nil {
+				// The buffer stays authoritative; the tap only observes lines.
+				// An oversized line is still fully buffered, so only transport
+				// errors are surfaced.
+				var tooLong *streamLineTooLongError
+				if err := streamLines(io.TeeReader(handle.Stderr(), &stderrBuf), spec.StderrTap); err != nil && !errors.As(err, &tooLong) {
+					stderrScanMu.Lock()
+					stderrScanErr = err
+					stderrScanMu.Unlock()
+				}
+				return
+			}
 			_, _ = io.Copy(&stderrBuf, handle.Stderr())
 		}()
 	}
 
+	exited := make(chan struct{})
+	var (
+		abortWg  sync.WaitGroup
+		aborted  bool
+		abortErr error
+	)
+	if spec.Abort != nil {
+		abortWg.Add(1)
+		go func() {
+			defer abortWg.Done()
+			select {
+			case <-spec.Abort:
+				aborted = true
+				abortErr = abortInteractiveCommand(ctx, handle, cancelSpec, spec.AbortGrace, exited)
+			case <-exited:
+			}
+		}()
+	}
+
 	exitCode, waitErr := handle.Wait(ctx)
+	close(exited)
 	if waitErr != nil {
 		closeHandleFunc()
 	}
@@ -185,8 +247,9 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	// before returning so callers see the full stderr buffer and any
 	// scanner error.
 	wg.Wait()
+	abortWg.Wait()
 
-	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes()}
+	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr}
 	switch {
 	case waitErr != nil:
 		return result, waitErr
@@ -196,6 +259,44 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 		return result, fmt.Errorf("read agent stderr: %w", stderrScanErr)
 	}
 	return result, nil
+}
+
+// abortInteractiveCommand delivers the graceful interrupt, then force-stops
+// the command if it has not exited within grace. Signals use a context that
+// survives the caller's cancellation so an abort racing shutdown still lands.
+func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveCommandHandle, spec agent.CancellationSpec, grace time.Duration, exited <-chan struct{}) error {
+	signalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+	defer cancel()
+	interruptErr := handle.Interrupt(signalCtx, spec)
+	if errors.Is(interruptErr, agent.ErrUnsupportedInterruptMethod) && spec.Method != agent.CancellationMethodCtrlC {
+		interruptErr = handle.Interrupt(signalCtx, agent.DefaultCancellationSpec)
+	}
+	if interruptErr == nil {
+		if grace <= 0 {
+			grace = defaultAbortGrace
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-exited:
+			return nil
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-exited:
+		return interruptErr
+	default:
+	}
+	killCtx, killCancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+	defer killCancel()
+	if err := handle.Kill(killCtx); err != nil {
+		return errors.Join(interruptErr, fmt.Errorf("force-stop aborted command: %w", err))
+	}
+	if interruptErr != nil {
+		return fmt.Errorf("interrupt aborted command: %w", interruptErr)
+	}
+	return nil
 }
 
 // streamLines reads from r and invokes handler for each newline-delimited
