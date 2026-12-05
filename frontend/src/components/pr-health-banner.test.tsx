@@ -821,6 +821,39 @@ describe("PRHealthBanner", () => {
     expect(screen.getAllByText("Pending").length).toBeGreaterThanOrEqual(2);
   });
 
+  it.each([
+    { name: "shows repair actions when the pull request can be repaired", canRepair: true },
+    { name: "hides repair actions for a pull request the repair cannot target", canRepair: false },
+  ])("$name", ({ canRepair }) => {
+    renderWithProviders(
+      <PRHealthBanner
+        health={{
+          ...baseHealth,
+          has_conflicts: true,
+          can_resolve_conflicts: true,
+          checks_confirmed: true,
+          checks: [{ name: "backend", category: "unknown", status: "failed" }],
+          summary: "PR #42 has merge conflicts and a failing CI check.",
+        }}
+        pendingAction={null}
+        repairError={null}
+        mergeAuthRequired={false}
+        canRepair={canRepair}
+        onFixTests={vi.fn()}
+        onResolveConflicts={vi.fn()}
+        onMerge={vi.fn()}
+      />,
+    );
+
+    for (const label of ["Fix tests", "Resolve conflicts"]) {
+      if (canRepair) {
+        expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+      }
+    }
+  });
+
   it("does not render a separate conflicts badge when the summary already covers merge conflicts", () => {
     renderWithProviders(
       <PRHealthBanner

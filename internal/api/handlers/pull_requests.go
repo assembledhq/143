@@ -349,6 +349,8 @@ func (h *PullRequestHandler) startRepair(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.PullRequestRepairResponse]{Data: *resp})
 }
 
+const changesetAbandonedMessage = "This pull request was replaced by the accepted split and still contains the unsplit changes; close it on GitHub instead"
+
 func (h *PullRequestHandler) Merge(w http.ResponseWriter, r *http.Request) {
 	if h.service == nil {
 		writeError(w, r, http.StatusNotImplemented, "NOT_CONFIGURED", "pull request merge is not configured")
@@ -374,6 +376,8 @@ func (h *PullRequestHandler) Merge(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusConflict, "PR_NOT_MERGEABLE", "Pull request checks are still running", err)
 		case errors.Is(err, ghservice.ErrPullRequestNotMergeable):
 			writeError(w, r, http.StatusConflict, "PR_NOT_MERGEABLE", "Pull request is not in a mergeable state", err)
+		case errors.Is(err, ghservice.ErrChangesetAbandoned):
+			writeError(w, r, http.StatusConflict, "CHANGESET_ABANDONED", changesetAbandonedMessage, err)
 		case errors.Is(err, ghservice.ErrStackParentUnmerged):
 			writeError(w, r, http.StatusConflict, "STACK_PARENT_UNMERGED", "Merge the parent pull request first, or explicitly fold this pull request into its parent", err)
 		case errors.Is(err, ghservice.ErrNoMergeMethodAllowed):
@@ -445,6 +449,8 @@ func (h *PullRequestHandler) mergeWhenReady(w http.ResponseWriter, r *http.Reque
 		switch {
 		case errors.Is(err, ghservice.ErrPullRequestMergeWhenReadyInProgress):
 			writeError(w, r, http.StatusConflict, "MERGE_WHEN_READY_IN_PROGRESS", "Merge when ready is already in progress", err)
+		case errors.Is(err, ghservice.ErrChangesetAbandoned):
+			writeError(w, r, http.StatusConflict, "CHANGESET_ABANDONED", changesetAbandonedMessage, err)
 		case errors.Is(err, ghservice.ErrPullRequestMergeWhenReadyNotQueueable):
 			writeError(w, r, http.StatusConflict, "MERGE_WHEN_READY_NOT_QUEUEABLE", "Pull request cannot be queued for merge when ready", err)
 		case errors.Is(err, ghservice.ErrGitHubUserAuthRequired):

@@ -520,6 +520,63 @@ func TestGitHubStatusHandler_HandleConnectCallback_ForwardsResumeAction(t *testi
 	parsed, parseErr := url.Parse(rr.Header().Get("Location"))
 	require.NoError(t, parseErr, "redirect location should parse")
 	require.Equal(t, "push_changes", parsed.Query().Get("resume_action"), "callback should forward the action recorded in the signed claims")
+	require.False(t, parsed.Query().Has("changeset"), "callback should leave the primary selected for a token without a changeset claim")
+}
+
+func TestGitHubStatusHandler_HandleConnectCallback_ReselectsBoundChangeset(t *testing.T) {
+	t.Parallel()
+
+	// A token bound to a split pull request must bring the user back with
+	// that pull request selected, so the replay targets it instead of the
+	// primary the page opens on by default.
+	orgID := uuid.New()
+	userID := uuid.New()
+	sessionID := uuid.New()
+	changesetID := uuid.New()
+	handler := NewGitHubStatusHandler(
+		&stubGHCredentialStore{}, &stubGHOrgReader{},
+		"test-client-id", "test-secret", "https://app.143.dev", "https://app.143.dev",
+	)
+	handler.SetPRAuthFlow("test-signing-key-32bytes-minimum-length")
+	handler.appUserAuth = &stubGitHubAppUserAuthService{
+		exchangeCodeFunc: func(context.Context, string) (*models.GitHubAppUserConfig, error) {
+			return &models.GitHubAppUserConfig{
+				AccessToken:           "ghu_test",
+				TokenType:             "bearer",
+				ExpiresAt:             time.Now().Add(time.Hour),
+				RefreshToken:          "ghr_test",
+				RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+			}, nil
+		},
+	}
+
+	resumeToken, err := signPRAuthResumeToken([]byte("test-signing-key-32bytes-minimum-length"), prAuthResumeClaims{
+		SessionID:   sessionID,
+		UserID:      userID,
+		OrgID:       orgID,
+		AuthorMode:  "user",
+		Action:      string(prAuthActionPushChanges),
+		ChangesetID: &changesetID,
+		ExpiresAt:   time.Now().Add(5 * time.Minute).Unix(),
+	})
+	require.NoError(t, err, "resume token should sign")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me/github/callback?state=ok&code=abc", nil)
+	req.AddCookie(&http.Cookie{Name: githubPRConnectStateCookie, Value: "ok"})
+	req.AddCookie(&http.Cookie{Name: githubPRResumeCookiePrefix + "ok", Value: resumeToken})
+	ctx := middleware.WithUser(req.Context(), &models.User{ID: userID, OrgID: orgID})
+	ctx = middleware.WithOrgID(ctx, orgID)
+	req = req.WithContext(ctx)
+	rr := httptest.NewRecorder()
+
+	handler.HandleConnectCallback(rr, req)
+
+	require.Equal(t, http.StatusTemporaryRedirect, rr.Code, "callback should redirect back to the session page")
+	parsed, parseErr := url.Parse(rr.Header().Get("Location"))
+	require.NoError(t, parseErr, "redirect location should parse")
+	require.Equal(t, "/sessions/"+sessionID.String(), parsed.Path, "callback should return to the originating session page")
+	require.Equal(t, changesetID.String(), parsed.Query().Get("changeset"), "callback should reselect the pull request the token is bound to")
+	require.Equal(t, "push_changes", parsed.Query().Get("resume_action"), "callback should still forward the signed action")
 }
 
 func TestGitHubStatusHandler_HandleConnectCallback_UsesStateScopedResumeCookie(t *testing.T) {

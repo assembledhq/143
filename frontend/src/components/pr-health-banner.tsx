@@ -65,6 +65,9 @@ type PRHealthBannerProps = {
   stopAutoRepairPending?: boolean;
   pushChanges?: PushChangesAction;
   reviewAction?: ReviewPRAction;
+  // False hides Fix tests and Resolve conflicts: a repair runs in the
+  // session's primary workspace, so it cannot repair a split pull request.
+  canRepair?: boolean;
 };
 
 export function PRHealthBanner({
@@ -87,6 +90,7 @@ export function PRHealthBanner({
   stopAutoRepairPending = false,
   pushChanges,
   reviewAction,
+  canRepair = true,
 }: PRHealthBannerProps) {
   const activeRepairState = deriveActiveRepairState(health.active_repairs, currentSessionId, currentThreadId);
   const prHealthBlocked = prHealthBlocksPRActions(health);
@@ -94,8 +98,8 @@ export function PRHealthBanner({
   const orderedChecks = [...(health.checks ?? [])]
     .map((check) => ({ ...check, status: normalizeCheckStatus(check.status) }))
     .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.name.localeCompare(b.name));
-  const canShowResolveConflictsButton = !prHealthBlocked && health.can_resolve_conflicts && !activeRepairState.suppressResolveConflicts;
-  const canShowFixTestsButton = !prHealthBlocked && hasRepairableFailedChecks({ ...health, checks: orderedChecks }) && !activeRepairState.suppressFixTests;
+  const canShowResolveConflictsButton = canRepair && !prHealthBlocked && health.can_resolve_conflicts && !activeRepairState.suppressResolveConflicts;
+  const canShowFixTestsButton = canRepair && !prHealthBlocked && hasRepairableFailedChecks({ ...health, checks: orderedChecks }) && !activeRepairState.suppressFixTests;
   const resolveConflictsAutoExhausted = health.auto_repair_exhausted_actions?.includes("resolve_conflicts") ?? false;
   const fixTestsAutoExhausted = health.auto_repair_exhausted_actions?.includes("fix_tests") ?? false;
   const mergeAction = deriveMergeActionState({

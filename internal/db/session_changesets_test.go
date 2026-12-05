@@ -97,6 +97,36 @@ func TestSessionChangesetStoreGetSplitStatusRequiresMaterializedDiffs(t *testing
 	}
 }
 
+func TestSessionChangesetStoreHasDraftSplitScopesByOrgAndSession(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		draft bool
+	}{
+		{name: "split plan still in draft", draft: true},
+		{name: "no split plan or an accepted one", draft: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "test should create the database mock")
+			defer mock.Close()
+
+			orgID, sessionID := uuid.New(), uuid.New()
+			mock.ExpectQuery(`(?s)SELECT EXISTS .*FROM session_changeset_split_plans\s+WHERE org_id = @org_id AND session_id = @session_id AND status = 'draft'`).
+				WithArgs(pgx.NamedArgs{"org_id": orgID, "session_id": sessionID}).
+				WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(tt.draft))
+
+			draft, err := NewSessionChangesetStore(mock).HasDraftSplit(context.Background(), orgID, sessionID)
+			require.NoError(t, err, "HasDraftSplit should read the split plan state")
+			require.Equal(t, tt.draft, draft, "HasDraftSplit should report only an unaccepted split plan")
+			require.NoError(t, mock.ExpectationsWereMet(), "the lookup should be scoped by org and session")
+		})
+	}
+}
+
 func TestSessionChangesetStoreGetPrimaryScopesByOrgAndSession(t *testing.T) {
 	t.Parallel()
 	mock, err := pgxmock.NewPool()

@@ -321,6 +321,12 @@ func (h *GitHubStatusHandler) HandleConnectCallback(w http.ResponseWriter, r *ht
 			if claims.Action != "" {
 				redirectURL += "&resume_action=" + url.QueryEscape(claims.Action)
 			}
+			// Reselect the pull request the action targeted. The page
+			// otherwise opens on the current primary, and the replay must
+			// resolve to the changeset the token is bound to.
+			if claims.ChangesetID != nil {
+				redirectURL += "&changeset=" + url.QueryEscape(claims.ChangesetID.String())
+			}
 		}
 	}
 	clearCookie(w, r, resumeCookieName)

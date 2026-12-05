@@ -1524,8 +1524,15 @@ describe('SessionDetailPage overview and review loop', () => {
     await waitFor(() => expect(requestedChangesets).toContain(childChangesetID));
     await waitFor(() => expect(requestedHealthPRs).toContain(childPR.id));
     expect(screen.getByRole('link', { name: 'View PR' })).toHaveAttribute('href', childPR.github_pr_url);
-    await user.click(await screen.findByRole('button', { name: 'Fix tests' }));
-    await waitFor(() => expect(requestedRepairPRs).toEqual([childPR.id]));
+    // A repair runs in the session's primary workspace, so the split's
+    // failing checks must not offer one.
+    const healthSection = await waitFor(() => {
+      const section = document.querySelector('[data-slot="pr-health-section"]');
+      expect(section).not.toBeNull();
+      return section as HTMLElement;
+    });
+    expect(within(healthSection).queryByRole('button', { name: 'Fix tests' })).not.toBeInTheDocument();
+    expect(requestedRepairPRs).toEqual([]);
 
     act(() => {
       window.history.replaceState({}, '', window.location.pathname);

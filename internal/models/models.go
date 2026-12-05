@@ -460,6 +460,11 @@ type SessionTitleState struct {
 }
 
 // SessionDetail is the API response for a single session, enriched with threads.
+//
+// It relies on default JSON encoding, which flattens the embedded Session and
+// emits every field below by its tag. A hand-written MarshalJSON here once
+// silently dropped fields added after it; TestSessionDetail_MarshalJSON fails
+// if a field stops reaching the JSON.
 type SessionDetail struct {
 	Session
 	RepositoryFullName  *string                   `json:"repository_full_name,omitempty"`
@@ -633,21 +638,6 @@ func (s Session) marshalJSONMap() (map[string]any, error) {
 		return nil, err
 	}
 	return base, nil
-}
-
-func (s SessionDetail) MarshalJSON() ([]byte, error) {
-	base, err := s.Session.marshalJSONMap()
-	if err != nil {
-		return nil, err
-	}
-	if s.RepositoryFullName != nil {
-		base["repository_full_name"] = *s.RepositoryFullName
-	}
-	if s.FirstSandboxStartedAt != nil {
-		base["first_sandbox_started_at"] = *s.FirstSandboxStartedAt
-	}
-	base["threads"] = s.Threads
-	return json.Marshal(base)
 }
 
 func (s SessionListItem) MarshalJSON() ([]byte, error) {
