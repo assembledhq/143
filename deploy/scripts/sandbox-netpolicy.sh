@@ -79,6 +79,10 @@ LABEL_SANDBOX_PURPOSE="com.assembledhq.143.purpose"
 LABEL_SANDBOX_PURPOSE_LEGACY="143.purpose"
 LABEL_INFRA_ORG="com.143.preview.org-id"
 LABEL_INFRA_PREVIEW="com.143.preview.preview-id"
+# Extra egress hosts for one container (VIR-259), set by the worker from the
+# org's sandbox network settings and its configured provider base URLs.
+LABEL_EGRESS_HOSTS="com.assembledhq.143.egress_hosts"
+EGRESS_CLIENTS_FILE="${EGRESS_CLIENTS_FILE:-$STATE_DIR/sandbox-egress/clients.tsv}"
 TRUSTED_COMPOSE_SERVICES="worker api"
 
 # Must match sandbox_chain_base in sandbox-firewall.sh.
@@ -109,8 +113,9 @@ inspect_format() {
 # state.
 render_chain() {
   local network="$1"
-  local allow_chain members ids attrs
+  local allow_chain resolver_chain members ids attrs
   allow_chain="$(sandbox_chain_base "$network")-A"
+  resolver_chain="$(sandbox_chain_base "$network")-R"
 
   if ! members="$(docker network inspect "$network" \
       -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}} {{$c.MacAddress}}{{"\n"}}{{end}}' 2>/dev/null)"; then
@@ -138,10 +143,15 @@ render_chain() {
 
   echo "*filter"
   echo ":$allow_chain - [0:0]"
+  # The resolver chain: sandbox-dns may send DNS upstream in enforce mode,
+  # matched by its current address and MAC so an address Docker hands to
+  # another container while sandbox-dns is being recreated gets nothing.
+  # Empty while sandbox-dns isn't on the bridge.
+  echo ":$resolver_chain - [0:0]"
   {
     printf '%s\n' "$members" | sed 's/^/M /'
     printf '%s\n' "$attrs" | sed 's/^/A|/'
-  } | awk -v chain="$allow_chain" -v trusted_services=" $TRUSTED_COMPOSE_SERVICES " '
+  } | awk -v chain="$allow_chain" -v resolver_chain="$resolver_chain" -v trusted_services=" $TRUSTED_COMPOSE_SERVICES " '
     function valid_ip(ip) {
       return ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
     }
@@ -169,6 +179,7 @@ render_chain() {
       service = f[4]; managed = f[5]; type = f[6]; legacy = f[7]
       session = f[8] != "" ? f[8] : f[9]
       if (service != "" && index(trusted_services, " " service " ")) trusted[id] = 1
+      if (service == "sandbox-dns") resolver[id] = 1
       if ((managed == "true" && type == "sandbox") || legacy == "true") {
         sandbox[id] = 1
         sandbox_session[id] = session
@@ -214,6 +225,12 @@ render_chain() {
       }
     }
     END {
+      for (id in resolver) {
+        for (p = 1; p <= 2; p++) {
+          proto = p == 1 ? "udp" : "tcp"
+          printf "-A %s -s %s/32 -m mac --mac-source %s -p %s -m %s --dport 53 -m comment --comment 143-netpolicy-resolver -j ACCEPT\n", resolver_chain, member_ip[id], member_mac[id], proto, proto
+        }
+      }
       for (id in trusted) allow(id, "", "143-netpolicy-trusted")
       for (i in infra) {
         for (s in sandbox) {
@@ -262,6 +279,67 @@ sync_network_locked() {
   printf '%s\n' "$payload" | iptables-restore --noflush
 }
 
+# render_clients NETWORK...: print the egress proxy's client table: one line
+# per container on the bridges with ip, mac, org id, short container id and
+# its extra egress hosts (tab separated). The proxy honours a line only while
+# the address's current MAC (from the host ARP table) matches, so a recycled
+# address never inherits another container's hosts. Fails if Docker can't be
+# read, leaving the previous table in place.
+render_clients() {
+  local network members ids attrs
+  for network in "$@"; do
+    if ! members="$(docker network inspect "$network" \
+        -f '{{range $id, $c := .Containers}}{{$id}} {{$c.IPv4Address}} {{$c.MacAddress}}{{"\n"}}{{end}}' 2>/dev/null)"; then
+      docker network inspect "$network" >/dev/null 2>&1 && return 1
+      continue
+    fi
+    members="$(printf '%s\n' "$members" | awk 'NF == 3')"
+    [ -n "$members" ] || continue
+    ids="$(printf '%s\n' "$members" | awk '{print $1}')"
+    # shellcheck disable=SC2086 # ids are hex container IDs
+    attrs="$(docker inspect -f "{{.Id}}|{{index .Config.Labels \"$LABEL_SANDBOX_ORG\"}}|{{index .Config.Labels \"$LABEL_SANDBOX_ORG_LEGACY\"}}|{{index .Config.Labels \"$LABEL_EGRESS_HOSTS\"}}" $ids 2>/dev/null || true)"
+    [ -n "$attrs" ] || return 1
+    {
+      printf '%s\n' "$members" | sed 's/^/M /'
+      printf '%s\n' "$attrs" | sed 's/^/A|/'
+    } | awk '
+      $1 == "M" { ip = $3; sub(/\/.*/, "", ip); member_ip[$2] = ip; member_mac[$2] = tolower($4); next }
+      /^A\|/ {
+        n = split($0, f, "|")
+        for (k = 2; k <= n; k++) if (f[k] == "<no value>") f[k] = ""
+        id = f[2]
+        if (!(id in member_ip)) next
+        org = f[3] != "" ? f[3] : f[4]
+        hosts = f[5]
+        # Only hostname characters; the proxy validates each entry again.
+        gsub(/[^A-Za-z0-9.*_,-]/, "", hosts)
+        gsub(/[^A-Za-z0-9-]/, "", org)
+        printf "%s\t%s\t%s\t%s\t%s\n", member_ip[id], member_mac[id], org, substr(id, 1, 12), hosts
+      }
+    '
+  done
+}
+
+write_clients() {
+  local table major
+  # The proxy trusts an entry only while the address's MAC matches. Docker
+  # Engine before 28 derives endpoint MACs from IPs, so a recycled address
+  # would look like the same container and could inherit another org's
+  # grants. Publish no identities there: every sandbox gets the platform
+  # allowlist only.
+  major="$(docker version -f '{{.Server.Version}}' 2>/dev/null | cut -d. -f1 || true)"
+  if ! [[ "$major" =~ ^[0-9]+$ ]] || [ "$major" -lt 28 ]; then
+    log "Docker Engine ${major:-unknown} can't tell recycled sandbox addresses apart; publishing no per-org egress grants (upgrade to Engine 28+)"
+    table=""
+  elif ! table="$(render_clients "$@")"; then
+    log "could not read sandbox containers from Docker; leaving the egress client table unchanged"
+    return 1
+  fi
+  mkdir -p "$(dirname "$EGRESS_CLIENTS_FILE")"
+  printf '%s' "${table:+$table$'\n'}" > "$EGRESS_CLIENTS_FILE.tmp"
+  mv -f "$EGRESS_CLIENTS_FILE.tmp" "$EGRESS_CLIENTS_FILE"
+}
+
 sync_all() {
   local network failed=0
   for network in "$@"; do
@@ -288,6 +366,9 @@ verify_network() {
 check_all() {
   local network bridge failed=0 heartbeat=""
   sync_all "$@" || failed=1
+  # The egress proxy's per-container hosts. Not part of isolation, so a
+  # failure here is logged but doesn't fail the check.
+  write_clients "$@" || true
   for network in "$@"; do
     if ! docker network inspect "$network" >/dev/null 2>&1; then
       log "network $network does not exist; isolation not verified"
@@ -357,6 +438,9 @@ main() {
     sync)
       sync_all "${networks[@]}"
       ;;
+    clients)
+      render_clients "${networks[@]}"
+      ;;
     check)
       check_all "${networks[@]}"
       ;;
@@ -367,7 +451,7 @@ main() {
       render_chain "${networks[0]}"
       ;;
     *)
-      echo "Usage: $0 {sync|check|watch|render} [network...]" >&2
+      echo "Usage: $0 {sync|check|watch|render|clients} [network...]" >&2
       exit 64
       ;;
   esac

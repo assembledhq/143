@@ -34,6 +34,7 @@ import (
 
 	"github.com/assembledhq/143/internal/models"
 	"github.com/assembledhq/143/internal/observability"
+	"github.com/assembledhq/143/internal/sandboxegress"
 	"github.com/assembledhq/143/internal/services/agent"
 	"github.com/assembledhq/143/internal/services/sandboxauth"
 )
@@ -63,6 +64,10 @@ const (
 	SandboxLabelPurpose               = "com.assembledhq.143.purpose"
 	SandboxLabelPreparationLeaseToken = "com.assembledhq.143.preparation_lease_token" // #nosec G101 -- Docker label key, not a credential
 	SandboxLabelCreatedAt             = "com.assembledhq.143.created_at"
+	// SandboxLabelEgressHosts lists the extra hosts this container may reach
+	// through the sandbox egress proxy (comma separated). sandbox-netpolicy.sh
+	// reads it (LABEL_EGRESS_HOSTS) into the proxy's client table.
+	SandboxLabelEgressHosts = "com.assembledhq.143.egress_hosts"
 
 	sandboxLabelLegacySandbox   = "143.sandbox"
 	sandboxLabelLegacySessionID = "143.session_id"
@@ -831,7 +836,45 @@ func sandboxContainerLabels(cfg agent.SandboxConfig, createdAt time.Time) map[st
 	if cfg.PreparationLeaseToken != "" {
 		labels[SandboxLabelPreparationLeaseToken] = cfg.PreparationLeaseToken
 	}
+	// Org-level hosts aren't stamped on the container: the proxy reads the
+	// org's current list (published by the worker) so revocations apply.
+	if hosts := SandboxEgressHosts(nil, cfg.Env); len(hosts) > 0 {
+		labels[SandboxLabelEgressHosts] = strings.Join(hosts, ",")
+	}
 	return labels
+}
+
+// sandboxEgressURLEnvKeys are the sandbox env vars whose URL host is granted
+// automatically. Only the platform's own API: provider and integration base
+// URLs can come from a member's personal credential, so their hosts must
+// already be on the platform allowlist or the org's admin-managed
+// egress_allowed_hosts.
+var sandboxEgressURLEnvKeys = []string{"INTERNAL_API_URL"}
+
+// SandboxEgressHosts returns the extra egress hosts for a sandbox: the org's
+// egress_allowed_hosts plus the platform API host, validated, de-duplicated
+// and sorted.
+func SandboxEgressHosts(orgHosts []string, env map[string]string) []string {
+	seen := map[string]struct{}{}
+	add := func(rule string) {
+		if rule != "" {
+			seen[rule] = struct{}{}
+		}
+	}
+	for _, h := range orgHosts {
+		if rule, err := sandboxegress.NormalizeHostRule(h); err == nil {
+			add(rule)
+		}
+	}
+	for _, k := range sandboxEgressURLEnvKeys {
+		add(sandboxegress.HostFromURL(env[k]))
+	}
+	out := make([]string, 0, len(seen))
+	for h := range seen {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // CountLiveSandboxes counts running local sandbox containers across all

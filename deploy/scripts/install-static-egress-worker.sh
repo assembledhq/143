@@ -91,13 +91,27 @@ netfilter-persistent save >/dev/null
 # Saved sandbox allow-list entries name live containers; a later restore must
 # not revive them for reassigned addresses (see sandbox-firewall.sh).
 if [ -f /etc/iptables/rules.v4 ]; then
-  sed -i -E '/^-A 143SBX-[0-9]+-A /d' /etc/iptables/rules.v4
+  sed -i -E '/^-A 143SBX-[0-9]+-[AR] /d' /etc/iptables/rules.v4
 fi
 
 ip link show "$WG_INTERFACE" >/dev/null
 ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null
 ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null
 
+# sandbox-egress-proxy (VIR-259) dials static-egress upstreams with this
+# interface and mark; tell it the values this install used.
+install -d -m 755 /etc/143/sandbox-egress
+cat > /etc/143/sandbox-egress/static-egress.env.tmp <<STATIC
+STATIC_EGRESS_WG_INTERFACE=${WG_INTERFACE}
+STATIC_EGRESS_FWMARK=${FWMARK}
+STATIC
+chmod 644 /etc/143/sandbox-egress/static-egress.env.tmp
+mv -f /etc/143/sandbox-egress/static-egress.env.tmp /etc/143/sandbox-egress/static-egress.env
+
+# The probe runs on the static-egress bridge like a sandbox, so it takes the
+# route sandboxes use: directly through the tunnel, or, once the firewall
+# redirects web traffic (log mode with the proxy listening, or enforce
+# mode), through sandbox-egress-proxy.
 if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
   if ! docker image inspect "$PROBE_IMAGE" >/dev/null 2>&1; then
     # This script runs as root, which has no ghcr.io registry credentials, so
@@ -124,6 +138,8 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
     sh "$PROBE_TIMEOUT" "$PROBE_URL")"; then
     echo "ERROR: static egress probe container failed on network '$STATIC_EGRESS_NETWORK' using image '$PROBE_IMAGE'." >&2
     echo "       Ensure the probe image is present locally or set STATIC_EGRESS_PROBE_IMAGE." >&2
+    echo "       In sandbox egress enforce mode, sandbox-egress-proxy must be running for the probe to get out:" >&2
+    echo "         cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --no-deps sandbox-egress-proxy" >&2
     exit 1
   fi
   if [ "$observed_ip" != "$PUBLIC_IP" ]; then

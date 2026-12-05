@@ -96,8 +96,13 @@ runcmd:
   - su - deploy -c 'DOCKER_GID="$(getent group docker | cut -d: -f3)" && printf "DOCKER_GID=%s\n" "$DOCKER_GID" >> /opt/143/.env.local'
   - su - deploy -c 'cat /opt/143/.env.local >> /opt/143/.env'
 
+  # Start sandbox-egress-proxy and gate the worker on it (VIR-259): with the
+  # egress redirect active, sandboxes have no web egress without it. The
+  # marker gates the worker start like the one above.
+  - test -f /run/143-host-reconciled && su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --no-deps sandbox-egress-proxy' && /opt/143/deploy/scripts/sandbox-egress-gate.sh && touch /run/143-egress-ready
+
   # Start the worker
-  - test -f /run/143-host-reconciled && su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --remove-orphans'
+  - test -f /run/143-host-reconciled && test -f /run/143-egress-ready && su - deploy -c 'cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --remove-orphans'
 
 write_files:
   # Workers need the shared encrypted production env and age key because the

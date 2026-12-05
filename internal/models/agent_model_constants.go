@@ -608,6 +608,9 @@ func ValidateSettingsModels(settings OrgSettings) error {
 			settings.SandboxLifecycle.IdlePreviewTTLMinutes > MaxIdlePreviewTTLMinutes) {
 		return fmt.Errorf("sandbox_lifecycle.idle_preview_ttl_minutes must be between %d and %d", MinIdlePreviewTTLMinutes, MaxIdlePreviewTTLMinutes)
 	}
+	if err := settings.SandboxNetwork.Validate(); err != nil {
+		return fmt.Errorf("sandbox_network.%w", err)
+	}
 	if err := settings.SandboxResources.AgentDefaultTier.Validate(); err != nil {
 		return fmt.Errorf("sandbox_resources.agent_default_tier: %w", err)
 	}

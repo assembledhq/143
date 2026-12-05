@@ -70,7 +70,11 @@ describe("RuntimeSettingsPage", () => {
           max_session_duration_seconds: 1500,
           preview_max_previews_per_user: 7,
           coding_agent_tab_tools_enabled: false,
-          sandbox_network: { static_egress_enabled: true },
+          // The toggle must not resend this list (VIR-259 merge-patch race).
+          sandbox_network: {
+            static_egress_enabled: true,
+            egress_allowed_hosts: ["api.stripe.com"],
+          },
           sandbox_lifecycle: {
             completed_session_retention_minutes: 120,
             idle_preview_ttl_minutes: 300,

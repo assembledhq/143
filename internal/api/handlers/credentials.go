@@ -27,7 +27,7 @@ type credentialStore interface {
 // so tests can stub it without faking the whole store.
 type orgSettingsMutator interface {
 	GetByID(ctx context.Context, orgID uuid.UUID) (models.Organization, error)
-	Update(ctx context.Context, org *models.Organization) error
+	UpdateLocked(ctx context.Context, orgID uuid.UUID, mutate func(models.Organization) (models.Organization, error)) (models.Organization, models.Organization, error)
 }
 
 // CredentialHandler serves the /api/v1/settings/credentials endpoints.
@@ -179,14 +179,17 @@ func (h *CredentialHandler) maybeResetLLMModel(ctx context.Context, orgID uuid.U
 
 	prev := settings.LLMModel
 	patch := json.RawMessage(`{"llm_model":""}`)
-	merged, mergeErr := mergeSettingsJSON(org.Settings, patch)
-	if mergeErr != nil {
-		logger.Warn().Err(mergeErr).Str("org_id", orgID.String()).
-			Msg("self-heal: failed to clear capped llm_model")
-		return
-	}
-	org.Settings = merged
-	if err := h.orgStore.Update(ctx, &org); err != nil {
+	// Apply the patch to the current row under a lock rather than writing
+	// back the snapshot read above, which could undo a concurrent settings
+	// change (for example a removed sandbox egress host).
+	if _, _, err := h.orgStore.UpdateLocked(ctx, orgID, func(current models.Organization) (models.Organization, error) {
+		merged, mergeErr := mergeSettingsJSON(current.Settings, patch)
+		if mergeErr != nil {
+			return current, mergeErr
+		}
+		current.Settings = merged
+		return current, nil
+	}); err != nil {
 		logger.Warn().Err(err).Str("org_id", orgID.String()).
 			Msg("self-heal: failed to persist cleared llm_model")
 		return

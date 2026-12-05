@@ -348,6 +348,10 @@ single-node-prepare:
 single-node-up:
 	@test -f .env.single-node || { echo "Create .env.single-node first: cp .env.single-node.example .env.single-node"; exit 1; }
 	@./deploy/scripts/check-sandbox-isolation.sh || { echo "Refusing to start: run make single-node-prepare first (and again after every upgrade)."; exit 1; }
+	@# Start the sandbox egress proxy first and gate the API/worker on it: with
+	@# egress in log or enforce mode, sandbox web traffic goes through it.
+	docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d --no-deps sandbox-egress-proxy
+	@./deploy/scripts/sandbox-egress-gate.sh || { echo "Refusing to start: sandbox-egress-proxy isn't ready. Inspect: docker compose -f docker-compose.single-node.yml logs sandbox-egress-proxy"; exit 1; }
 	docker compose --env-file .env.single-node -f docker-compose.single-node.yml up -d
 
 single-node-down:

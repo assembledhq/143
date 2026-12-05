@@ -196,12 +196,12 @@ func (d *DockerProvider) Create(ctx context.Context, cfg SandboxConfig) (*Sandbo
 
 #### Network Policy
 
-A pre-created Docker network restricts sandbox egress:
+Sandboxes run on the pre-created `143-sandbox` (or, for static-egress orgs, `143-sandbox-static-egress`) bridge. `deploy/scripts/sandbox-firewall.sh` enforces:
 
-- **Allowed**: LLM provider APIs (api.anthropic.com, api.openai.com, generativelanguage.googleapis.com), package registries (npm, PyPI, crates.io)
-- **Blocked**: Everything else — no access to the host network, internal services, or arbitrary internet
+- **Blocked always**: private ranges and the metadata endpoint, and other sessions' containers on the bridge (VIR-260).
+- **Internet (VIR-259)**: TCP 443/80 is redirected to `sandbox-egress-proxy`, which allows a hostname only if it is on the platform allowlist (`internal/sandboxegress/base_allowlist.txt`: model APIs, GitHub, package registries, integration APIs), the org's admin-managed `sandbox_network.egress_allowed_hosts`, or the platform API host (`INTERNAL_API_URL`). Custom model or integration base URLs must be on one of those lists. Other ports, and services on the worker host other than the proxy, are dropped. In `log` mode (the default per worker) nothing is blocked and would-be blocks are logged; `enforce` blocks them.
 
-Implemented via iptables rules on the Docker bridge network. The orchestrator creates this network on startup.
+DNS answers are not filtered yet.
 
 #### Resource Limits
 

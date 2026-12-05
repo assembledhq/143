@@ -27,6 +27,23 @@
 #    that was open before this policy took effect is cut off rather than
 #    picked up mid-stream by conntrack as ESTABLISHED.
 #
+# 3. Internet egress (VIR-259), by the host-wide mode in
+#    /etc/143/sandbox-egress/mode (off, log or enforce; missing means log):
+#      - nat PREROUTING redirects the bridge's TCP 443 and 80 to
+#        sandbox-egress-proxy on the bridge gateway, which allows only
+#        allowlisted hostnames (TLS SNI / HTTP Host). Private destinations are
+#        not redirected, so the drops in 1 still decide them. In log mode the
+#        redirect is installed only while the proxy is listening, so a deploy
+#        that applies these rules before the proxy starts can't break egress;
+#        in enforce mode it is always installed, so a stopped proxy fails
+#        closed.
+#      - Other traffic leaving the bridge (except sandbox-dns's upstream DNS)
+#        is logged (rate-limited, prefix "143-sandbox-egress: ") and, in
+#        enforce mode, dropped.
+#      - The bridge may reach only the proxy ports on the host (INPUT), plus
+#        ICMP; anything else is logged and, in enforce mode, dropped.
+#    Off mode installs empty chains: egress is as before this policy.
+#
 # Why rules here instead of Docker's enable_icc=false: Docker cannot change
 # options on an existing network, so ICC would need every bridge recreated
 # (every running sandbox detached) to roll out. These rules ACCEPT allowed
@@ -58,7 +75,7 @@
 # rules tagged with this network's comment. Safe to call on every deploy.
 #
 # Requires: docker, iptables, iptables-restore, ip6tables, ip6tables-restore,
-# modprobe, sysctl,
+# modprobe, sysctl, ss (to see whether the egress proxy is listening),
 # flock (to serialize concurrent applies),
 # sandbox-netpolicy.sh next to this script, netfilter-persistent (optional,
 # for reboot survival).
@@ -118,11 +135,26 @@ sandbox_chain_base() {
 }
 ISOLATION_CHAIN="$(sandbox_chain_base "$NETWORK")"
 ALLOW_CHAIN="${ISOLATION_CHAIN}-A"
+# sandbox-netpolicy.sh keeps sandbox-dns's upstream-DNS exception here,
+# bound to its current address and MAC.
+RESOLVER_CHAIN="${ISOLATION_CHAIN}-R"
+# Internet egress policy (VIR-259): EGRESS_CHAIN (filter, from DOCKER-USER)
+# decides traffic leaving the bridge, INPUT_CHAIN what the bridge may reach on
+# the host, REDIRECT_CHAIN (nat PREROUTING) sends TCP 443/80 to the egress
+# proxy. Their contents depend on the host-wide mode in EGRESS_MODE_FILE.
+EGRESS_CHAIN="${ISOLATION_CHAIN}-E"
+INPUT_CHAIN="${ISOLATION_CHAIN}-I"
+REDIRECT_CHAIN="${ISOLATION_CHAIN}-N"
+EGRESS_MODE_FILE="${EGRESS_MODE_FILE:-/etc/143/sandbox-egress/mode}"
+# Keep in sync with cmd/sandbox-egress-proxy (TestSandboxEgressProxyPortsAgree).
+EGRESS_PROXY_TLS_PORT=3130
+EGRESS_PROXY_HTTP_PORT=3129
+EGRESS_LOG_PREFIX="143-sandbox-egress: "
 
 if [ "$VERIFY" -eq 1 ]; then
-  REQUIRED_BINS=(iptables ip6tables docker)
+  REQUIRED_BINS=(iptables ip6tables docker ss)
 else
-  REQUIRED_BINS=(iptables iptables-restore ip6tables ip6tables-restore modprobe sysctl)
+  REQUIRED_BINS=(iptables iptables-restore ip6tables ip6tables-restore modprobe sysctl ss)
 fi
 if [ "$BOOT" -eq 0 ]; then
   REQUIRED_BINS+=(docker)
@@ -133,6 +165,28 @@ for bin in "${REQUIRED_BINS[@]}"; do
     exit 1
   fi
 done
+
+# egress_mode: the host-wide egress mode (off, log or enforce), read the same
+# way by the proxy, the static-egress installer and sandbox-egress-gate.sh.
+egress_mode() {
+  local mode
+  # A missing file means "log" (nothing blocked until an operator turns
+  # enforcement on). A file that exists but can't be read, or holds an
+  # unknown value, fails closed to "enforce": the proxy reads it the same way.
+  # A symlink whose target doesn't resolve is an entry that can't be read,
+  # not a missing file.
+  [ -e "$EGRESS_MODE_FILE" ] || [ -L "$EGRESS_MODE_FILE" ] || { echo log; return 0; }
+  if ! mode="$(awk '!/^[[:space:]]*(#|$)/ { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$EGRESS_MODE_FILE" 2>/dev/null)"; then
+    echo enforce
+    return 0
+  fi
+  case "$mode" in
+    off|log|enforce) echo "$mode" ;;
+    "") echo log ;;
+    *) echo enforce ;;
+  esac
+}
+EGRESS_MODE="$(egress_mode)"
 
 # state_value KEY: read KEY=VALUE from the saved state without sourcing it.
 state_value() {
@@ -209,6 +263,28 @@ else
   fi
 fi
 
+# The egress proxy listens on the bridge gateway, the first host address
+# (Docker's default for a /24).
+if [ -n "${SANDBOX_GATEWAY_IP:-}" ]; then
+  GATEWAY_IP="$SANDBOX_GATEWAY_IP"
+elif [[ "$SUBNET" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.0/24$ ]]; then
+  GATEWAY_IP="${BASH_REMATCH[1]}.1"
+else
+  echo "ERROR: cannot derive the bridge gateway for $NETWORK ($SUBNET); set SANDBOX_GATEWAY_IP." >&2
+  exit 1
+fi
+# REDIRECT sends connections to the bridge's own address, so a bridge with a
+# different gateway would redirect web traffic to an address the proxy isn't
+# on. Refuse before changing any rules (empty means Docker's default).
+if [ "$BOOT" -eq 0 ]; then
+  DOCKER_GATEWAY=$(docker network inspect "$NETWORK" \
+    -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+  if [ -n "$DOCKER_GATEWAY" ] && [ "$DOCKER_GATEWAY" != "$GATEWAY_IP" ]; then
+    echo "ERROR: docker network '$NETWORK' has gateway $DOCKER_GATEWAY, but sandbox-egress-proxy listens on $GATEWAY_IP. Recreate the network with gateway $GATEWAY_IP." >&2
+    exit 1
+  fi
+fi
+
 # Print the rules in CHAIN (from `iptables -S` style output on stdin) whose
 # --comment is exactly TAG. Exact matching matters: one network's tag can be
 # a prefix of another's (143-sandbox vs 143-sandbox-static-egress), and a
@@ -232,13 +308,94 @@ isolation_rules() {
   echo "-m comment --comment $COMMENT_TAG -j $ALLOW_CHAIN"
   echo "-m comment --comment $COMMENT_TAG -j DROP"
 }
-# In order: the same-bridge jump first, then the egress drops.
+# In order: the same-bridge jump first, then the private-range drops, then
+# the internet egress chain.
 docker_user_rules() {
   local dest
   echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $ISOLATION_CHAIN"
   for dest in "${BLOCKED_DESTS[@]}"; do
     echo "-s $SUBNET -d $dest -m comment --comment $COMMENT_TAG -j DROP"
   done
+  echo "-s $SUBNET ! -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $EGRESS_CHAIN"
+}
+
+# Traffic from the bridge to the internet that the proxy doesn't carry. TCP
+# 443/80 never gets here: nat PREROUTING redirects it to the proxy on the
+# host. sandbox-dns forwards queries upstream from its own address, so it may
+# send DNS. Everything else is logged (rate-limited) and, in enforce mode,
+# dropped. Empty in off mode.
+egress_rules() {
+  [ "$EGRESS_MODE" = off ] && return 0
+  echo "-m comment --comment $COMMENT_TAG -j $RESOLVER_CHAIN"
+  echo "-m limit --limit 6/min --limit-burst 20 -m comment --comment $COMMENT_TAG -j LOG --log-prefix \"$EGRESS_LOG_PREFIX\""
+  if [ "$EGRESS_MODE" = enforce ]; then
+    echo "-m comment --comment $COMMENT_TAG -j DROP"
+  fi
+}
+
+# What the bridge may reach on the host itself (INPUT). Redirected traffic
+# arrives here addressed to the proxy ports on the gateway. Nothing else on
+# the host is a sandbox dependency. Empty in off mode.
+input_rules() {
+  [ "$EGRESS_MODE" = off ] && return 0
+  echo "-d $GATEWAY_IP/32 -p tcp -m tcp --dport $EGRESS_PROXY_TLS_PORT -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-d $GATEWAY_IP/32 -p tcp -m tcp --dport $EGRESS_PROXY_HTTP_PORT -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-p icmp -m comment --comment $COMMENT_TAG -j ACCEPT"
+  # Replies to connections the host opened only: a connection a sandbox
+  # opened to some other host port while in log mode must not survive the
+  # switch to enforce.
+  echo "-m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -m comment --comment $COMMENT_TAG -j ACCEPT"
+  echo "-m limit --limit 6/min --limit-burst 20 -m comment --comment $COMMENT_TAG -j LOG --log-prefix \"$EGRESS_LOG_PREFIX\""
+  if [ "$EGRESS_MODE" = enforce ]; then
+    echo "-m comment --comment $COMMENT_TAG -j DROP"
+  fi
+}
+
+# proxy_listening: the egress proxy accepts connections on this bridge's
+# gateway for both redirect ports. The proxy binds the gateway address
+# itself, never a wildcard: an unrelated service on 0.0.0.0:3130 must not
+# count. Where ss can see a socket's process (as root), it must be the proxy.
+# Keep in sync with sandbox-egress-gate.sh and install-static-egress-worker.sh.
+proxy_listening() {
+  local listening port
+  listening="$(ss -Hltnp 2>/dev/null | awk '$6 == "" || $6 ~ /"sandbox-egress/ { print $4 }')" || return 1
+  for port in "$EGRESS_PROXY_TLS_PORT" "$EGRESS_PROXY_HTTP_PORT"; do
+    printf '%s\n' "$listening" | grep -qxF "$GATEWAY_IP:$port" || return 1
+  done
+}
+
+# redirect_active: whether TCP 443/80 should be redirected to the proxy. In
+# enforce mode always, so a stopped proxy fails closed rather than letting
+# sandboxes connect directly. In log mode only while the proxy is listening:
+# log mode must never break egress, and the first deploy applies these rules
+# before the proxy container starts (sandbox-netpolicy.sh's next check
+# installs the redirect once it's up).
+redirect_active() {
+  case "$EGRESS_MODE" in
+    enforce) return 0 ;;
+    log) proxy_listening ;;
+    *) return 1 ;;
+  esac
+}
+
+# nat PREROUTING for the bridge. Private destinations are left alone so the
+# DOCKER-USER drops still decide them (the proxy runs on the host, where they
+# would otherwise be reachable).
+redirect_rules() {
+  local dest
+  redirect_active || return 0
+  echo "-s $DNS_IP/32 -m comment --comment $COMMENT_TAG -j RETURN"
+  for dest in "${BLOCKED_DESTS[@]}"; do
+    echo "-d $dest -m comment --comment $COMMENT_TAG -j RETURN"
+  done
+  echo "-p tcp -m tcp --dport 443 -m comment --comment $COMMENT_TAG -j REDIRECT --to-ports $EGRESS_PROXY_TLS_PORT"
+  echo "-p tcp -m tcp --dport 80 -m comment --comment $COMMENT_TAG -j REDIRECT --to-ports $EGRESS_PROXY_HTTP_PORT"
+}
+input_hook_rule() {
+  echo "-i $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $INPUT_CHAIN"
+}
+redirect_hook_rule() {
+  echo "-i $BRIDGE_IF -m comment --comment $COMMENT_TAG -j $REDIRECT_CHAIN"
 }
 ipv6_rule() {
   echo "-i $BRIDGE_IF -o $BRIDGE_IF -m comment --comment $COMMENT_TAG -j DROP"
@@ -265,7 +422,7 @@ first_rule_before() {
     {
       n = split(body, w, " "); jump = ""
       for (i = 1; i < n; i++) if (w[i] == "-j" || w[i] == "-g") jump = w[i + 1]
-      if (jump == "DROP" || jump ~ /^143SBX-[0-9]+$/) next
+      if (jump == "DROP" || jump ~ /^143SBX-[0-9]+(-E)?$/) next
       print body
       exit
     }
@@ -319,6 +476,33 @@ verify_isolation() {
       ok=1
     fi
   fi
+  if [ "$(iptables -S "$EGRESS_CHAIN" 2>/dev/null | rule_bodies "$EGRESS_CHAIN")" != "$(egress_rules)" ]; then
+    echo "VERIFY: egress chain $EGRESS_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs (mode $EGRESS_MODE)" >&2
+    ok=1
+  fi
+  if [ "$(iptables -S INPUT 2>/dev/null | rules_with_tag "$COMMENT_TAG" | rule_bodies INPUT)" != "$(input_hook_rule)" ]; then
+    echo "VERIFY: INPUT does not jump to $INPUT_CHAIN exactly once for $BRIDGE_IF" >&2
+    ok=1
+  fi
+  if [ "$(iptables -S "$INPUT_CHAIN" 2>/dev/null | rule_bodies "$INPUT_CHAIN")" != "$(input_rules)" ]; then
+    echo "VERIFY: host input chain $INPUT_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs (mode $EGRESS_MODE)" >&2
+    ok=1
+  fi
+  if [ "$(iptables -t nat -S PREROUTING 2>/dev/null | rules_with_tag "$COMMENT_TAG" | rule_bodies PREROUTING)" != "$(redirect_hook_rule)" ]; then
+    echo "VERIFY: nat PREROUTING does not jump to $REDIRECT_CHAIN exactly once for $BRIDGE_IF" >&2
+    ok=1
+  fi
+  if [ "$(iptables -t nat -S "$REDIRECT_CHAIN" 2>/dev/null | rule_bodies "$REDIRECT_CHAIN")" != "$(redirect_rules)" ]; then
+    echo "VERIFY: proxy redirect chain $REDIRECT_CHAIN for $NETWORK differs from what sandbox-firewall.sh installs (mode $EGRESS_MODE)" >&2
+    ok=1
+  fi
+  # A stopped proxy in enforce mode is an outage, not an isolation failure:
+  # web traffic fails closed. Warn, but don't fail verification: the deploy
+  # that would fix the proxy waits on this check, and at boot the firewall
+  # runs before Docker (which runs the proxy) can start.
+  if [ "$VERIFY" -eq 1 ] && [ "$EGRESS_MODE" = enforce ] && ! proxy_listening; then
+    echo "WARNING: the sandbox egress proxy is not listening on $GATEWAY_IP; sandbox web traffic fails closed until it starts (enforce mode)" >&2
+  fi
   return "$ok"
 }
 
@@ -336,7 +520,7 @@ fi
 strip_saved_allow_lists() {
   local saved="${SAVED_RULES_V4:-/etc/iptables/rules.v4}"
   if [ -f "$saved" ]; then
-    sed -E '/^-A 143SBX-[0-9]+-A /d' "$saved" > "$saved.tmp"
+    sed -E '/^-A 143SBX-[0-9]+-[AR] /d' "$saved" > "$saved.tmp"
     chmod --reference="$saved" "$saved.tmp" 2>/dev/null || true
     mv -f "$saved.tmp" "$saved"
   fi
@@ -378,6 +562,7 @@ fi
 # entries saved for the previous boot's addresses must not apply to whatever
 # gets those addresses now.
 iptables -N "$ALLOW_CHAIN" 2>/dev/null || true
+iptables -N "$RESOLVER_CHAIN" 2>/dev/null || true
 if [ "$BOOT" -eq 0 ]; then
   "$NETPOLICY_SCRIPT" sync "$NETWORK"
 fi
@@ -397,9 +582,12 @@ OLD_IP6_RULES="$(ip6tables -S FORWARD | rules_with_tag "$COMMENT_TAG")"
   echo "COMMIT"
 } | ip6tables-restore --noflush
 
-# Snapshot this network's existing DOCKER-USER rules before starting the
-# transaction (iptables-restore may hold the xtables lock while it reads).
+# Snapshot this network's existing DOCKER-USER, INPUT and nat PREROUTING
+# rules before starting the transactions (iptables-restore may hold the
+# xtables lock while it reads).
 OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG")"
+OLD_INPUT_RULES="$(iptables -S INPUT | rules_with_tag "$COMMENT_TAG")"
+OLD_PREROUTING_RULES="$(iptables -t nat -S PREROUTING | rules_with_tag "$COMMENT_TAG")"
 
 # One transaction: rebuild the isolation chain, remove this network's old
 # DOCKER-USER rules (including the pre-VIR-260 blanket same-subnet RETURN),
@@ -420,9 +608,18 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
   fi
   if [ "$BOOT" -eq 1 ]; then
     echo ":$ALLOW_CHAIN - [0:0]"
+    echo ":$RESOLVER_CHAIN - [0:0]"
   fi
   echo ":$ISOLATION_CHAIN - [0:0]"
   isolation_rules | sed "s/^/-A $ISOLATION_CHAIN /"
+  echo ":$EGRESS_CHAIN - [0:0]"
+  egress_rules | sed "s/^/-A $EGRESS_CHAIN /"
+  echo ":$INPUT_CHAIN - [0:0]"
+  input_rules | sed "s/^/-A $INPUT_CHAIN /"
+  if [ -n "$OLD_INPUT_RULES" ]; then
+    printf '%s\n' "$OLD_INPUT_RULES" | sed 's/^-A /-D /'
+  fi
+  echo "-I INPUT 1 $(input_hook_rule)"
   if [ -n "$OLD_DOCKER_USER_RULES" ]; then
     printf '%s\n' "$OLD_DOCKER_USER_RULES" | sed 's/^-A /-D /'
   fi
@@ -431,6 +628,20 @@ OLD_DOCKER_USER_RULES="$(iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG"
     echo "-I DOCKER-USER $position $rule"
     position=$((position + 1))
   done < <(docker_user_rules)
+  echo "COMMIT"
+} | iptables-restore --noflush
+
+# The proxy redirect, in its own table's transaction. Rebuilt on every run
+# because whether it is active depends on the mode and, in log mode, on the
+# proxy listening right now.
+{
+  echo "*nat"
+  echo ":$REDIRECT_CHAIN - [0:0]"
+  redirect_rules | sed "s/^/-A $REDIRECT_CHAIN /"
+  if [ -n "$OLD_PREROUTING_RULES" ]; then
+    printf '%s\n' "$OLD_PREROUTING_RULES" | sed 's/^-A /-D /'
+  fi
+  echo "-I PREROUTING 1 $(redirect_hook_rule)"
   echo "COMMIT"
 } | iptables-restore --noflush
 
@@ -482,6 +693,6 @@ if [ "$BOOT" -eq 0 ]; then
   fi
 fi
 
-echo "Applied sandbox isolation and egress rules ($NETWORK, $SUBNET, dns $DNS_IP):"
+echo "Applied sandbox isolation and egress rules ($NETWORK, $SUBNET, dns $DNS_IP, egress mode $EGRESS_MODE$(redirect_active && echo ", proxy redirect on" || echo ", proxy redirect off")):"
 iptables -S DOCKER-USER | rules_with_tag "$COMMENT_TAG" || true
 iptables -S "$ISOLATION_CHAIN" || true
