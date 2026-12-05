@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/assembledhq/143/internal/services/agent"
 )
@@ -57,6 +58,19 @@ type InteractiveRunSpec struct {
 	// returned via InteractiveRunResult.Stderr so adapters can surface
 	// them in error messages.
 	OnStderr LineHandler
+
+	// Abort lets the adapter's own line handlers stop the command early,
+	// for example when the CLI is stuck retrying a throttled credential.
+	// Closing the channel delivers the profile's graceful interrupt and
+	// force-stops the command if it is still running after AbortGrace.
+	// runInteractiveCommand still waits for the provider to report the exit,
+	// and returns an error when the provider cannot confirm it. Nil disables
+	// early abort.
+	Abort <-chan struct{}
+
+	// AbortGrace bounds how long an aborted command may take to exit after
+	// the graceful interrupt. Zero uses defaultAbortGrace.
+	AbortGrace time.Duration
 }
 
 // InteractiveRunResult is the shared outcome of an interactive agent run.
@@ -66,7 +80,42 @@ type InteractiveRunResult struct {
 	// OnStderr. Bounded only by what the CLI emits — adapters should treat
 	// it as best-effort diagnostic context, not raw user input.
 	Stderr []byte
+	// Aborted reports that InteractiveRunSpec.Abort fired before the
+	// command exited on its own.
+	Aborted bool
+	// AbortErr is the interrupt or force-stop failure observed while
+	// aborting, kept as diagnostic context.
+	AbortErr error
+	// ForceStopFailed reports that the abort escalated to a force-stop and
+	// the force-stop returned an error. The provider may still have confirmed
+	// the exit; adapters treat it as an unclean stop and must not let the
+	// caller re-run the turn in the same sandbox.
+	ForceStopFailed bool
+	// SandboxDestroyed reports that the runtime destroyed the sandbox because
+	// the provider could not confirm an aborted command exited. The next turn
+	// finds the container gone and starts from the last snapshot.
+	SandboxDestroyed bool
+	// DestroyErr is the error from that destroy, if it failed.
+	DestroyErr error
 }
+
+// withSandboxRetirement adds the outcome of an unconfirmed-stop sandbox
+// destroy to err.
+func (r InteractiveRunResult) withSandboxRetirement(err error) error {
+	switch {
+	case r.DestroyErr != nil:
+		return errors.Join(err, fmt.Errorf("destroy sandbox after unconfirmed stop: %w", r.DestroyErr))
+	case r.SandboxDestroyed:
+		return fmt.Errorf("%w (sandbox destroyed so it cannot be reused)", err)
+	default:
+		return err
+	}
+}
+
+const (
+	defaultAbortGrace  = 10 * time.Second
+	abortSignalTimeout = 30 * time.Second
+)
 
 const maxStreamLineBytes = 16 * 1024 * 1024
 
@@ -176,7 +225,28 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 		}()
 	}
 
+	exited := make(chan struct{})
+	var (
+		abortWg         sync.WaitGroup
+		aborted         bool
+		abortErr        error
+		forceStopFailed bool
+	)
+	if spec.Abort != nil {
+		abortWg.Add(1)
+		go func() {
+			defer abortWg.Done()
+			select {
+			case <-spec.Abort:
+				aborted = true
+				forceStopFailed, abortErr = abortInteractiveCommand(ctx, handle, cancelSpec, spec.AbortGrace, exited)
+			case <-exited:
+			}
+		}()
+	}
+
 	exitCode, waitErr := handle.Wait(ctx)
+	close(exited)
 	if waitErr != nil {
 		closeHandleFunc()
 	}
@@ -185,8 +255,21 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	// before returning so callers see the full stderr buffer and any
 	// scanner error.
 	wg.Wait()
+	abortWg.Wait()
 
-	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes()}
+	result := InteractiveRunResult{ExitCode: exitCode, Stderr: stderrBuf.Bytes(), Aborted: aborted, AbortErr: abortErr, ForceStopFailed: forceStopFailed}
+	// An aborted command the provider still reports running may keep writing
+	// to the workspace. Destroy the sandbox so no later turn reuses it. A
+	// confirmed exit (even after a signal helper error) or an inconclusive
+	// inspection leaves the sandbox to the usual holder-aware cleanup, and a
+	// Wait error after the caller's own cancellation is left to its cancel
+	// handling.
+	if aborted && errors.Is(waitErr, agent.ErrInteractiveExecStillRunning) && ctx.Err() == nil {
+		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+		result.DestroyErr = provider.Destroy(destroyCtx, sandbox)
+		cancel()
+		result.SandboxDestroyed = result.DestroyErr == nil
+	}
 	switch {
 	case waitErr != nil:
 		return result, waitErr
@@ -196,6 +279,54 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 		return result, fmt.Errorf("read agent stderr: %w", stderrScanErr)
 	}
 	return result, nil
+}
+
+// abortInteractiveCommand delivers the graceful interrupt, then force-stops
+// the command if it has not exited within grace. Signals use a context that
+// survives the caller's cancellation so an abort racing shutdown still lands.
+// forceStopFailed reports a force-stop that returned an error.
+func abortInteractiveCommand(ctx context.Context, handle agent.InteractiveCommandHandle, spec agent.CancellationSpec, grace time.Duration, exited <-chan struct{}) (forceStopFailed bool, err error) {
+	signalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+	defer cancel()
+	// The interrupt is moot once the command exits, so a slow signal helper
+	// must not hold up the caller after Wait returns.
+	go func() {
+		select {
+		case <-exited:
+			cancel()
+		case <-signalCtx.Done():
+		}
+	}()
+	interruptErr := handle.Interrupt(signalCtx, spec)
+	if errors.Is(interruptErr, agent.ErrUnsupportedInterruptMethod) && spec.Method != agent.CancellationMethodCtrlC {
+		interruptErr = handle.Interrupt(signalCtx, agent.DefaultCancellationSpec)
+	}
+	if interruptErr == nil {
+		if grace <= 0 {
+			grace = defaultAbortGrace
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-exited:
+			return false, nil
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-exited:
+		return false, interruptErr
+	default:
+	}
+	killCtx, killCancel := context.WithTimeout(context.WithoutCancel(ctx), abortSignalTimeout)
+	defer killCancel()
+	if err := handle.Kill(killCtx); err != nil {
+		return true, errors.Join(interruptErr, fmt.Errorf("force-stop aborted command: %w", err))
+	}
+	if interruptErr != nil {
+		return false, fmt.Errorf("interrupt aborted command: %w", interruptErr)
+	}
+	return false, nil
 }
 
 // streamLines reads from r and invokes handler for each newline-delimited

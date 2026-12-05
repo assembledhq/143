@@ -94,6 +94,12 @@ var ErrSessionTimedOut = errors.New("session timed out")
 // cancelled terminal state.
 var ErrSessionCancelled = errors.New("session cancelled")
 
+// ErrSessionCancelledBeforeFallback is the ErrSessionCancelled ContinueSession
+// returns when the rate-limit fallback gate observed a cancel before its
+// normal delivery. The turn is already settled as cancelled, so the worker
+// must treat the job as finished rather than retry it.
+var ErrSessionCancelledBeforeFallback = fmt.Errorf("%w before a rate-limit fallback", ErrSessionCancelled)
+
 // ErrSessionInterrupted is returned when a session turn stopped because the
 // platform interrupted execution (for example worker drain or parent context
 // cancellation) without explicit user cancellation. Workers should retry or
@@ -1240,21 +1246,25 @@ func (o *Orchestrator) RequestSessionStopByID(sessionID uuid.UUID, reason StopRe
 	return o.cancels.RequestStop(sessionID, reason, 30*time.Second)
 }
 
-func (o *Orchestrator) honorPendingCancelRequest(ctx context.Context, orgID, sessionID uuid.UUID, log zerolog.Logger) {
+// honorPendingCancelRequest consumes a durable session cancel request and
+// delivers it to the local cancel registry. It reports whether a request was
+// pending.
+func (o *Orchestrator) honorPendingCancelRequest(ctx context.Context, orgID, sessionID uuid.UUID, log zerolog.Logger) bool {
 	if o.cancels == nil || o.sessions == nil {
-		return
+		return false
 	}
 	pending, err := o.sessions.ConsumeCancelRequest(ctx, orgID, sessionID)
 	if err != nil {
 		log.Warn().Err(err).Msg("failed to consume pending session cancel request")
-		return
+		return false
 	}
 	if !pending {
-		return
+		return false
 	}
 	if !o.cancels.CancelSession(sessionID) {
 		log.Warn().Msg("pending session cancel request found no local cancel registry entry")
 	}
+	return true
 }
 
 type workspaceSnapshotUpdater interface {
@@ -3982,7 +3992,13 @@ func (o *Orchestrator) RunAgent(ctx context.Context, run *models.Session) (retur
 	// the (possibly retried) result indicates a credential-level failure.
 	// No-ops cleanly for agent types whose auth flows do not pass through
 	// the unified resolver (e.g. Codex subscription via codexauth.Service).
-	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runtimeTracker, log)
+	runStopRequested := o.fallbackStopRequested(ctx, run.OrgID, run.ID, primaryThreadID, func() StopReason {
+		if o.cancels == nil {
+			return StopReasonNone
+		}
+		return o.cancels.StopReason(run.ID)
+	}, func() { cancel(ErrUserCancelCause) }, log)
+	result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, run, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, false, runStopRequested, runtimeTracker, log)
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
 	if !parseCredentialFailureSignal(result, time.Now()).RateLimited {
@@ -6184,8 +6200,15 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 	// 6c. Shed the just-picked credential when the (post-retry) result shows
 	// rate-limit or auth-rejected signals. Same semantics as the entry-turn
 	// path above; see shedOnRunResult.
+	cancelledBeforeFallback := false
 	if codeReviewTurn == nil {
-		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, runtimeTracker, log)
+		continueStopRequested := o.fallbackStopRequested(ctx, session.OrgID, session.ID, threadID, func() StopReason {
+			return o.continueStopReason(session, threadID)
+		}, func() {
+			cancelledBeforeFallback = true
+			cancel(ErrUserCancelCause)
+		}, log)
+		result, err, _ = o.retrySessionOnCredentialRateLimit(ctx, session, writeCtx, sandboxCfg, sandbox, adapter, execCtx, prompt, result, err, true, continueStopRequested, runtimeTracker, log)
 	}
 	automationTurn.markAgentEnded()
 	err = errors.Join(err, streamErr)
@@ -6196,14 +6219,7 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		o.shedOnRunResult(ctx, session.AgentType, session.OrgID, session.TriggeredByUserID, result, err, log, sandbox)
 	}
 
-	stopReason := StopReasonNone
-	if o.cancels != nil {
-		if isCodeReviewThreadTurn(session, threadID) {
-			stopReason = o.cancels.StopReasonScoped(session.ID, *threadID)
-		} else {
-			stopReason = o.cancels.StopReason(session.ID)
-		}
-	}
+	stopReason := o.continueStopReason(session, threadID)
 	wasCancelled := stopReason == StopReasonUserCancel || isUserCancelContext(ctx)
 	systemStopReason := interruptedStopReason(ctx, stopReason)
 	if codeReviewTurn != nil {
@@ -6293,6 +6309,11 @@ func (o *Orchestrator) ContinueSession(ctx context.Context, session *models.Sess
 		reportThreadAgentSessionID(opts, result)
 		o.handleCancelledSession(ctx, session, sandbox, result, messageTurnNumber, cancelScope, activityExecution, log)
 		drainAfterRelease = true
+		if cancelledBeforeFallback {
+			// The worker has not seen this cancel yet. Report it so the worker
+			// settles the cancel instead of running post-success actions.
+			return ErrSessionCancelledBeforeFallback
+		}
 		return nil
 	}
 	if systemStopReason == StopReasonWorkerDrain {
@@ -7860,6 +7881,85 @@ func (o *Orchestrator) failRunWithResultAndPhaseTerminal(ctx context.Context, ru
 	}
 	o.notifyPagerDutySessionComplete(ctx, run, models.SessionStatusFailed, errMsg)
 	o.enqueueLinearMilestone(ctx, run, "failed")
+}
+
+// continueStopReason is the graceful-stop reason that governs a
+// ContinueSession turn. A code review thread turn answers only to its own
+// scope, so a sibling reviewer's stop does not affect it.
+func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uuid.UUID) StopReason {
+	if o.cancels == nil {
+		return StopReasonNone
+	}
+	if isCodeReviewThreadTurn(session, threadID) {
+		return o.cancels.StopReasonScoped(session.ID, *threadID)
+	}
+	return o.cancels.StopReason(session.ID)
+}
+
+// fallbackStopRequested reports that a turn is being stopped: a stop recorded
+// in the session registry, a durable session cancel request that has not
+// reached this worker yet, a tab cancel delivered to the thread's run, or a tab
+// cancel already stored on the thread that this worker's executor heartbeat has
+// not observed yet. A start clears the stored tab mark, so a set mark belongs
+// to the current turn.
+//
+// A cancel found here has not been delivered through the usual path, so
+// onCancel delivers it to the executing run (cancelling its context with
+// ErrUserCancelCause) and the turn settles as cancelled, with its workspace
+// snapshot. A pending session cancel also goes to every scope of the session,
+// as any session cancel does. A failed thread read only skips the fallback:
+// ending the turn rate limited is safer than replaying a turn that may have
+// been cancelled, but it is not reported as a cancel.
+func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, onCancel func(), log zerolog.Logger) func() bool {
+	return func() bool {
+		if reason := sessionStop(); reason != StopReasonNone {
+			// A user cancel already reached the registry during its grace
+			// period. Settle it as terminal like a cancel found below, so the
+			// worker does not treat the stopped turn as a success.
+			if reason == StopReasonUserCancel {
+				onCancel()
+			}
+			return true
+		}
+		if o.honorPendingCancelRequest(ctx, orgID, sessionID, log) {
+			onCancel()
+			return true
+		}
+		if threadID == nil || *threadID == uuid.Nil {
+			return false
+		}
+		if o.threadCancels.StopRequested(*threadID) {
+			onCancel()
+			return true
+		}
+		if o.sessionThreads == nil {
+			return false
+		}
+		thread, err := o.sessionThreads.GetByID(ctx, orgID, *threadID)
+		if err != nil {
+			log.Warn().Err(err).Str("thread_id", threadID.String()).Msg("could not read tab cancellation before rate-limit fallback; not retrying")
+			return true
+		}
+		if thread.CancelRequestedAt == nil && thread.Status != models.ThreadStatusCancelled {
+			return false
+		}
+		onCancel()
+		return true
+	}
+}
+
+// fallbackRetryStopped reports that the turn is being stopped, so a rate-limit
+// fallback must not replay it on another credential. A graceful stop records
+// its reason before the execution context is cancelled, so both are checked.
+func fallbackRetryStopped(execCtx context.Context, stopRequested func() bool) bool {
+	return execCtx.Err() != nil || (stopRequested != nil && stopRequested())
+}
+
+func logFallbackRetryStopped(log zerolog.Logger, session *models.Session) {
+	log.Info().
+		Str("session_id", session.ID.String()).
+		Str("agent_type", string(session.AgentType)).
+		Msg("not retrying on a fallback credential: the turn is being stopped")
 }
 
 // reportThreadAgentSessionID hands a thread-scoped turn's own conversation ID
@@ -10249,6 +10349,7 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	result *AgentResult,
 	err error,
 	createBlockedMessage bool,
+	stopRequested func() bool,
 	runtimeTracker *runtimeProgressTracker,
 	log zerolog.Logger,
 ) (*AgentResult, error, bool) {
@@ -10258,6 +10359,10 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	}
 
 	o.shedOnRunResult(ctx, session.AgentType, session.OrgID, session.TriggeredByUserID, result, err, log, sandbox)
+	if fallbackRetryStopped(execCtx, stopRequested) {
+		logFallbackRetryStopped(log, session)
+		return result, err, false
+	}
 
 	resolution := o.resolveSessionCredentials(ctx, session, sandboxCfg)
 	if resolution.credentialLookupErr != nil {
@@ -10282,6 +10387,12 @@ func (o *Orchestrator) retrySessionOnCredentialRateLimit(
 	authBillingMode, authErr := o.prepareAgentAuthForRetry(ctx, session, writeCtx.ThreadID, retrySandbox, refreshedEnv)
 	if authErr != nil {
 		return result, authErr, false
+	}
+	// A stop can arrive while the fallback credential is prepared. Check again
+	// before switching the binding so a stopped turn is never replayed.
+	if fallbackRetryStopped(execCtx, stopRequested) {
+		logFallbackRetryStopped(log, session)
+		return result, err, false
 	}
 	*sandbox = *retrySandbox
 	prompt.UsageHint.BillingMode = authBillingMode

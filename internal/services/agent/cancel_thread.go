@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,9 @@ type threadCancelEntry struct {
 	mu     sync.Mutex
 	handle InteractiveCommandHandle
 	once   sync.Once
+	// stopRequested records that a cancel reached this registration, before
+	// its grace period cancels the context.
+	stopRequested atomic.Bool
 }
 
 // ThreadCancelRegistry maps thread IDs to their cancellable agent run.
@@ -165,8 +169,23 @@ func (r *ThreadCancelRegistry) CancelThreadTurn(threadID uuid.UUID, expectedTurn
 	if entry.expectedTurn != expectedTurn {
 		return false
 	}
+	entry.stopRequested.Store(true)
 	entry.once.Do(func() { go r.doCancel(threadID, entry, 30*time.Second) })
 	return true
+}
+
+// StopRequested reports that a cancel reached the thread's current run. The
+// run's context is only cancelled after the grace period, so callers that
+// would start new work for the turn check this first.
+func (r *ThreadCancelRegistry) StopRequested(threadID uuid.UUID) bool {
+	if r == nil {
+		return false
+	}
+	val, ok := r.mu.Load(threadID)
+	if !ok {
+		return false
+	}
+	return val.(*threadCancelEntry).stopRequested.Load()
 }
 
 func (r *ThreadCancelRegistry) requestStop(threadID uuid.UUID, graceWindow time.Duration) bool {
@@ -175,6 +194,7 @@ func (r *ThreadCancelRegistry) requestStop(threadID uuid.UUID, graceWindow time.
 		return false
 	}
 	entry := val.(*threadCancelEntry)
+	entry.stopRequested.Store(true)
 	entry.once.Do(func() {
 		go r.doCancel(threadID, entry, graceWindow)
 	})

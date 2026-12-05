@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -1796,6 +1798,209 @@ func TestShellEscapeCodex(t *testing.T) {
 			if got != tt.expected {
 				t.Errorf("shellEscapeCodex(%q) = %q, want %q", tt.input, got, tt.expected)
 			}
+		})
+	}
+}
+
+func TestCodexThrottleDetection(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		line      string
+		wantEvent bool
+	}{
+		{
+			name:      "throttled reconnect error event",
+			line:      `{"type":"error","message":"Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"}`,
+			wantEvent: true,
+		},
+		{
+			name:      "throttled reconnect carried in the error field",
+			line:      `{"type":"error","error":"Reconnecting... 3/5 (exceeded retry limit, last status: 429 Too Many Requests)"}`,
+			wantEvent: true,
+		},
+		{
+			name: "transport reconnect is left to Codex",
+			line: `{"type":"error","error":"Reconnecting... 2/5 (stream disconnected before completion: failed to lookup address information: Try again)"}`,
+		},
+		{
+			name: "server error reconnect is left to Codex",
+			line: `{"type":"error","message":"Reconnecting... 1/5 (exceeded retry limit, last status: 503 Service Unavailable)"}`,
+		},
+		{
+			name: "agent message quoting the notice is model output",
+			line: `{"type":"item.completed","item":{"type":"agent_message","text":"Codex logs Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests) when throttled."}}`,
+		},
+		{
+			name: "terminal failure is classified after exit",
+			line: `{"type":"turn.failed","error":{"message":"Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"}}`,
+		},
+		{
+			name: "bare notice line is not a structured event",
+			line: `Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, gotEvent := codexThrottledReconnectEvent([]byte(tt.line))
+			require.Equal(t, tt.wantEvent, gotEvent, "detection should only trip on throttled reconnect error events")
+		})
+	}
+}
+
+func TestCodexAdapter_ExecuteKeepsTurnThatRecoversBeforeAbort(t *testing.T) {
+	t.Parallel()
+
+	throttled := "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"
+	exitCode := 0
+	handle := newScriptedInteractiveHandle([]string{
+		`{"type":"error","message":"` + throttled + `"}`,
+		`{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`,
+	}, nil, false, &exitCode)
+	provider := testutil.NewMockSandboxProvider()
+	provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {
+		return handle, nil
+	}
+	provider.ExecFn = func(_ context.Context, _ *agent.Sandbox, cmd string, stdout, _ io.Writer) (int, error) {
+		if strings.HasPrefix(cmd, "git rev-parse") {
+			_, err := io.WriteString(stdout, "true\n")
+			return 0, err
+		}
+		return 0, nil
+	}
+	sandbox := &agent.Sandbox{ID: "test-sandbox", SessionID: "test-session", OrgID: "test-org", WorkDir: "/workspace", HomeDir: "/home/sandbox", Metadata: map[string]string{agent.SandboxMetadataBaseCommitSHA: "base-commit"}}
+	adapter := NewCodexAdapter(zerolog.Nop())
+	// Long enough that Codex finishes before any force-stop.
+	adapter.throttleAbortGrace = time.Minute
+	logs := make(chan agent.LogEntry, 100)
+	result, err := adapter.Execute(WithSandboxProvider(context.Background(), provider), sandbox, &agent.AgentPrompt{UserPrompt: "Review a synthetic change."}, logs)
+	close(logs)
+	require.NoError(t, err, "a turn that finished should not fail")
+	require.Equal(t, 0, result.ExitCode, "the turn should keep its successful exit")
+	require.Empty(t, result.Error, "a recovered reconnect notice should not stay in a successful result")
+	require.Nil(t, result.CredentialFailure, "a successful turn should not report a credential failure")
+	require.False(t, agent.CredentialFailureSignalFromResult(result, time.Now()).RateLimited, "the orchestrator should not replay a successful turn")
+	_, killed := handle.stopCalls()
+	require.False(t, killed, "a turn that exited on its own should not be force-stopped")
+	require.Zero(t, provider.GetDestroyCalls(), "a confirmed exit should keep the sandbox")
+}
+
+func TestCodexAdapter_ExecuteStopsThrottledReconnect(t *testing.T) {
+	t.Parallel()
+
+	throttled := "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"
+	tests := []struct {
+		name           string
+		stdout         []string
+		stderr         []string
+		honorInterrupt bool
+		exitAfterWrite *int
+		interruptErr   error
+		killErr        error
+		wantStopped    bool
+		wantKilled     bool
+		wantExit       int
+		wantErr        bool
+	}{
+		{
+			name:           "throttled reconnect on the event stream",
+			stdout:         []string{`{"type":"thread.started","thread_id":"thread-1"}`, `{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: true,
+			wantStopped:    true,
+			wantExit:       130,
+		},
+		{
+			// Stderr also carries patch diagnostics that can quote the notice
+			// on a line of its own, so stderr never stops a run.
+			name:           "throttled notice on stderr keeps running",
+			stderr:         []string{throttled},
+			honorInterrupt: true,
+			exitAfterWrite: new(int),
+			wantExit:       0,
+		},
+		{
+			name:           "codex ignoring the interrupt is force-stopped",
+			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: false,
+			wantStopped:    true,
+			wantKilled:     true,
+			wantExit:       137,
+		},
+		{
+			name:           "failed interrupt escalates to a force-stop that still fails over",
+			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: true,
+			interruptErr:   errors.New("send sigint to tracked child: exec failed"),
+			wantStopped:    true,
+			wantKilled:     true,
+			wantExit:       137,
+		},
+		{
+			name:           "unconfirmed force-stop fails the attempt",
+			stdout:         []string{`{"type":"error","message":"` + throttled + `"}`},
+			honorInterrupt: false,
+			killErr:        errors.New("send sigkill to tracked child: exec failed"),
+			wantKilled:     true,
+			wantErr:        true,
+		},
+		{
+			name:           "transport reconnects keep running",
+			stdout:         []string{`{"type":"error","error":"Reconnecting... 2/5 (stream disconnected before completion: failed to lookup address information: Try again)"}`, `{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`},
+			honorInterrupt: true,
+			exitAfterWrite: new(int),
+			wantExit:       0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			handle := newScriptedInteractiveHandle(tt.stdout, tt.stderr, tt.honorInterrupt, tt.exitAfterWrite)
+			handle.interruptErr = tt.interruptErr
+			handle.killErr = tt.killErr
+			provider := testutil.NewMockSandboxProvider()
+			provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {
+				return handle, nil
+			}
+			provider.ExecFn = func(_ context.Context, _ *agent.Sandbox, cmd string, stdout, _ io.Writer) (int, error) {
+				if strings.HasPrefix(cmd, "git rev-parse") {
+					_, err := io.WriteString(stdout, "true\n")
+					return 0, err
+				}
+				return 0, nil
+			}
+			sandbox := &agent.Sandbox{ID: "test-sandbox", SessionID: "test-session", OrgID: "test-org", WorkDir: "/workspace", HomeDir: "/home/sandbox", Metadata: map[string]string{agent.SandboxMetadataBaseCommitSHA: "base-commit"}}
+			adapter := NewCodexAdapter(zerolog.Nop())
+			adapter.throttleAbortGrace = 20 * time.Millisecond
+			logs := make(chan agent.LogEntry, 100)
+			result, err := adapter.Execute(WithSandboxProvider(context.Background(), provider), sandbox, &agent.AgentPrompt{UserPrompt: "Review a synthetic change."}, logs)
+			close(logs)
+			if tt.wantErr {
+				// No result means the orchestrator has no rate-limit signal to
+				// act on, so it cannot re-run the turn in this sandbox.
+				require.ErrorContains(t, err, "force-stop", "an unclean stop should fail the attempt")
+				require.Zero(t, provider.GetDestroyCalls(), "a force-stop whose exit was confirmed should leave the sandbox to normal cleanup")
+				require.Nil(t, result, "an unclean stop should not return a result the orchestrator could retry")
+				_, killed := handle.stopCalls()
+				require.True(t, killed, "the ignored interrupt should still escalate to force-stop")
+				return
+			}
+			require.NoError(t, err, "a stopped Codex attempt should still return its execution result")
+			require.Zero(t, provider.GetDestroyCalls(), "a confirmed stop should keep the sandbox")
+			require.Equal(t, tt.wantExit, result.ExitCode, "the result should carry the stopped command's exit code")
+			interrupts, killed := handle.stopCalls()
+			require.Equal(t, tt.wantKilled, killed, "force-stop should only follow an ignored interrupt")
+			if !tt.wantStopped {
+				require.Equal(t, 0, interrupts, "Codex should not be interrupted for reconnects it can recover from")
+				require.Nil(t, result.CredentialFailure, "a recovered run should not report a credential failure")
+				return
+			}
+			require.Equal(t, 1, interrupts, "Codex should be interrupted once after a throttled reconnect")
+			require.Equal(t, &agent.CredentialFailureSignal{RateLimited: true, Message: throttled}, result.CredentialFailure, "the result should report the rate limit so the orchestrator fails over")
+			require.Contains(t, result.Error, throttled, "the throttle detail should survive exit-error finalization")
+			require.True(t, agent.CredentialFailureSignalFromResult(result, time.Now()).RateLimited, "the orchestrator's parser should treat the stopped attempt as rate-limited")
 		})
 	}
 }
