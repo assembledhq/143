@@ -20,18 +20,21 @@ export function ReviewNowFromComment({ canManage }: { canManage: boolean }) {
     enabled: validID,
     retry: false,
   });
+  const target = review.data?.data;
+  const repositoryID = target?.repository_id;
   const policy = useQuery({
-    queryKey: queryKeys.codeReviews.policy,
-    queryFn: () => api.codeReviews.getPolicy(),
-    enabled: Boolean(sessionID),
+    queryKey: queryKeys.codeReviews.repositoryPolicy(repositoryID),
+    queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID!),
+    enabled: Boolean(repositoryID) && canManage,
   });
   const close = () => { void setSessionID(null); void setOverrideSizeLimits(null); void setUseReviewHistory(null); };
-  const target = review.data?.data;
   const available = policy.data?.data.capabilities?.scheduling === true;
   const error = !validID ? "This review link is invalid."
     : review.isError ? "This review could not be loaded. Check that you have the correct organization selected and access to this PR."
+    : target && !repositoryID ? "The repository for this review could not be determined."
     : policy.isError ? "Review settings could not be loaded." : undefined;
   const unavailable = !canManage ? "An organization member or admin must request the review."
+    : policy.data?.data.config?.enabled === false ? "Code reviews are disabled for this repository."
     : !available ? "Review scheduling is not enabled for this installation." : undefined;
 
   return <ReviewRequestDialog
@@ -40,7 +43,7 @@ export function ReviewNowFromComment({ canManage }: { canManage: boolean }) {
     onClose={close}
     mode="review_now"
     target={target}
-    loading={validID && (review.isPending || policy.isPending)}
+    loading={validID && (review.isPending || (canManage && Boolean(repositoryID) && policy.isPending))}
     error={error}
     unavailable={unavailable}
     overrideReviewSessionID={policy.data?.data.config?.risk_policy?.allow_size_limit_override === true ? sessionID ?? undefined : undefined}

@@ -177,8 +177,9 @@ it("reports an invalid assessment link", () => {
 });
 
 function reviewFixture(): CodeReviewListItem {
-  server.use(http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: { capabilities: { conditional_recheck: false }, config: {} } })));
+  server.use(http.get("*/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: { capabilities: { conditional_recheck: false }, config: {} } })));
   return {
+    policy_snapshot: { available: false },
     id: "review-1", org_id: "org-1", session_id: "session-1", repository_id: "repo-1", pull_request_id: "pr-1", policy_id: "policy-1",
     base_sha: "abcdef0", head_sha: "123456789abcdef", from_fork: false, trigger_source: "github", status: "completed",
     retryable_failure: false, retry_eligible: false, stale: false, review_output_key: "output-1", decision: "needs_human_review",
@@ -186,6 +187,45 @@ function reviewFixture(): CodeReviewListItem {
     pull_request_title: "Improve date handling", pull_request_author: "alice", created_at: "2026-09-25T10:00:00Z",
   };
 }
+
+it("uses the live list decision when reopening a session with an older cached detail", async () => {
+  const completed = { ...reviewFixture(), policy_snapshot: undefined };
+  const running: CodeReviewListItem = { ...completed, status: "running", decision: undefined };
+  server.use(http.get("*/api/v1/code-reviews/session-1", () => HttpResponse.json({ data: {
+    ...running, policy_snapshot: { available: false, policy_id: running.policy_id },
+  } })));
+  const user = userEvent.setup();
+  const dialog = (review: CodeReviewListItem, open: boolean) =>
+    <ReviewAssessmentDialog review={review} isLoading={false} error={null} onRetryEvidence={() => {}} open={open} onOpenChange={() => {}} />;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { rerender } = renderWithProviders(dialog(running, true), { queryClient });
+  await user.click(await screen.findByRole("button", { name: "Policy used for this decision" }));
+  expect(await screen.findByText("The recorded policy is unavailable.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Decision feedback" })).not.toBeInTheDocument();
+  rerender(dialog(running, false));
+  rerender(dialog(completed, true));
+  expect(await screen.findByRole("heading", { name: "Needs human review" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Decision feedback" })).toBeInTheDocument();
+});
+
+it("can retry a failed recorded policy request while keeping the verdict visible", async () => {
+  const review = { ...reviewFixture(), policy_snapshot: undefined };
+  let attempts = 0;
+  server.use(http.get("*/api/v1/code-reviews/session-1", () => {
+    attempts += 1;
+    if (attempts === 1) return new HttpResponse(null, { status: 503 });
+    return HttpResponse.json({ data: { ...review, policy_snapshot: { available: false, policy_id: review.policy_id } } });
+  }));
+  const user = userEvent.setup();
+  renderWithProviders(<ReviewAssessmentDialog review={review} isLoading={false} error={null} onRetryEvidence={() => {}} open onOpenChange={() => {}} />);
+  await user.click(await screen.findByRole("button", { name: "Policy used for this decision" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Recorded policy could not be loaded.");
+  expect(screen.queryByText("The recorded policy is unavailable.")).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Needs human review" })).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Retry recorded policy" }));
+  expect(await screen.findByText("The recorded policy is unavailable.")).toBeInTheDocument();
+  expect(attempts).toBe(2);
+});
 
 it.each([
   { name: "another session", session: "session-other", head: "123456789abcdef" },

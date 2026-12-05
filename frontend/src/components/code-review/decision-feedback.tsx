@@ -15,6 +15,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { notify as toast } from "@/lib/notify";
+import { repositoryReviewPolicyHref } from "@/lib/repository-review-policy";
 import { queryKeys } from "@/lib/query-keys";
 import type { CodeReviewDispute, CodeReviewListItem } from "@/lib/types";
 
@@ -154,7 +155,7 @@ export function DecisionFeedback({ review, reasonCodes, canManagePolicy }: {
                         ) : null}
                         {dispute.routing === "policy_signal_only" && canManagePolicy ? (
                           <Button size="sm" variant="ghost" asChild>
-                            <Link href="/code-reviews?tab=policy">Review policy</Link>
+                            <Link href={repositoryReviewPolicyHref(review.repository_id)}>Review policy</Link>
                           </Button>
                         ) : null}
                         {canManagePolicy &&

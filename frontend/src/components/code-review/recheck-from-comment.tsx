@@ -18,18 +18,21 @@ export function RecheckFromComment({ canManage }: { canManage: boolean }) {
     enabled: validID,
     retry: false,
   });
+  const target = assessment.data?.data;
+  const repositoryID = target?.repository_id;
   const policy = useQuery({
-    queryKey: queryKeys.codeReviews.policy,
-    queryFn: () => api.codeReviews.getPolicy(),
-    enabled: Boolean(assessmentID) && canManage,
+    queryKey: queryKeys.codeReviews.repositoryPolicy(repositoryID),
+    queryFn: () => api.codeReviews.getRepositoryPolicy(repositoryID!),
+    enabled: Boolean(repositoryID) && canManage,
   });
   const close = () => { void setAssessmentID(null); };
-  const target = assessment.data?.data;
   const error = !validID ? "This re-check link is invalid."
     : assessment.isError ? "This assessment could not be loaded. Check that you have the correct organization selected and access to this PR."
+    : target && !repositoryID ? "The repository for this review could not be determined."
     : policy.isError ? "Review settings could not be loaded." : undefined;
   const unavailable = !canManage ? "An organization member or admin must request the review."
     : target?.status !== "completed" ? "Evidence can be re-checked after the review is completed."
+    : policy.data?.data.config?.enabled === false ? "Code reviews are disabled for this repository."
     : !policy.data?.data.capabilities?.conditional_recheck ? "Evidence re-checks are not enabled for this installation."
     : !policy.data?.data.config.continuation_policy?.enabled ? "An administrator must enable review continuation." : undefined;
 
@@ -39,7 +42,7 @@ export function RecheckFromComment({ canManage }: { canManage: boolean }) {
     onClose={close}
     mode="recheck"
     target={target}
-    loading={validID && (assessment.isPending || (canManage && policy.isPending))}
+    loading={validID && (assessment.isPending || (canManage && Boolean(repositoryID) && policy.isPending))}
     error={error}
     unavailable={unavailable}
     assessmentID={validID ? assessmentID! : undefined}

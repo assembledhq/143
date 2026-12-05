@@ -10,8 +10,8 @@ function mockTarget({ enabled = true, inaccessible = false, allowOverride = fals
   server.use(
     http.get("*/api/v1/code-reviews/:id", () => inaccessible
       ? HttpResponse.json({ error: { code: "NOT_FOUND", message: "Not found" } }, { status: 404 })
-      : HttpResponse.json({ data: { session_id: sessionID, pull_request_id: prID, github_repo: "acme/api", github_pr_number: 17, pull_request_title: "Reduce duplicate reviews" } })),
-    http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: { capabilities: { scheduling: enabled, review_history: reviewHistory }, config: { risk_policy: { allow_size_limit_override: allowOverride } } } })),
+      : HttpResponse.json({ data: { session_id: sessionID, repository_id: "repo-1", pull_request_id: prID, github_repo: "acme/api", github_pr_number: 17, pull_request_title: "Reduce duplicate reviews" } })),
+    http.get("*/api/v1/repositories/repo-1/code-review-policy", () => HttpResponse.json({ data: { capabilities: { scheduling: enabled, review_history: reviewHistory }, config: { risk_policy: { allow_size_limit_override: allowOverride } } } })),
   );
 }
 function renderLink(canManage = true) {
@@ -149,6 +149,9 @@ describe("review link from a GitHub comment", () => {
   });
   it("hides the opt-in and ignores a crafted link when the policy does not allow overrides", async () => {
     mockTarget();
+    server.use(http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: {
+      capabilities: { scheduling: true }, config: { risk_policy: { allow_size_limit_override: true } },
+    } })));
     const bodies: unknown[] = [];
     server.use(http.post("*/api/v1/pull-requests/:id/code-review/requests", async ({ request }) => {
       bodies.push(await request.json());
