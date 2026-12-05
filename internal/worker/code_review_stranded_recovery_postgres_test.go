@@ -140,6 +140,10 @@ func TestStrandedLegacyReceiptRecoveryPostgres(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, errCodeReviewPublicationPaused, "unverified publication must remain paused")
 			}
+			if !tt.noLegacy {
+				require.Len(t, pub.lookups, 1, "recover with one lookup of the persisted review ID")
+				require.Equal(t, int64(77), pub.lookups[0].ExpectedReviewID, "provider must filter candidates by persisted review ID")
+			}
 			require.Empty(t, pub.requests, "legacy receipt recovery must never send a review")
 			a, err := f.stores.CodeReviewAssessments.GetByID(ctx, f.job.OrgID, f.assessment)
 			require.NoError(t, err, "read recovered assessment")

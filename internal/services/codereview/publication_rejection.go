@@ -13,6 +13,18 @@ import (
 // exist and retain their dedupe markers. This says nothing about prior attempts.
 var ErrReviewPublicationRejected = errors.New("review publication rejected before summary")
 
+// ErrReviewPublicationNotAttempted identifies a failure before this call made
+// any GitHub mutation. A later attempt cannot dismiss a previous ambiguous send.
+var ErrReviewPublicationNotAttempted = errors.New("review publication failed before any GitHub write")
+
+// ErrReviewFormalApprovalNotAttempted proves the separate formal approval POST
+// was not reached. The rolling review summary may already have been written.
+var ErrReviewFormalApprovalNotAttempted = errors.New("rolling review stopped before formal approval could be sent")
+
+func reviewPublicationNotAttempted(err error) error {
+	return fmt.Errorf("%w: %w", ErrReviewPublicationNotAttempted, err)
+}
+
 func reviewPublicationRejection(err error) error {
 	var apiErr *ghservice.GitHubAPIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
