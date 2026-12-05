@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,67 @@ func (s *Service) SetSandboxAdmission() {
 	s.sandboxAdmission = true
 }
 
+// SetCodexCredentialBudget paces review admission per org: while the org's
+// roster runs Codex on OpenAI subscriptions, at most perCredential reviews may
+// be in flight per healthy subscription. Zero disables pacing. Production API
+// and worker processes must configure the same value.
+func (s *Service) SetCodexCredentialBudget(perCredential int) {
+	s.codexReviewsPerCredential = max(perCredential, 0)
+}
+
+// admissionWait names why reviewAdmissionAvailable deferred a start. Both
+// reasons persist as the sandbox_capacity wait so the cheap capacity preflight
+// keeps pending PRs from re-hydrating; logs and retry messages tell them apart.
+type admissionWait string
+
+const (
+	admissionWaitNone        admissionWait = ""
+	admissionWaitSandbox     admissionWait = "waiting for review sandbox capacity"
+	admissionWaitCodexBudget admissionWait = "waiting for the organization's Codex credential budget"
+)
+
+// reviewAdmissionAvailable is fleet sandbox admission plus the org's Codex
+// credential budget, both under the review admission lock taken in tx.
+func (s *Service) reviewAdmissionAvailable(ctx context.Context, tx pgx.Tx, orgID, warmSessionID uuid.UUID) (bool, error) {
+	wait, err := s.reviewAdmissionWait(ctx, tx, orgID, warmSessionID)
+	return wait == admissionWaitNone, err
+}
+
+func (s *Service) reviewAdmissionWait(ctx context.Context, tx pgx.Tx, orgID, warmSessionID uuid.UUID) (admissionWait, error) {
+	available, err := db.CodeReviewSandboxAvailable(ctx, tx, orgID, warmSessionID)
+	if err != nil {
+		return admissionWaitNone, err
+	}
+	if !available {
+		return admissionWaitSandbox, nil
+	}
+	if s.codexReviewsPerCredential <= 0 {
+		return admissionWaitNone, nil
+	}
+	budget, err := db.CodeReviewCodexCredentialBudget(ctx, tx, orgID, s.codexReviewsPerCredential, codexInRoster(models.DefaultCodeReviewPolicyConfig().AgentRoster))
+	if err != nil {
+		return admissionWaitNone, err
+	}
+	if budget.Available() {
+		return admissionWaitNone, nil
+	}
+	s.logger.Info().
+		Str("org_id", orgID.String()).
+		Int("in_flight_reviews", budget.InFlight).
+		Int("review_limit", budget.Limit).
+		Int("subscription_credentials", budget.Credentials).
+		Int("healthy_subscription_credentials", budget.HealthyCredentials).
+		Msg("deferring code review start: organization Codex credential budget is in use")
+	return admissionWaitCodexBudget, nil
+}
+
+func codexInRoster(roster models.CodeReviewAgentRoster) bool {
+	if roster.Orchestrator == models.AgentTypeCodex {
+		return true
+	}
+	return slices.Contains(roster.Reviewers, models.AgentTypeCodex)
+}
+
 // ReviewSandboxAvailable is a cheap preflight for durable dedicated starters.
 // Final reservation still occurs in the transaction that creates the attempt.
 func (s *Service) ReviewSandboxAvailable(ctx context.Context, orgID, repositoryID, prID uuid.UUID) (bool, error) {
@@ -54,7 +116,7 @@ func (s *Service) ReviewSandboxAvailable(ctx context.Context, orgID, repositoryI
 	var available bool
 	err := s.scheduling.store.WithLockedPR(ctx, orgID, repositoryID, prID, func(tx pgx.Tx, _ *models.CodeReviewPRState) error {
 		var err error
-		available, err = db.CodeReviewSandboxAvailable(ctx, tx, orgID, uuid.Nil)
+		available, err = s.reviewAdmissionAvailable(ctx, tx, orgID, uuid.Nil)
 		return err
 	})
 	return available, err
@@ -1093,12 +1155,12 @@ func (s *Service) deferCapacitySchedule(ctx context.Context, wake models.CodeRev
 				warm = baseline.SessionID
 			}
 		}
-		available, err := db.CodeReviewSandboxAvailable(ctx, tx, wake.OrgID, warm)
-		if err != nil || available {
+		wait, err := s.reviewAdmissionWait(ctx, tx, wake.OrgID, warm)
+		if err != nil || wait == admissionWaitNone {
 			return err
 		}
 		at := s.scheduling.now().Add(15 * time.Second)
-		ok, err := db.NewJobStore(tx).RetryWithoutConsumingAttemptWithLease(ctx, jobID, token, "waiting for review sandbox capacity", at)
+		ok, err := db.NewJobStore(tx).RetryWithoutConsumingAttemptWithLease(ctx, jobID, token, string(wait), at)
 		if err != nil {
 			return err
 		}

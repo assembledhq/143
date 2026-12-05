@@ -90,6 +90,10 @@ type Service struct {
 	threadCanceller   ReviewThreadCanceller
 	logger            zerolog.Logger
 	cfg               Config
+
+	// codexReviewsPerCredential paces admission per org Codex credential pool;
+	// zero disables it. See db.CodeReviewCodexCredentialBudget.
+	codexReviewsPerCredential int
 }
 
 type Config struct {
@@ -1122,7 +1126,7 @@ func (s *Service) startReview(ctx context.Context, input ReviewRequestedInput, o
 		if s.admissionTx == nil {
 			return ReviewRequestedResult{}, fmt.Errorf("review sandbox admission requires a scheduling transaction")
 		}
-		available, err := db.CodeReviewSandboxAvailable(ctx, s.admissionTx, input.OrgID, uuid.Nil)
+		available, err := s.reviewAdmissionAvailable(ctx, s.admissionTx, input.OrgID, uuid.Nil)
 		if err != nil {
 			return ReviewRequestedResult{}, err
 		}

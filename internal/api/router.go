@@ -427,6 +427,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 		codeReviewSvc.SetRetryCandidateStore(codeReviewStore)
 		codeReviewSvc.SetScheduling(db.NewCodeReviewScheduleStore(pool), prService)
 		codeReviewSvc.SetSandboxAdmission()
+		codeReviewSvc.SetCodexCredentialBudget(cfg.CodeReviewCodexReviewsPerCredential)
 		codeReviewSvc.SetSchedulingStreams(codeReviewStreams)
 	}
 	if shared.CodeReviewAdmissionEvidence != nil {

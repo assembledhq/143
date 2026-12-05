@@ -871,16 +871,17 @@ func TestCodeReviewStore_CompleteReviewPublishesUpdate(t *testing.T) {
 	}, 2*time.Second, 20*time.Millisecond, "CompleteReview should publish a code review update event to subscribers")
 }
 
-func TestCodeReviewStore_FirstReviewerThreadStartedAt(t *testing.T) {
+func TestCodeReviewStore_FirstSandboxStartedAt(t *testing.T) {
 	t.Parallel()
+	created := time.Date(2026, time.September, 23, 17, 58, 0, 0, time.UTC)
 	started := time.Date(2026, time.September, 23, 18, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name     string
 		started  *time.Time
 		wantTime *time.Time
 	}{
-		{name: "reviewer started", started: &started, wantTime: &started},
-		{name: "deterministic review never started a reviewer", started: nil, wantTime: nil},
+		{name: "sandbox started", started: &started, wantTime: &started},
+		{name: "deterministic review never started a sandbox", started: nil, wantTime: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -889,12 +890,12 @@ func TestCodeReviewStore_FirstReviewerThreadStartedAt(t *testing.T) {
 			require.NoError(t, err, "create a fresh review timing database mock")
 			defer mock.Close()
 			orgID, sessionID := uuid.New(), uuid.New()
-			mock.ExpectQuery(`SELECT MIN\(started_at\)`).WithArgs(orgID, sessionID).
+			mock.ExpectQuery(`SELECT MIN\(created_at\)\s+FROM container_usage_events\s+WHERE org_id = \$1 AND session_id = \$2\s+AND created_at >= \$3`).WithArgs(orgID, sessionID, created).
 				WillReturnRows(pgxmock.NewRows([]string{"min"}).AddRow(tt.started))
-			actual, err := NewCodeReviewStore(mock).FirstReviewerThreadStartedAt(context.Background(), orgID, sessionID)
-			require.NoError(t, err, "reviewer timing query should return the tenant's first reviewer claim")
-			require.Equal(t, tt.wantTime, actual, "reviewer timing should preserve the exact first claim or its absence")
-			require.NoError(t, mock.ExpectationsWereMet(), "reviewer timing query should filter by organization and session")
+			actual, err := NewCodeReviewStore(mock).FirstSandboxStartedAt(context.Background(), orgID, sessionID, created)
+			require.NoError(t, err, "review timing query should return the tenant's first sandbox start")
+			require.Equal(t, tt.wantTime, actual, "review timing should preserve the exact first sandbox start or its absence")
+			require.NoError(t, mock.ExpectationsWereMet(), "review timing query should filter by organization, session and review creation")
 		})
 	}
 }

@@ -207,6 +207,14 @@ type Config struct {
 	CodeReviewHistoryEnabled                bool     `env:"CODE_REVIEW_HISTORY_ENABLED" envDefault:"false"`
 	CodeReviewDisputeReassessmentsEnabled   bool     `env:"CODE_REVIEW_DISPUTE_REASSESSMENTS_ENABLED" envDefault:"true"`
 	CodeReviewDisputeMaxActiveReassessments int      `env:"CODE_REVIEW_DISPUTE_MAX_ACTIVE_REASSESSMENTS" envDefault:"1000"`
+	// CodeReviewCodexReviewsPerCredential caps an org's in-flight reviews at
+	// this many per healthy org-scope OpenAI subscription while its review
+	// roster runs Codex. Zero disables the pacing. The count includes reviews
+	// still preparing their workspace, so it runs ahead of the Codex streams
+	// actually open on each subscription; 9 keeps bursts below the
+	// per-subscription load where upstream 429s have been observed without
+	// queueing ordinary peaks.
+	CodeReviewCodexReviewsPerCredential int `env:"CODE_REVIEW_CODEX_REVIEWS_PER_CREDENTIAL" envDefault:"9"`
 
 	GitHubBackgroundQuotaReserve  int64         `env:"GITHUB_BACKGROUND_QUOTA_RESERVE" envDefault:"0"`
 	GitHubBackgroundQuotaInterval time.Duration `env:"GITHUB_BACKGROUND_QUOTA_INTERVAL" envDefault:"1m"`

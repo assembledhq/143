@@ -12,6 +12,7 @@ import { SESSION_THREAD_STRIP_HEIGHT_CLASSNAME } from './session-detail-geometry
 import type {
   ReviewLoopFixMode,
   Session,
+  SessionDetail,
   SessionReviewLoop,
   SessionThread,
   User,
@@ -588,6 +589,32 @@ describe('SessionDetailPage overview and review loop', () => {
       expect(within(vitals).queryAllByText(/Updated .* by Alice Smith/)).toHaveLength(0);
     },
   );
+
+  it('times a code review from its first sandbox start, not the last turn', async () => {
+    server.use(
+      http.get('/api/v1/sessions/:id', () => {
+        return HttpResponse.json({
+          data: {
+            ...mockSessions[0],
+            origin: 'code_review',
+            // started_at moves to each turn; only the last turn ran 1 minute.
+            started_at: '2026-02-17T07:04:30Z',
+            completed_at: '2026-02-17T07:05:30Z',
+            first_sandbox_started_at: '2026-02-17T07:00:30Z',
+            threads: [],
+            changesets: [],
+          },
+        } satisfies SingleResponse<SessionDetail>);
+      }),
+    );
+
+    renderWithSeededAuditTrail('session-abcdef12-3456-7890');
+
+    const vitals = await screen.findByTestId('session-overview-vitals');
+    const timing = within(vitals).getByTestId('session-overview-timing');
+    expect(timing).toHaveTextContent('5m 0s');
+    expect(timing).not.toHaveTextContent('1m 0s');
+  });
 
   it('keeps issue-trigger provenance compact without redundant workflow copy', async () => {
     server.use(

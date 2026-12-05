@@ -468,6 +468,10 @@ type SessionDetail struct {
 	Publications        []SessionPublication      `json:"publications,omitempty"`
 	ChangesetStackState ChangesetStackState       `json:"changeset_stack_state"`
 	PublicationPolicy   *SessionPublicationPolicy `json:"publication_policy,omitempty"`
+	// FirstSandboxStartedAt is the first agent sandbox start of a code review
+	// session's current attempt. Started_at is reset on every turn, so review
+	// timing is shown from this value instead.
+	FirstSandboxStartedAt *time.Time `json:"first_sandbox_started_at,omitempty"`
 }
 
 type SessionPublicationPolicy struct {
@@ -638,6 +642,9 @@ func (s SessionDetail) MarshalJSON() ([]byte, error) {
 	}
 	if s.RepositoryFullName != nil {
 		base["repository_full_name"] = *s.RepositoryFullName
+	}
+	if s.FirstSandboxStartedAt != nil {
+		base["first_sandbox_started_at"] = *s.FirstSandboxStartedAt
 	}
 	base["threads"] = s.Threads
 	return json.Marshal(base)
