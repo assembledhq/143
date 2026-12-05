@@ -23,6 +23,7 @@ type codeReviewSchedulingService interface {
 	SchedulingEnabled() bool
 	GetSchedule(context.Context, uuid.UUID, uuid.UUID) (models.CodeReviewPRState, error)
 	RequestScheduledReview(context.Context, codereviewsvc.ScheduleRequestInput) (codereviewsvc.ScheduleRequestResult, error)
+	RestoreSizeLimits(context.Context, uuid.UUID, uuid.UUID) (models.CodeReviewPRState, bool, error)
 	PauseSchedule(context.Context, uuid.UUID, uuid.UUID, bool) error
 	ListPendingSchedules(context.Context, uuid.UUID, *uuid.UUID, *uuid.UUID, int) ([]models.CodeReviewScheduledTarget, error)
 }
@@ -71,6 +72,7 @@ func (h *CodeReviewHandler) RequestReviewNow(w http.ResponseWriter, r *http.Requ
 		RequestID               uuid.UUID                    `json:"request_id"`
 		Mode                    models.CodeReviewRequestMode `json:"mode"`
 		Reason                  string                       `json:"reason,omitempty"`
+		OverridePRSizeLimits    bool                         `json:"override_pr_size_limits,omitempty"`
 		OverrideSizeLimits      bool                         `json:"override_size_limits,omitempty"`
 		OverrideReviewSessionID *uuid.UUID                   `json:"override_review_session_id,omitempty"`
 		UseReviewHistory        bool                         `json:"use_review_history,omitempty"`
@@ -94,7 +96,7 @@ func (h *CodeReviewHandler) RequestReviewNow(w http.ResponseWriter, r *http.Requ
 	input := codereviewsvc.ScheduleRequestInput{
 		OrgID: middleware.OrgIDFromContext(r.Context()), PullRequestID: id,
 		RequestID: req.RequestID, RequesterID: &user.ID, Mode: req.Mode, Reason: strings.TrimSpace(req.Reason),
-		OverrideSizeLimits: req.OverrideSizeLimits, OverrideReviewSessionID: req.OverrideReviewSessionID,
+		OverridePRSizeLimits: req.OverridePRSizeLimits, OverrideSizeLimits: req.OverrideSizeLimits, OverrideReviewSessionID: req.OverrideReviewSessionID,
 		UseReviewHistory: req.UseReviewHistory,
 	}
 	if err := input.ValidateSizeLimitOverride(); err != nil {
@@ -122,9 +124,36 @@ func (h *CodeReviewHandler) RequestReviewNow(w http.ResponseWriter, r *http.Requ
 	}
 	writeJSON(w, status, models.SingleResponse[codereviewsvc.ScheduleRequestResult]{Data: result})
 	resourceID := id.String()
-	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"request_id": req.RequestID, "mode": req.Mode, "disposition": result.Disposition, "override_size_limits": req.OverrideSizeLimits, "use_review_history": req.UseReviewHistory})
+	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"request_id": req.RequestID, "mode": req.Mode, "disposition": result.Disposition, "override_size_limits": req.OverrideSizeLimits, "override_pr_size_limits": req.OverridePRSizeLimits, "override_review_session_id": req.OverrideReviewSessionID, "size_limits_overridden": result.Schedule.SizeLimitsOverridden, "use_review_history": req.UseReviewHistory})
 	emitUserAudit(h.audit, r, models.AuditActionCodeReviewRequested, models.AuditResourcePullRequest, &resourceID, details)
 }
+func (h *CodeReviewHandler) RestoreSizeLimits(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.scheduler(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, r, 400, "INVALID_ID", "invalid pull request ID")
+		return
+	}
+	if middleware.UserFromContext(r.Context()) == nil {
+		writeError(w, r, 401, "UNAUTHORIZED", "user is required")
+		return
+	}
+	state, changed, err := s.RestoreSizeLimits(r.Context(), middleware.OrgIDFromContext(r.Context()), id)
+	if err != nil {
+		writeScheduleError(w, r, err)
+		return
+	}
+	if changed {
+		resourceID := id.String()
+		details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"size_limits_overridden": false})
+		emitUserAudit(h.audit, r, models.AuditActionCodeReviewScheduleUpdated, models.AuditResourcePullRequest, &resourceID, details)
+	}
+	writeJSON(w, 200, models.SingleResponse[models.CodeReviewPRState]{Data: state})
+}
+
 func (h *CodeReviewHandler) PauseSchedule(w http.ResponseWriter, r *http.Request) {
 	s, ok := h.scheduler(w, r)
 	if !ok {
@@ -196,6 +225,10 @@ func writeScheduleError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, 409, "CODE_REVIEW_REQUEST_ID_CONFLICT", "request ID was already used for different input")
 	case errors.Is(err, codereviewsvc.ErrReviewIneligible):
 		writeError(w, r, 409, "CODE_REVIEW_PR_INELIGIBLE", "Review requires an open pull request and an enabled policy.")
+	case errors.Is(err, db.ErrCodeReviewPublicationLockBusy):
+		writeError(w, r, 409, "CODE_REVIEW_PUBLICATION_BUSY", "A review is publishing. Try again shortly.")
+	case errors.Is(err, codereviewsvc.ErrSizeLimitOverrideDisabled):
+		writeError(w, r, 409, "CODE_REVIEW_OVERRIDE_DISABLED", "The current review policy does not allow size limit overrides.")
 	case errors.Is(err, codereviewsvc.ErrStaleSizeLimitOverride):
 		writeError(w, r, 409, "CODE_REVIEW_OVERRIDE_STALE", "This override link no longer matches the pull request. Turn off the override to request a standard review, or open the override link from the latest review.")
 	case errors.Is(err, codereviewsvc.ErrRecheckUnavailable):

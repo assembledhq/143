@@ -23,6 +23,7 @@ type scheduleHandlerStub struct {
 	enabled bool
 	request func(codereviewsvc.ScheduleRequestInput) (codereviewsvc.ScheduleRequestResult, error)
 	get     func(uuid.UUID, uuid.UUID) (models.CodeReviewPRState, error)
+	restore func(uuid.UUID, uuid.UUID) (models.CodeReviewPRState, bool, error)
 	pause   func(uuid.UUID, uuid.UUID, bool) error
 	list    func(uuid.UUID, *uuid.UUID, *uuid.UUID, int) ([]models.CodeReviewScheduledTarget, error)
 }
@@ -33,6 +34,9 @@ func (s *scheduleHandlerStub) RetryReview(context.Context, codereviewsvc.RetryRe
 }
 func (s *scheduleHandlerStub) GetSchedule(_ context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, error) {
 	return s.get(orgID, prID)
+}
+func (s *scheduleHandlerStub) RestoreSizeLimits(_ context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, bool, error) {
+	return s.restore(orgID, prID)
 }
 func (s *scheduleHandlerStub) PauseSchedule(_ context.Context, orgID, prID uuid.UUID, paused bool) error {
 	return s.pause(orgID, prID, paused)
@@ -81,6 +85,7 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 	tests := []struct {
 		name, mode            string
 		overrideSizeLimits    bool
+		overridePRSizeLimits  bool
 		useReviewHistory      bool
 		historyEnabled        bool
 		hasSource, zeroSource bool
@@ -98,6 +103,10 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 		{name: "rejects review history on recheck", mode: "recheck", useReviewHistory: true, historyEnabled: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "rejects review history on force fresh", mode: "force_fresh", useReviewHistory: true, historyEnabled: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "carries the size limit override source", mode: "review_now", overrideSizeLimits: true, hasSource: true, status: 202},
+		{name: "requests a durable PR override", mode: "review_now", overridePRSizeLimits: true, hasSource: true, status: 202},
+		{name: "requires a source for the durable override", mode: "review_now", overridePRSizeLimits: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
+		{name: "rejects simultaneous one-time and durable overrides", mode: "review_now", overrideSizeLimits: true, overridePRSizeLimits: true, hasSource: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
+		{name: "rejects durable override with policy disabled", mode: "review_now", overridePRSizeLimits: true, hasSource: true, err: codereviewsvc.ErrSizeLimitOverrideDisabled, status: 409, code: "CODE_REVIEW_OVERRIDE_DISABLED"},
 		{name: "rejects override without its source", mode: "review_now", overrideSizeLimits: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "rejects override with a zero source", mode: "review_now", overrideSizeLimits: true, hasSource: true, zeroSource: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "rejects source without override", mode: "review_now", hasSource: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
@@ -120,7 +129,7 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 			t.Parallel()
 			org, pr, userID, requestID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			var sourceID *uuid.UUID
-			body := map[string]any{"request_id": requestID, "mode": tt.mode, "override_size_limits": tt.overrideSizeLimits, "use_review_history": tt.useReviewHistory}
+			body := map[string]any{"request_id": requestID, "mode": tt.mode, "override_size_limits": tt.overrideSizeLimits, "override_pr_size_limits": tt.overridePRSizeLimits, "use_review_history": tt.useReviewHistory}
 			if tt.hasSource {
 				source := uuid.New()
 				if tt.zeroSource {
@@ -130,7 +139,7 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 				body["override_review_session_id"] = source
 			}
 			called := false
-			expected := codereviewsvc.ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequesterID: &userID, RequestID: requestID, Mode: models.CodeReviewRequestMode(tt.mode), OverrideSizeLimits: tt.overrideSizeLimits, OverrideReviewSessionID: sourceID, UseReviewHistory: tt.useReviewHistory}
+			expected := codereviewsvc.ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequesterID: &userID, RequestID: requestID, Mode: models.CodeReviewRequestMode(tt.mode), OverrideSizeLimits: tt.overrideSizeLimits, OverridePRSizeLimits: tt.overridePRSizeLimits, OverrideReviewSessionID: sourceID, UseReviewHistory: tt.useReviewHistory}
 			result := codereviewsvc.ScheduleRequestResult{RequestID: requestID, Disposition: "queued", Schedule: models.CodeReviewPRState{PullRequestID: pr, State: models.CodeReviewScheduleWaiting}}
 			if tt.disposition != "" {
 				result.Disposition = tt.disposition
@@ -170,6 +179,51 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 				}
 			}
 			require.Equal(t, tt.status < 300 || tt.err != nil, called, "invalid or disabled requests must not reach admission")
+		})
+	}
+}
+
+func TestCodeReviewRestoreSizeLimitsHandler(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		anonymous bool
+		err       error
+		status    int
+	}{
+		{name: "restores limits for an authorized tenant", status: http.StatusOK},
+		{name: "anonymous restore refused", anonymous: true, status: http.StatusUnauthorized},
+		{name: "foreign target refused", err: pgx.ErrNoRows, status: http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			orgID, prID, userID := uuid.New(), uuid.New(), uuid.New()
+			expected := models.CodeReviewPRState{PullRequestID: prID, State: models.CodeReviewScheduleIdle}
+			called := false
+			h := NewCodeReviewHandler(nil, nil)
+			h.retryService = &scheduleHandlerStub{enabled: true, restore: func(org, pr uuid.UUID) (models.CodeReviewPRState, bool, error) {
+				called = true
+				require.Equal(t, []uuid.UUID{orgID, prID}, []uuid.UUID{org, pr}, "restore should use the authenticated tenant and route target")
+				return expected, true, tt.err
+			}}
+			req := httptest.NewRequest(http.MethodDelete, "/", nil)
+			ctx := middleware.WithOrgID(req.Context(), orgID)
+			if !tt.anonymous {
+				ctx = middleware.WithUser(ctx, &models.User{ID: userID, OrgID: orgID, Role: models.RoleMember})
+			}
+			route := chi.NewRouteContext()
+			route.URLParams.Add("id", prID.String())
+			req = req.WithContext(context.WithValue(ctx, chi.RouteCtxKey, route))
+			rr := httptest.NewRecorder()
+			h.RestoreSizeLimits(rr, req)
+			require.Equal(t, tt.status, rr.Code, "restore should return the expected scheduling outcome")
+			require.Equal(t, !tt.anonymous, called, "anonymous callers must not reach the restore service")
+			if tt.status == http.StatusOK {
+				var got models.SingleResponse[models.CodeReviewPRState]
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got), "decode the restored schedule")
+				require.Equal(t, expected, got.Data, "return the effective saved state")
+			}
 		})
 	}
 }

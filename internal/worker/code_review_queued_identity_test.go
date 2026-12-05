@@ -24,6 +24,7 @@ func TestPrepareFullAssessmentReportsQueuedIdentityDrift(t *testing.T) {
 		{name: "policy save", change: func(c *codereviewsvc.AssessmentInputCaptureResult) { c.Policy.ID = uuid.New(); c.Policy.Version++ }, expected: []string{"policy_id", "policy_version"}},
 		{name: "head changed during capture", change: func(c *codereviewsvc.AssessmentInputCaptureResult) { c.Snapshot.HeadSHA = "new-head" }, expected: []string{"head_sha"}},
 		{name: "base changed during capture", change: func(c *codereviewsvc.AssessmentInputCaptureResult) { c.Snapshot.BaseSHA = "new-base" }, expected: []string{"base_sha"}},
+		{name: "PR override changed during capture", change: func(c *codereviewsvc.AssessmentInputCaptureResult) { c.Manifest.Request.PRSizeLimitOverride = true }, expected: []string{"pr_size_limit_override"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

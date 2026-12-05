@@ -201,7 +201,7 @@ const QUALITY_GATE_DESCRIPTIONS = {
   disagreementBlocks:
     "Blocks approval when reviewer agents disagree. When off, disagreement is still visible but does not independently veto approval unless another safeguard does.",
   allowForks: "Allows approval decisions for PRs opened from forks. The safer default is off, which keeps forked PRs comment-only.",
-  allowSizeLimitOverride: "Lets members and admins override the files, additions, and deletions limits when they request a review. Every other safeguard still applies, and the review names the exceeded limits.",
+  allowSizeLimitOverride: "Lets members and admins waive the files, additions, and deletions limits on an individual PR. The PR keeps its override until limits are restored. Turning this setting off enforces size limits across the organization.",
   stopAfterDeterministicFailure:
     "Skips reviewer agents when a commit already fails a stable size, path, fork, or author rule. The rolling comment publishes those blockers immediately; leave this off to continue the substantive review and collect findings.",
 } as const;
@@ -1377,7 +1377,7 @@ export default function CodeReviewsPage() {
     <ListPage title="Code reviews" description="Bot-requested PR reviews, acceptable-risk policy, and review outcomes.">
       <ReviewNowFromComment canManage={canRetryReviews} />
       <RecheckFromComment canManage={canRetryReviews} />
-      <AssessmentFromLink />
+      <AssessmentFromLink schedulingEnabled={policyQuery.data?.data.capabilities?.scheduling === true} />
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <TabsList>
           <TabsTrigger value="reviews">
@@ -1546,6 +1546,7 @@ export default function CodeReviewsPage() {
                   evidence={evidenceQuery.data?.data}
                   isLoading={evidenceQuery.isLoading}
                   error={evidenceQuery.error}
+                  schedulingEnabled={policyQuery.data?.data.capabilities?.scheduling === true}
                   operationalStatus={selectedEvidenceReview.status === "failed" && !isSupersededReview(selectedEvidenceReview) ? <ErrorNotice title="Code review failed" description={reviewStatusMessage(selectedEvidenceReview) ?? "The review stopped before it could finish."} /> : selectedEvidenceReview.status !== "completed" ? <ReviewOperationalStatus review={selectedEvidenceReview} nowMs={countdownNowMs} /> : undefined}
                   retryAction={canRetryReviews && selectedEvidenceReview.retry_eligible ? <DisabledTooltip disabled={retryingReviewSessionIds.has(selectedEvidenceReview.session_id)} content="Your retry is being recorded."><Button variant="outline" size="sm" disabled={retryingReviewSessionIds.has(selectedEvidenceReview.session_id)} onClick={() => retryReview.mutate(selectedEvidenceReview.session_id)}>{retryingReviewSessionIds.has(selectedEvidenceReview.session_id) ? "Retrying…" : "Retry review"}</Button></DisabledTooltip> : undefined}
                   onRetryEvidence={() => void evidenceQuery.refetch()}

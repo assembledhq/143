@@ -36,13 +36,14 @@ func (s *CodeReviewScheduleStore) GetRequestByIdentity(ctx context.Context, orgI
 // CodeReviewScheduleStore owns PR-level serialization, independent of session
 // creation. All scheduler writers use WithLockedPR, including wake completion.
 type CodeReviewScheduleStore struct {
-	db      TxStarter
-	streams *cache.CodeReviewStreams
-	logger  zerolog.Logger
+	db          TxStarter
+	publication *CodeReviewStore
+	streams     *cache.CodeReviewStreams
+	logger      zerolog.Logger
 }
 
 func NewCodeReviewScheduleStore(conn TxStarter) *CodeReviewScheduleStore {
-	return &CodeReviewScheduleStore{db: conn}
+	return &CodeReviewScheduleStore{db: conn, publication: NewCodeReviewStore(conn)}
 }
 
 func (s *CodeReviewScheduleStore) Get(ctx context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, error) {
@@ -110,12 +111,38 @@ func (s *CodeReviewScheduleStore) WithLockedPR(ctx context.Context, orgID, repoI
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	s.publishScheduleUpdate(ctx, orgID, prID, state.State)
+	return nil
+}
+
+// WithLockedPRPublication orders a scheduler mutation against external sends
+// while keeping both advisory locks in the same transaction.
+func (s *CodeReviewScheduleStore) WithLockedPRPublication(ctx context.Context, orgID, repoID, prID uuid.UUID, fn func(pgx.Tx, *models.CodeReviewPRState) error) error {
+	var state models.CodeReviewPRState
+	err := s.publication.RunWithGitHubPublicationLock(ctx, orgID, prID, func(lockCtx context.Context, conn DBTX) error {
+		tx, ok := conn.(pgx.Tx)
+		if !ok {
+			return errors.New("review publication lock did not provide a transaction")
+		}
+		// Use the bounded publication context for the scheduler lock and
+		// persistence. The callback may capture its own context for store calls.
+		var err error
+		state, err = s.withLockedPRInTx(lockCtx, tx, orgID, repoID, prID, fn)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.publishScheduleUpdate(ctx, orgID, prID, state.State)
+	return nil
+}
+
+func (s *CodeReviewScheduleStore) publishScheduleUpdate(ctx context.Context, orgID, prID uuid.UUID, state models.CodeReviewScheduleState) {
 	if s.streams != nil {
-		if err := s.streams.PublishUpdated(ctx, orgID, models.CodeReviewUpdatedEvent{OrgID: orgID, PullRequestID: &prID, SchedulingState: state.State, UpdatedAt: time.Now().UTC()}); err != nil {
+		if err := s.streams.PublishUpdated(ctx, orgID, models.CodeReviewUpdatedEvent{OrgID: orgID, PullRequestID: &prID, SchedulingState: state, UpdatedAt: time.Now().UTC()}); err != nil {
 			s.logger.Warn().Err(err).Str("pull_request_id", prID.String()).Msg("publish scheduling update failed")
 		}
 	}
-	return nil
 }
 
 // withLockedPRInTx composes the existing PR lock and callback protocol without
@@ -156,7 +183,7 @@ func (s *CodeReviewScheduleStore) withLockedPRInTx(ctx context.Context, tx pgx.T
 	if err = state.WaitReason.Validate(); err != nil {
 		return models.CodeReviewPRState{}, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID, state.Generation, state.AutomaticPaused, state.HeadSHA, state.BaseSHA, state.BaseRef, state.IsDraft, state.SnapshotObservedAt, state.LastMaterialChangeAt, state.FirstPendingAt, state.LastAgentStartAt, state.EligibleAt, state.RetryAt, state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID)
+	_, err = tx.Exec(ctx, `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,size_limits_overridden=$22,size_limit_override_version=$23,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID, state.Generation, state.AutomaticPaused, state.HeadSHA, state.BaseSHA, state.BaseRef, state.IsDraft, state.SnapshotObservedAt, state.LastMaterialChangeAt, state.FirstPendingAt, state.LastAgentStartAt, state.EligibleAt, state.RetryAt, state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID, state.SizeLimitsOverridden, state.SizeLimitOverrideVersion)
 	if err != nil {
 		return models.CodeReviewPRState{}, err
 	}

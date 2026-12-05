@@ -18,6 +18,7 @@ import { ErrorNotice } from "@/components/ui/error-notice";
 import { ExternalLink } from "@/components/ui/external-link";
 import { DecisionFeedback } from "./decision-feedback";
 import { RecheckActions } from "./recheck-actions";
+import { ReviewSizeOverride, useReviewSchedule } from "./review-size-override";
 import { codeReviewReasonDescription } from "@/lib/code-review-reasons";
 import { activeAssessmentState } from "@/lib/code-review-assessment-state";
 import type { CodeReviewAssessmentSummary, CodeReviewDecision, CodeReviewEvidenceCitation, CodeReviewEvidence, CodeReviewListItem } from "@/lib/types";
@@ -97,10 +98,10 @@ export function AssessmentStatus({ assessment }: { assessment: CodeReviewAssessm
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const visibleReasonLimit = 3;
 
-export function AssessmentFromLink() {
+export function AssessmentFromLink({ schedulingEnabled }: { schedulingEnabled?: boolean }) {
   const [id, setID] = useQueryState("assessment", parseAsString);
   if (!id) return null;
-  return <AssessmentDialog key={id} assessmentID={id} open onOpenChange={(open) => { if (!open) void setID(null); }} />;
+  return <AssessmentDialog key={id} assessmentID={id} schedulingEnabled={schedulingEnabled} open onOpenChange={(open) => { if (!open) void setID(null); }} />;
 }
 
 export function assessmentForReview(review: CodeReviewListItem) {
@@ -120,6 +121,7 @@ type ReviewDialogProps = {
   onRetryEvidence: () => void;
   operationalStatus?: ReactNode;
   retryAction?: ReactNode;
+  schedulingEnabled?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 };
@@ -146,7 +148,7 @@ function formatEvidenceJSON(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, evidence: legacyEvidence, isLoading, error, onRetryEvidence, operationalStatus, retryAction }: {
+function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, evidence: legacyEvidence, isLoading, error, onRetryEvidence, operationalStatus, retryAction, schedulingEnabled }: {
   assessmentID?: string;
   summary?: CodeReviewAssessmentSummary;
   open: boolean;
@@ -185,6 +187,7 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
   const promptRecords = evidenceDetail?.prompt_records ?? (!assessmentID ? legacyEvidence?.prompt_artifacts : undefined) ?? [];
   const omittedImageCount = evidenceDetail?.visual_evidence?.omitted_source_count ?? 0;
   const prID = detail.data?.data.pull_request_id ?? sessionReview?.pull_request_id;
+  const schedule = useReviewSchedule(prID ?? "", open && validID && schedulingEnabled === true);
   const failedAssessment = sessionReview?.latest_failed_assessment;
   const relatedFailedAssessment = failedAssessment && failedAssessment.id !== assessmentID && failedAssessment.session_id === sessionID && failedAssessment.head_sha === value?.head_sha ? failedAssessment : null;
 
@@ -359,7 +362,8 @@ function AssessmentDialog({ assessmentID, summary, open, onOpenChange, review, e
             </>
           ) : null}
         </div>
-        {value && validID ? <div className="shrink-0 border-t border-border px-6 py-4">
+        {value && validID ? <div className="shrink-0 space-y-3 border-t border-border px-6 py-4">
+          {prID && schedule.data?.data.size_limits_overridden ? <ReviewSizeOverride prID={prID} canManage={canManage} /> : null}
           <RecheckActions prID={prID ?? ""} canManage={canManage && Boolean(prID)} completed={value.status === "completed"} presentation="footer" sessionID={value.session_id ?? undefined} onViewAssessment={() => onOpenChange(false)} />
         </div> : null}
       </DialogContent>

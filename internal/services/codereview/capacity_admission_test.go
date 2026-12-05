@@ -91,7 +91,7 @@ func TestRetryReviewCapacityPreservesSource(t *testing.T) {
 	service.admissionTx = tx
 	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectQuery("WITH counts").WithArgs(org, uuid.Nil).WillReturnRows(pgxmock.NewRows([]string{"available"}).AddRow(false))
-	result, err := service.retryReview(ctx, RetryReviewInput{OrgID: org, SessionID: sessionID}, &ghservice.CodeReviewPullRequestSnapshot{State: "open", HeadSHA: "head", BaseSHA: "base"})
+	result, err := service.retryReview(ctx, RetryReviewInput{OrgID: org, SessionID: sessionID}, &ghservice.CodeReviewPullRequestSnapshot{State: "open", HeadSHA: "head", BaseSHA: "base"}, false)
 	var conflict *RetryReviewConflictError
 	require.ErrorAs(t, err, &conflict, "capacity waits should return a typed conflict to cadence callers")
 	require.Equal(t, RetryReviewConflictCapacity, conflict.Code, "capacity is distinct from a newer attempt or provider failure")

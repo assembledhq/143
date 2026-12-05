@@ -15,6 +15,7 @@ import (
 	ghservice "github.com/assembledhq/143/internal/services/github"
 	"github.com/assembledhq/143/internal/services/github/telemetry"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 var ErrAssessmentReuseUnavailable = errors.New("assessment inputs cannot establish reusable coverage")
@@ -78,6 +79,7 @@ type assessmentAuthorTeamMembershipChecker interface {
 // boundaries as full review. Call outside a database transaction: discovery
 // and image downloads are bounded network operations, not row-lock work.
 type AssessmentInputCaptureService struct {
+	schedules   assessmentScheduleReader
 	policies    PolicyStore
 	prs         PullRequestStore
 	repos       assessmentRepositoryStore
@@ -91,6 +93,14 @@ type AssessmentInputCaptureService struct {
 
 func NewAssessmentInputCaptureService(policies PolicyStore, prs PullRequestStore, repos assessmentRepositoryStore, orgs assessmentOrganizationStore, snapshots assessmentSnapshotter, visual assessmentVisualCapturer, files assessmentFileLister) *AssessmentInputCaptureService {
 	return &AssessmentInputCaptureService{policies: policies, prs: prs, repos: repos, orgs: orgs, snapshots: snapshots, visual: visual, files: files}
+}
+
+type assessmentScheduleReader interface {
+	Get(context.Context, uuid.UUID, uuid.UUID) (models.CodeReviewPRState, error)
+}
+
+func (s *AssessmentInputCaptureService) SetPRSizeLimitOverrideReader(reader assessmentScheduleReader) {
+	s.schedules = reader
 }
 
 func (s *AssessmentInputCaptureService) SetExternalContextResolver(resolver assessmentExternalContextResolver) {
@@ -306,6 +316,14 @@ func (s *AssessmentInputCaptureService) CaptureAssessmentInputs(ctx context.Cont
 		text = in.RequestContext.Body
 		useReviewHistory = in.RequestContext.UseReviewHistory
 	}
+	var prSchedule models.CodeReviewPRState
+	if s.schedules != nil {
+		state, err := s.schedules.Get(ctx, in.OrgID, in.PullRequestID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return result, fmt.Errorf("read assessment size limit override: %w", err)
+		}
+		prSchedule = state
+	}
 	config := resolved.Config
 	activeAuthorTeams := make([]string, 0, len(config.RiskPolicy.EligibleAuthorTeams))
 	owner, _, hasOwner := strings.Cut(strings.TrimSpace(repo.FullName), "/")
@@ -337,7 +355,7 @@ func (s *AssessmentInputCaptureService) CaptureAssessmentInputs(ctx context.Cont
 			Repository                   json.RawMessage
 			ExternalContextDigest        string
 		}{snapshot.HeadSHA, snapshot.BaseSHA, config.ReviewInstructions, config.AutomatedApprovalPolicy, repo.Settings, externalDigest}), ExternalInputsComplete: true},
-		Title: snapshot.Title, Description: snapshot.Body, Visual: visualInput, TextEvidence: ReviewTextInput{Items: textItems, UnclassifiedDigest: digestJSON(unclassified), Complete: true, SourceProvenanceComplete: true, FullDiscussionCaptured: true, ParseAmbiguous: parseAmbiguous}, Request: ReviewRequestInput{SubstantiveText: text, UseReviewHistory: useReviewHistory},
+		Title: snapshot.Title, Description: snapshot.Body, Visual: visualInput, TextEvidence: ReviewTextInput{Items: textItems, UnclassifiedDigest: digestJSON(unclassified), Complete: true, SourceProvenanceComplete: true, FullDiscussionCaptured: true, ParseAmbiguous: parseAmbiguous}, Request: ReviewRequestInput{SubstantiveText: text, UseReviewHistory: useReviewHistory, PRSizeLimitOverride: prSchedule.SizeLimitsOverridden && config.RiskPolicy.AllowSizeLimitOverride, PRSizeLimitOverrideVersion: prSchedule.SizeLimitOverrideVersion},
 		Gates: ReviewGateInput{EligibilityDigest: digestJSON(struct {
 			MergeGuard        string
 			HasConflicts      bool

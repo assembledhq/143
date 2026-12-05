@@ -4069,7 +4069,7 @@ export interface AutomationBulkResponse {
 export interface CodeReviewSchedule {
  id: string; pull_request_id: string; repository_id: string;
  state: "idle" | "waiting" | "running" | "covered" | "paused" | "closed";
- wait_reason: string; automatic_paused: boolean; is_draft: boolean;
+ wait_reason: string; automatic_paused: boolean; size_limits_overridden: boolean; is_draft: boolean;
  head_sha: string; eligible_at: string | null; retry_at: string | null;
  first_pending_at: string | null; active_session_id: string | null;
 }

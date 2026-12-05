@@ -80,7 +80,7 @@ func TestCodeReviewSizeLimitOverrideURL(t *testing.T) {
 	}{
 		{name: "policy off offers no link", target: reviewNow},
 		{name: "review scheduling off offers no link", allowed: true},
-		{name: "allowed link preselects the override", allowed: true, target: reviewNow, expected: "https://143.dev/code-reviews?override_size_limits=true&review_now=review"},
+		{name: "allowed link preselects the PR override", allowed: true, target: reviewNow, expected: "https://143.dev/code-reviews?override_pr_size_limits=true&review_now=review"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

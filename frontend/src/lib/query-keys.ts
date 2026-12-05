@@ -59,6 +59,7 @@ export const queryKeys = {
     githubTriggers: ["code-reviews", "github-triggers"] as const,
     promptExamples: ["code-reviews", "prompt-examples"] as const,
     detail: (sessionId: string) => ["code-reviews", "detail", sessionId] as const,
+    schedule: (prId: string) => ["code-review-schedules", "detail", prId] as const,
     evidence: (sessionId: string) => ["code-reviews", "evidence", sessionId] as const,
     disputes: (sessionId: string) => ["code-reviews", "disputes", sessionId] as const,
     disputeQueue: (params?: unknown) => ["code-reviews", "dispute-queue", params ?? null] as const,

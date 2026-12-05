@@ -19,7 +19,7 @@ const assessmentPersistenceLockSQL = `SELECT pg_advisory_xact_lock(hashtextexten
 const assessmentPersistenceOwnershipSQL = `SELECT EXISTS(SELECT 1 FROM pull_requests p JOIN repositories r ON r.org_id=p.org_id AND r.full_name=p.github_repo WHERE p.org_id=$1 AND p.id=$2 AND r.id=$3)`
 const assessmentPersistenceInsertSQL = `INSERT INTO code_review_pr_state(org_id,repository_id,pull_request_id) VALUES($1,$2,$3) ON CONFLICT(org_id,pull_request_id) DO NOTHING`
 const assessmentPersistenceStateSQL = `SELECT * FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2 FOR UPDATE`
-const assessmentPersistenceWriteSQL = `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`
+const assessmentPersistenceWriteSQL = `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,size_limits_overridden=$22,size_limit_override_version=$23,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`
 const assessmentPersistenceIdentitySQL = `SELECT repository_id,pull_request_id FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`
 const assessmentPersistenceAssessmentSQL = `SELECT status,head_sha,base_sha,base_ref,session_id,review_scope FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2 AND repository_id=$3 AND pull_request_id=$4`
 const assessmentPersistenceRequestSQL = `UPDATE code_review_requests SET status=$3
@@ -148,7 +148,7 @@ func expectAssessmentPersistenceWrite(mock pgxmock.PgxPoolIface, state models.Co
 	write := mock.ExpectExec(assessmentPersistenceWriteSQL).WithArgs(
 		state.OrgID, state.PullRequestID, state.Generation, state.AutomaticPaused, state.HeadSHA, state.BaseSHA, state.BaseRef, state.IsDraft,
 		state.SnapshotObservedAt, state.LastMaterialChangeAt, state.FirstPendingAt, state.LastAgentStartAt, state.EligibleAt, state.RetryAt,
-		state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID,
+		state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID, state.SizeLimitsOverridden, state.SizeLimitOverrideVersion,
 	)
 	if failure != nil {
 		write.WillReturnError(failure)

@@ -43,6 +43,10 @@ func fullAssessmentQueuedIdentityChanges(job runCodeReviewPayload, metadata mode
 	if captured.Snapshot.BaseSHA != metadata.BaseSHA {
 		fields = append(fields, "base_sha")
 	}
+	queuedPROverride := job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride
+	if captured.Manifest.Request.PRSizeLimitOverride != queuedPROverride {
+		fields = append(fields, "pr_size_limit_override")
+	}
 	return fields
 }
 
@@ -241,6 +245,11 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	attemptStartedReserved := false
 	var onSubmitError func(context.Context, error) error
 	var preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	if assessment == nil && job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride {
+		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, _ codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+			return validateUncapturedPROverridePublication(lockCtx, lockDB, job)
+		}
+	}
 	if assessment != nil {
 		onSubmitError = func(lockCtx context.Context, submitErr error) error {
 			return reconcileRejectedCodeReviewPublication(lockCtx, stores, *assessment, attemptStartedReserved, submitErr)
@@ -346,6 +355,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, preSubmit, onSubmitError, assessment != nil)
 	if err != nil {
+		if errors.Is(err, errUncapturedPROverridePublicationChanged) {
+			return submission, submitted, replaceUncapturedPROverrideReview(ctx, stores, services, job, metadata)
+		}
 		if assessment != nil && (errors.Is(err, errFullAssessmentInputsChanged) || errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable)) {
 			if supersedeErr := supersedeUnsentFullPublication(ctx, stores, services, *assessment); supersedeErr != nil {
 				return submission, submitted, supersedeErr
@@ -460,6 +472,7 @@ type fullAssessmentStructuredOutcome struct {
 	RiskReasons              []models.CodeReviewRiskReason     `json:"risk_reasons"`
 	CoverageComplete         bool                              `json:"coverage_complete"`
 	SizeLimitOverrideApplied bool                              `json:"size_limit_override_applied,omitempty"`
+	OverriddenSizeLimits     []models.CodeReviewRiskReason     `json:"overridden_size_limits,omitempty"`
 }
 
 func fullAssessmentOutcome(results []models.CodeReviewAgentResult, decision models.CodeReviewDecisionEvaluation, coverage bool) (json.RawMessage, error) {
@@ -469,6 +482,7 @@ func fullAssessmentOutcome(results []models.CodeReviewAgentResult, decision mode
 		RiskReasons:              decision.RiskReasonDetails,
 		CoverageComplete:         coverage,
 		SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+		OverriddenSizeLimits:     decision.OverriddenSizeLimits,
 	})
 }
 

@@ -1959,6 +1959,7 @@ func buildServices(
 	codeReviewInputCapture := codereviewsvc.NewAssessmentInputCaptureService(codeReviewLifecycleStore, pullRequestStore, repoStore, orgStore, prService, codeReviewVisualEvidence, codeReviewSubmitter)
 	codeReviewInputCapture.SetExternalContextResolver(agent.CodeReviewExternalContextResolver{Credentials: credentialStore, Orgs: orgStore, GitHubTools: ghSvc != nil, SessionTools: cfg.BaseURL != "" && cfg.SessionSecret != "", MemoryInjected: orchestrator.CodeReviewMemoryContextConfigured()})
 	codeReviewInputCapture.SetAuthorTeamMembershipChecker(ghSvc)
+	codeReviewInputCapture.SetPRSizeLimitOverrideReader(db.NewCodeReviewScheduleStore(pool))
 	codeReviewLifecycle.SetAssessmentContinuation(codeReviewInputCapture, cfg.CodeReviewAssessmentsEnabled && cfg.CodeReviewRechecksEnabled)
 	codeReviewTurnStore := db.NewCodeReviewRecheckStore(pool)
 	codeReviewTurnStore.SetJobStore(jobStore)

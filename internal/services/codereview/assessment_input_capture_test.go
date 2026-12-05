@@ -131,6 +131,12 @@ func (f *assessmentSnapshotFixture) DiscoverCodeReviewEvidence(ctx context.Conte
 	return ghservice.CodeReviewEvidenceDiscovery{Text: f.textDiscovery()}, f.discoveryErr
 }
 
+type assessmentScheduleFixture func(context.Context, uuid.UUID, uuid.UUID) (models.CodeReviewPRState, error)
+
+func (f assessmentScheduleFixture) Get(ctx context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, error) {
+	return f(ctx, orgID, prID)
+}
+
 func TestAssessmentInputCaptureBracketsMutableSources(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -236,6 +242,32 @@ func TestAssessmentInputCaptureBracketsMutableSources(t *testing.T) {
 			require.NoError(t, err, "history enrollment should be captured for retry and fallback")
 			require.Equal(t, ReviewRequestInput{UseReviewHistory: true}, historyCapture.Manifest.Request, "capture must preserve the per-request history option")
 			require.NotEqual(t, result.Manifest.RequestDigest, historyCapture.Manifest.RequestDigest, "history selection must change captured request identity")
+			// Repeated settings with different versions must never reproduce an
+			// input digest for an older, uncertain publication.
+			var schedule models.CodeReviewPRState
+			s.SetPRSizeLimitOverrideReader(assessmentScheduleFixture(func(_ context.Context, actualOrgID, actualPRID uuid.UUID) (models.CodeReviewPRState, error) {
+				require.Equal(t, []uuid.UUID{orgID, prID}, []uuid.UUID{actualOrgID, actualPRID}, "lookup must scope the saved override to its tenant and PR")
+				return schedule, nil
+			}))
+			in.RequestContext = &ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true}
+			policies.resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
+			schedule = models.CodeReviewPRState{SizeLimitsOverridden: true, SizeLimitOverrideVersion: 1}
+			firstGrant, err := s.CaptureAssessmentInputs(ctx, in)
+			require.NoError(t, err, "capture should fingerprint the current grant")
+			require.Equal(t, ReviewRequestInput{PRSizeLimitOverride: true, PRSizeLimitOverrideVersion: 1}, firstGrant.Manifest.Request, "the first saved override should participate in input identity")
+			schedule = models.CodeReviewPRState{SizeLimitOverrideVersion: 2}
+			restoredLimits, err := s.CaptureAssessmentInputs(ctx, in)
+			require.NoError(t, err, "capture should fingerprint restored limits")
+			require.Equal(t, ReviewRequestInput{PRSizeLimitOverrideVersion: 2}, restoredLimits.Manifest.Request, "the historical request context must not override restored limits")
+			schedule = models.CodeReviewPRState{SizeLimitsOverridden: true, SizeLimitOverrideVersion: 3}
+			secondGrant, err := s.CaptureAssessmentInputs(ctx, in)
+			require.NoError(t, err, "capture should accept a later grant")
+			require.NotEqual(t, firstGrant.Manifest.InputDigest, secondGrant.Manifest.InputDigest, "a later grant must not reauthorize an older publication")
+			policies.resolved.Config.RiskPolicy.AllowSizeLimitOverride = false
+			policyDisabled, err := s.CaptureAssessmentInputs(ctx, in)
+			require.NoError(t, err, "capture should still work after disabling overrides in the org policy")
+			require.Equal(t, ReviewRequestInput{PRSizeLimitOverrideVersion: 3}, policyDisabled.Manifest.Request, "an active saved setting must require current policy permission")
+			s.SetPRSizeLimitOverrideReader(nil)
 			in.RequestContext = nil
 			snapshots.guidance = &models.CodeReviewRepositoryGuidance{Branch: "master", Present: true, BlobSHA: strings.Repeat("d", 40), Content: "Updated default branch guidance"}
 			updatedGuidance, err := s.CaptureAssessmentInputs(context.Background(), in)

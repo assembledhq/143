@@ -12,8 +12,10 @@ import { ErrorNotice } from "@/components/ui/error-notice";
 import { Label } from "@/components/ui/label";
 import { api, ApiError } from "@/lib/api";
 import type { CodeReviewRequestResponse } from "@/lib/types";
+import { ReviewSizeOverride, useReviewSchedule } from "./review-size-override";
 
 type RequestMode = "review_now" | "recheck";
+type ReviewRequestBody = Parameters<typeof api.codeReviews.requestReview>[1];
 interface ReviewRequestTarget {
   pull_request_id: string;
   github_repo?: string;
@@ -30,6 +32,8 @@ interface ReviewRequestDialogProps {
   unavailable?: string;
   assessmentID?: string;
   overrideReviewSessionID?: string;
+  sizeOverrideAvailable?: boolean;
+  canManageSizeOverride?: boolean;
   defaultOverrideSizeLimits?: boolean;
   reviewHistoryAvailable?: boolean;
   defaultUseReviewHistory?: boolean;
@@ -52,21 +56,24 @@ function resultCopy(result: CodeReviewRequestResponse, mode: RequestMode) {
 }
 
 /** Shared confirmation and receipt for the read-only GitHub action links. */
-export function ReviewRequestDialog({ open, onClose, mode, target, loading, error, unavailable, assessmentID, overrideReviewSessionID, defaultOverrideSizeLimits = false, reviewHistoryAvailable = false, defaultUseReviewHistory = false }: ReviewRequestDialogProps) {
+export function ReviewRequestDialog({ open, onClose, mode, target, loading, error, unavailable, assessmentID, overrideReviewSessionID, sizeOverrideAvailable = false, canManageSizeOverride = false, defaultOverrideSizeLimits = false, reviewHistoryAvailable = false, defaultUseReviewHistory = false }: ReviewRequestDialogProps) {
   const client = useQueryClient();
-  const requestID = useRef<string | null>(null);
+  const requestBody = useRef<ReviewRequestBody | null>(null);
   const [overrideSizeLimits, setOverrideSizeLimits] = useState(defaultOverrideSizeLimits);
   const [reviewHistorySelected, setReviewHistorySelected] = useState(defaultUseReviewHistory);
+  const [restoring, setRestoring] = useState(false);
   const useReviewHistory = reviewHistoryAvailable && reviewHistorySelected && mode === "review_now";
-  const overrideSessionID = mode === "review_now" ? overrideReviewSessionID : undefined;
+  const schedule = useReviewSchedule(target?.pull_request_id ?? "", open && sizeOverrideAvailable);
+  const sizeLimitsOverridden = schedule.data?.data.size_limits_overridden === true;
+  const overrideSessionID = overrideReviewSessionID && !sizeLimitsOverridden ? overrideReviewSessionID : undefined;
   const mutation = useMutation({
     mutationFn: () => {
       if (!target) throw new Error("The pull request is not available.");
-      requestID.current ??= crypto.randomUUID();
-      const override = overrideSizeLimits && overrideSessionID
-        ? { override_size_limits: true, override_review_session_id: overrideSessionID }
+      const override = overrideSizeLimits && overrideSessionID && schedule.isSuccess
+        ? { override_pr_size_limits: true, override_review_session_id: overrideSessionID }
         : {};
-      return api.codeReviews.requestReview(target.pull_request_id, { request_id: requestID.current, mode, ...override, ...(useReviewHistory ? { use_review_history: true } : {}) });
+      requestBody.current ??= { request_id: crypto.randomUUID(), mode, ...override, ...(useReviewHistory ? { use_review_history: true } : {}) };
+      return api.codeReviews.requestReview(target.pull_request_id, requestBody.current);
     },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["code-reviews"] });
@@ -76,7 +83,7 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
       // A rejected recheck has a durable cancelled receipt. A new attempt needs
       // a new ID; uncertain failures keep the ID so retries cannot duplicate work.
       if (requestError instanceof ApiError && requestError.code === "CODE_REVIEW_RECHECK_UNAVAILABLE") {
-        requestID.current = null;
+        requestBody.current = null;
         void client.invalidateQueries({ queryKey: ["code-review-schedules"] });
       }
     },
@@ -87,8 +94,11 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
   const title = isRecheck ? "Re-check evidence" : "Request full review";
   const overrideStale = Boolean(overrideSessionID) && overrideSizeLimits && mutation.error instanceof ApiError && mutation.error.code === "CODE_REVIEW_OVERRIDE_STALE";
   const disabledReason = mutation.isPending ? "Your request is being recorded."
+    : restoring ? "Wait for size limits to be restored."
     : loading ? "Loading review settings and pull request."
-    : error ?? unavailable ?? (overrideStale ? "Uncheck the override to request a review with size limits." : undefined);
+    : error ?? unavailable ?? (sizeOverrideAvailable && schedule.isPending ? "Loading the saved size limit setting."
+      : overrideSizeLimits && overrideSessionID && schedule.isError && !mutation.isError ? "Retry loading the size limit setting or uncheck the override."
+      : overrideStale ? "Uncheck the override to request a review with size limits." : undefined);
   const canRequest = Boolean(target) && !loading && !error && !unavailable;
   const resultHref = result?.assessment_id ? `/code-reviews?assessment=${result.assessment_id}`
     : result?.session_id ? `/sessions/${result.session_id}` : "/code-reviews?tab=queue";
@@ -105,12 +115,26 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
           {target.github_repo ? <p className="break-words text-xs text-muted-foreground">{target.github_repo}{target.github_pr_number ? ` #${target.github_pr_number}` : ""}</p> : null}
           <p className="break-words text-sm font-medium">{target.pull_request_title || "Pull request"}</p>
         </div> : null}
+        {target && sizeLimitsOverridden && !error ? <ReviewSizeOverride
+          prID={target.pull_request_id}
+          canManage={canManageSizeOverride}
+          busy={mutation.isPending}
+          onPendingChange={setRestoring}
+          onRestored={() => {
+            setOverrideSizeLimits(false);
+            if (!receipt) {
+              requestBody.current = null;
+              mutation.reset();
+            }
+          }}
+        /> : null}
         {receipt ? <div role="status" className="space-y-2">
           <StatusLabel label={receipt.status} tone={receipt.tone} />
           <p className="text-sm text-muted-foreground">{receipt.description}</p>
         </div> : <>
           {loading ? <p role="status" className="text-sm text-muted-foreground">Loading pull request and review settings…</p> : null}
           {error ? <ErrorNotice title="Unable to load review" description={error} /> : null}
+          {sizeOverrideAvailable && schedule.isError ? <ErrorNotice title="Size limit setting could not be loaded" action={{ label: "Retry", onClick: () => void schedule.refetch() }} /> : null}
           {target && !loading && !error ? <p className="text-sm text-muted-foreground">{isRecheck
             ? "Previous findings stay in place. Changes to code or review policy require a full review."
             : useReviewHistory ? "Starts a new full review unless one with this option is already running."
@@ -118,7 +142,7 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
           {!isRecheck && reviewHistoryAvailable && target && !loading && !error ? <div className="flex items-start gap-2">
             <Checkbox id="use-review-history" className="mt-0.5" checked={reviewHistorySelected} disabled={mutation.isPending} onCheckedChange={(checked) => {
               setReviewHistorySelected(checked === true);
-              requestID.current = null;
+              requestBody.current = null;
               mutation.reset();
             }} />
             <div className="space-y-1">
@@ -126,15 +150,15 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
               <p className="text-xs text-muted-foreground">143 can retrieve earlier review reports and session excerpts for this pull request and reconcile them with the current code.</p>
             </div>
           </div> : null}
-          {overrideSessionID && target && !loading && !error ? <div className="flex items-start gap-2">
+          {overrideSessionID && target && !loading && !error && !schedule.isPending ? <div className="flex items-start gap-2">
             <Checkbox id="override-size-limits" className="mt-0.5" checked={overrideSizeLimits} disabled={mutation.isPending} onCheckedChange={(checked) => {
               setOverrideSizeLimits(checked === true);
-              requestID.current = null;
+              requestBody.current = null;
               mutation.reset();
             }} />
             <div className="space-y-1">
-              <Label htmlFor="override-size-limits">Override size limits for this review</Label>
-              <p className="text-xs text-muted-foreground">The override applies only to the linked review&apos;s head and base. It waives the files, additions, and deletions limits. All other safeguards still apply.</p>
+              <Label htmlFor="override-size-limits">Override size limits for this PR</Label>
+              <p className="text-xs text-muted-foreground">Waives the files, additions, and deletions limits for future reviews of this PR until you restore size limits. All other safeguards still apply.</p>
             </div>
           </div> : null}
           {unavailable && !loading && !error ? <p role="status" className="text-sm text-muted-foreground">{unavailable}</p> : null}

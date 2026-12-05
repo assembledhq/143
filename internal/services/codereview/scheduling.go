@@ -187,6 +187,7 @@ type ScheduleRequestInput struct {
 	Reason                  string
 	RequestContext          *ReviewRequestContext
 	TriggerSource           models.CodeReviewTriggerSource
+	OverridePRSizeLimits    bool
 	OverrideSizeLimits      bool
 	OverrideReviewSessionID *uuid.UUID
 	UseReviewHistory        bool
@@ -194,17 +195,20 @@ type ScheduleRequestInput struct {
 
 // ValidateSizeLimitOverride requires an override to identify its source review.
 func (req ScheduleRequestInput) ValidateSizeLimitOverride() error {
-	if !req.OverrideSizeLimits {
+	if req.OverridePRSizeLimits && req.OverrideSizeLimits {
+		return errors.New("choose one size limit override")
+	}
+	if !req.OverrideSizeLimits && !req.OverridePRSizeLimits {
 		if req.OverrideReviewSessionID != nil {
-			return errors.New("override_review_session_id requires override_size_limits")
+			return errors.New("override_review_session_id requires a size limit override")
 		}
 		return nil
 	}
 	if req.Mode != models.CodeReviewReviewNow {
-		return errors.New("override_size_limits requires review_now")
+		return errors.New("a size limit override requires review_now")
 	}
 	if req.OverrideReviewSessionID == nil || *req.OverrideReviewSessionID == uuid.Nil {
-		return errors.New("override_size_limits requires override_review_session_id")
+		return errors.New("a size limit override requires override_review_session_id")
 	}
 	return nil
 }
@@ -220,6 +224,7 @@ type ScheduleRequestResult struct {
 
 var ErrReviewIneligible = errors.New("pull request is not eligible for review")
 var ErrStaleSizeLimitOverride = errors.New("linked review does not match the current pull request comparison")
+var ErrSizeLimitOverrideDisabled = errors.New("review policy does not allow a size limit override")
 var errScheduleSnapshotUnavailable = errors.New("review scheduling snapshot unavailable")
 
 func (s *Service) GetSchedule(ctx context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, error) {
@@ -380,7 +385,12 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 	}
 	readSnapshot := s.prepareScheduleSnapshot(ctx, input.OrgID, input.RepositoryID)
 	result := ReviewRequestedResult{Processed: true, Deferred: true}
-	err := s.scheduling.store.WithLockedPR(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+	grantRequested := input.ExplicitRequest && input.RequestContext != nil && input.RequestContext.PRSizeLimitOverride && input.RequestContext.OverrideReviewSessionID != nil
+	withLock := s.scheduling.store.WithLockedPR
+	if grantRequested {
+		withLock = s.scheduling.store.WithLockedPRPublication
+	}
+	err := withLock(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
 		scoped := s.transactionalService(tx)
 		// Legacy full-review joins have no assessment link. Settle them before
 		// replay or generation advancement can retarget their recorded session.
@@ -493,9 +503,14 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		if err != nil {
 			return fmt.Errorf("%w: %w", errScheduleSnapshotUnavailable, err)
 		}
-		if requesterID != nil && snapshot.State != "open" {
+		if (requesterID != nil || grantRequested) && snapshot.State != "open" {
 			return ErrReviewIneligible
 		}
+		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
+		if err != nil {
+			return err
+		}
+		overrideChanged := false
 		if input.ExplicitRequest && input.RequestContext != nil && input.RequestContext.OverrideReviewSessionID != nil {
 			if err := scoped.validateSizeLimitOverrideSource(ctx, input, snapshot); err != nil {
 				return err
@@ -504,7 +519,21 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			// and retries use the comparison bound below.
 			request := *input.RequestContext
 			request.OverrideReviewSessionID = nil
-			input.RequestContext = &request
+			if grantRequested {
+				if !policy.Config.Enabled {
+					return ErrReviewIneligible
+				}
+				if !policy.Config.RiskPolicy.AllowSizeLimitOverride {
+					return ErrSizeLimitOverrideDisabled
+				}
+				overrideChanged = !state.SizeLimitsOverridden
+				if overrideChanged {
+					state.SizeLimitsOverridden = true
+					state.SizeLimitOverrideVersion++
+				}
+				request.PRSizeLimitOverride = false
+			}
+			input.RequestContext = normalizeReviewRequestContext(&request)
 		}
 		if latestErr == nil {
 			if err := adoptLegacyScheduledSession(ctx, tx, state, latest, snapshot.BaseRef, now); err != nil {
@@ -545,7 +574,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		// Their title/body changes remain governed by recheck admission; only
 		// active full analysis and its pending replacement need this fence.
 		trackInputs := activeFull || pending.Force || errors.Is(latestErr, pgx.ErrNoRows)
-		changed := state.HeadSHA != snapshot.HeadSHA || state.BaseSHA != snapshot.BaseSHA || baseRefChanged || (trackInputs && observedInputs.changed(inputs))
+		changed := overrideChanged || state.HeadSHA != snapshot.HeadSHA || state.BaseSHA != snapshot.BaseSHA || baseRefChanged || (trackInputs && observedInputs.changed(inputs))
 		analysisChanged := latestInputs.changed(inputs)
 		if changed || state.LastMaterialChangeAt == nil {
 			state.LastMaterialChangeAt = &now
@@ -595,6 +624,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		// Generation binds the complete target, including its base branch.
 		// Historical approval may have cleared the automatic pending intent;
 		// a later explicit request must still not reuse that older target.
+		var previousRequest *ReviewRequestContext
 		supersededGeneration := false
 		if latestErr == nil && latest.HeadSHA == snapshot.HeadSHA {
 			previous, err := scoped.sessions.GetByID(ctx, input.OrgID, latest.SessionID)
@@ -605,9 +635,10 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			if err != nil {
 				return err
 			}
+			previousRequest = codeReviewRevisionRequestContext(previous.RevisionContext)
 			supersededGeneration = bound && generation != state.Generation
 		}
-		force = force || pending.Force || supersededGeneration || analysisChanged || (latestErr == nil && latest.HeadSHA == snapshot.HeadSHA && (latest.BaseSHA != snapshot.BaseSHA || baseRefChanged))
+		force = force || overrideChanged || pending.Force || supersededGeneration || analysisChanged || (latestErr == nil && latest.HeadSHA == snapshot.HeadSHA && (latest.BaseSHA != snapshot.BaseSHA || baseRefChanged))
 		// A new reviewer-picker team request asks for another full review after
 		// completion. Redeliveries already returned above; active full reviews
 		// remain joinable because they have not completed yet.
@@ -617,6 +648,10 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		// A new opt-in request must be able to retrieve the latest completed round.
 		force = force || (requestID != uuid.Nil && input.RequestContext != nil && input.RequestContext.UseReviewHistory &&
 			latestErr == nil && latest.Status == models.CodeReviewSessionStatusCompleted)
+		if latestErr == nil && latest.HeadSHA == snapshot.HeadSHA && !input.ExplicitRequest {
+			before := previousRequest != nil && previousRequest.PRSizeLimitOverride
+			force = force || before != (state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride)
+		}
 		if input.ExplicitRequest && latestErr == nil && latest.HeadSHA == snapshot.HeadSHA {
 			var hasResults bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM code_review_agent_results WHERE org_id=$1 AND session_id=$2)`, input.OrgID, latest.SessionID).Scan(&hasResults); err != nil {
@@ -631,15 +666,11 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 				return err
 			}
 			force = force || earlyStop
-			previous, err := scoped.sessions.GetByID(ctx, input.OrgID, latest.SessionID)
+			before, err := json.Marshal(previousRequest)
 			if err != nil {
 				return err
 			}
-			before, err := json.Marshal(codeReviewRevisionRequestContext(previous.RevisionContext))
-			if err != nil {
-				return err
-			}
-			after, err := json.Marshal(normalizeReviewRequestContext(input.RequestContext))
+			after, err := json.Marshal(resolvePRSizeLimitOverride(input.RequestContext, state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot))
 			if err != nil {
 				return err
 			}
@@ -724,10 +755,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			state.RetryAt = nil
 			return nil
 		}
-		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
-		if err != nil {
-			return err
-		}
 		if requesterID != nil && !policy.Config.Enabled {
 			return ErrReviewIneligible
 		}
@@ -741,6 +768,11 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		applyScheduleWait(state, policy.Config, reviewAdmissionIsExplicit(input), approved, mode, now)
 		// Revoke obsolete target revisions in the same transaction as replacement
 		// intent. Actual thread cancellation follows commit.
+		if overrideChanged {
+			if err := db.RevokeUnsentScheduledEvidence(ctx, tx, input.OrgID, state); err != nil {
+				return err
+			}
+		}
 		if latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
 			head := snapshot.HeadSHA
 			if latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force {
@@ -1055,7 +1087,9 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 			return wait(at)
 		}
 		in := intent.Input
-		requested := ReviewRequestedInput{OrgID: in.OrgID, RepositoryID: in.RepositoryID, PullRequestID: in.PullRequestID, GitHubRepo: in.GitHubRepo, GitHubPRNumber: in.GitHubPRNumber, GitHubPRURL: in.GitHubPRURL, PullRequestTitle: in.PullRequestTitle, PullRequestAuthor: in.PullRequestAuthor, BaseSHA: in.BaseSHA, BaseRef: current.BaseRef, HeadSHA: in.HeadSHA, FromFork: in.FromFork, RequestedLogin: in.RequestedReviewerLogin, RequestedTeam: in.RequestedTeamSlug, RequestContext: in.RequestContext, DeliveryID: in.GitHubDeliveryID}
+		requestContext := resolvePRSizeLimitOverride(in.RequestContext, current.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride,
+			ghservice.CodeReviewPullRequestSnapshot{HeadSHA: in.HeadSHA, BaseSHA: in.BaseSHA, BaseRef: current.BaseRef})
+		requested := ReviewRequestedInput{OrgID: in.OrgID, RepositoryID: in.RepositoryID, PullRequestID: in.PullRequestID, GitHubRepo: in.GitHubRepo, GitHubPRNumber: in.GitHubPRNumber, GitHubPRURL: in.GitHubPRURL, PullRequestTitle: in.PullRequestTitle, PullRequestAuthor: in.PullRequestAuthor, BaseSHA: in.BaseSHA, BaseRef: current.BaseRef, HeadSHA: in.HeadSHA, FromFork: in.FromFork, RequestedLogin: in.RequestedReviewerLogin, RequestedTeam: in.RequestedTeamSlug, RequestContext: requestContext, DeliveryID: in.GitHubDeliveryID}
 		source := in.TriggerSource
 		if source == "" {
 			source = models.CodeReviewTriggerSourceAutoPolicy
@@ -1188,6 +1222,61 @@ func (s *Service) PauseSchedule(ctx context.Context, orgID, prID uuid.UUID, paus
 	})
 }
 
+// RestoreSizeLimits clears the PR grant while preserving pending review intent.
+func (s *Service) RestoreSizeLimits(ctx context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, bool, error) {
+	if !s.SchedulingEnabled() {
+		return models.CodeReviewPRState{}, false, errors.New("review scheduling unavailable")
+	}
+	state, err := s.scheduling.store.Get(ctx, orgID, prID)
+	if err != nil {
+		return models.CodeReviewPRState{}, false, err
+	}
+	changed := false
+	err = s.scheduling.store.WithLockedPRPublication(ctx, orgID, state.RepositoryID, prID, func(tx pgx.Tx, current *models.CodeReviewPRState) error {
+		if !current.SizeLimitsOverridden {
+			return nil
+		}
+		changed = true
+		current.SizeLimitsOverridden = false
+		current.SizeLimitOverrideVersion++
+		current.Generation++
+		now := s.scheduling.now()
+		if err := db.SettleCompletedFullReviewJoins(ctx, tx, orgID, prID); err != nil {
+			return err
+		}
+		if err := db.RevokeUnsentScheduledEvidence(ctx, tx, orgID, current); err != nil {
+			return err
+		}
+		if err := db.RevokeScheduledCodeReviews(ctx, tx, orgID, prID, "", nil, current); err != nil {
+			return err
+		}
+		if current.PendingInput != nil {
+			if _, err := tx.Exec(ctx, `UPDATE code_review_requests SET target_generation=$3 WHERE org_id=$1 AND pull_request_id=$2 AND status='pending'`, orgID, prID, current.Generation); err != nil {
+				return err
+			}
+			return db.UpsertCodeReviewWake(ctx, tx, orgID, prID, now)
+		}
+		if current.ActiveAssessmentID == nil && current.State != models.CodeReviewScheduleClosed {
+			current.ActiveSessionID = nil
+			current.State = models.CodeReviewScheduleIdle
+			current.WaitReason = models.CodeReviewWaitNone
+			current.EligibleAt = nil
+			current.RetryAt = nil
+		}
+		return nil
+	})
+	if err != nil {
+		return models.CodeReviewPRState{}, false, err
+	}
+	if changed {
+		if err := s.cancelStaleScheduledThreads(ctx, orgID, prID); err != nil {
+			s.logger.Warn().Err(err).Str("pull_request_id", prID.String()).Msg("cancel superseded review threads after restoring size limits")
+		}
+	}
+	state, err = s.scheduling.store.Get(ctx, orgID, prID)
+	return state, changed, err
+}
+
 func (s *Service) ListPendingSchedules(ctx context.Context, orgID uuid.UUID, repoID, after *uuid.UUID, limit int) ([]models.CodeReviewScheduledTarget, error) {
 	if !s.SchedulingEnabled() {
 		return nil, fmt.Errorf("review scheduling unavailable")
@@ -1239,7 +1328,7 @@ func (s *Service) retryScheduledReview(ctx context.Context, input RetryReviewInp
 		if snapshot.HeadSHA != source.HeadSHA {
 			return &RetryReviewConflictError{Code: RetryReviewConflictHeadChanged, Message: "Pull request head changed. Request a review of the latest revision."}
 		}
-		result, err = scoped.retryReview(ctx, input, &snapshot)
+		result, err = scoped.retryReview(ctx, input, &snapshot, state.SizeLimitsOverridden)
 		if err != nil {
 			return err
 		}
@@ -1294,6 +1383,12 @@ func (s *Service) handleSerializedReviewChanged(ctx context.Context, input Revie
 		}
 		input.HeadSHA = snapshot.HeadSHA
 		input.BaseSHA = snapshot.BaseSHA
+		input.BaseRef = snapshot.BaseRef
+		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
+		if err != nil {
+			return err
+		}
+		input.RequestContext = resolvePRSizeLimitOverride(input.RequestContext, state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot)
 		result, err = scoped.HandleReviewChanged(ctx, input)
 		if err != nil {
 			return err

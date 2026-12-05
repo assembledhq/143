@@ -334,7 +334,7 @@ func codeReviewSizeLimitOverrideURL(policy models.CodeReviewPolicyConfig, review
 		return ""
 	}
 	query := target.Query()
-	query.Set("override_size_limits", "true")
+	query.Set("override_pr_size_limits", "true")
 	target.RawQuery = query.Encode()
 	return target.String()
 }

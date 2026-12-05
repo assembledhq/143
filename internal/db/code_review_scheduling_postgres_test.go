@@ -58,8 +58,14 @@ func newSchedulingPostgres(t *testing.T) (*pgxpool.Pool, uuid.UUID, uuid.UUID, u
 	require.NoError(t, err, "read actual migration")
 	_, err = pool.Exec(ctx, string(up))
 	require.NoError(t, err, "apply scheduling migration")
-	_, err = pool.Exec(ctx, `ALTER TABLE code_review_pr_state ADD COLUMN active_assessment_id uuid, ADD COLUMN current_assessment_id uuid; ALTER TABLE code_review_requests ADD COLUMN assessment_id uuid`)
-	require.NoError(t, err, "add continuation columns to scheduling fixture")
+	_, err = pool.Exec(ctx, `ALTER TABLE code_review_pr_state ADD COLUMN active_assessment_id uuid, ADD COLUMN current_assessment_id uuid;
+ALTER TABLE code_review_requests ADD COLUMN assessment_id uuid, DROP CONSTRAINT code_review_requests_mode_check;
+ALTER TABLE code_review_requests ADD CONSTRAINT code_review_requests_mode_check CHECK (mode IN ('ensure_current','review_now','recheck','force_fresh'))`)
+	require.NoError(t, err, "add continuation state to scheduling fixture")
+	up, err = os.ReadFile(filepath.Join("..", "..", "migrations", "000399_code_review_pr_size_limit_override.up.sql"))
+	require.NoError(t, err, "read PR override migration")
+	_, err = pool.Exec(ctx, string(up))
+	require.NoError(t, err, "apply PR override migration")
 	orgID, repoID, prID := uuid.New(), uuid.New(), uuid.New()
 	_, err = pool.Exec(ctx, `INSERT INTO organizations VALUES($1)`, orgID)
 	require.NoError(t, err, "seed org")
@@ -410,6 +416,74 @@ func TestCodeReviewSchedulingPostgres(t *testing.T) {
 			t.Parallel()
 			pool, org, repo, pr := newSchedulingPostgres(t)
 			tt.run(t, pool, org, repo, pr)
+		})
+	}
+}
+
+func TestRevokeUnsentScheduledEvidencePostgres(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		status      string
+		publication string
+		wantStatus  string
+		wantRequest string
+	}{
+		{name: "running analysis", status: "running", publication: "not_started", wantStatus: "superseded", wantRequest: "failed"},
+		{name: "reserved publication", status: "publishing", publication: "reserved", wantStatus: "superseded", wantRequest: "failed"},
+		{name: "uncertain publication", status: "publishing", publication: "uncertain", wantStatus: "publishing", wantRequest: "joined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pool, orgID, repoID, prID := newSchedulingPostgres(t)
+			ctx := context.Background()
+			schedules := NewCodeReviewScheduleStore(pool)
+			sessionID, assessmentID, foreignID, foreignOrg := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			_, err := pool.Exec(ctx, `INSERT INTO sessions(id,org_id,status) VALUES ($1,$2,'running')`, sessionID, orgID)
+			require.NoError(t, err, "seed the parent session required by the active scheduling reference")
+			_, err = pool.Exec(ctx, `INSERT INTO code_review_revision_assessments
+ (id,org_id,repository_id,pull_request_id,session_id,review_scope,status,publication_state)
+ VALUES ($1,$2,$3,$4,$5,'evidence_only',$6,$7), ($8,$9,$3,$4,$5,'evidence_only',$6,$7)`,
+				assessmentID, orgID, repoID, prID, sessionID, tt.status, tt.publication, foreignID, foreignOrg)
+			require.NoError(t, err, "seed active evidence in this and another tenant")
+			var requestID uuid.UUID
+			err = schedules.WithLockedPR(ctx, orgID, repoID, prID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+				state.ActiveAssessmentID = &assessmentID
+				state.ActiveSessionID = &sessionID
+				state.State = models.CodeReviewScheduleRunning
+				var err error
+				requestID, _, err = RecordCodeReviewRequest(ctx, tx, orgID, repoID, prID, "ui", uuid.NewString(), models.CodeReviewRecheck, "test", 1, nil)
+				if err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `UPDATE code_review_requests SET status='joined',assessment_id=$3 WHERE org_id=$1 AND id=$2`, orgID, requestID, assessmentID)
+				return err
+			})
+			require.NoError(t, err, "attach the active assessment and its joined request")
+			err = schedules.WithLockedPRPublication(ctx, orgID, repoID, prID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+				for _, prefix := range []string{"code_review_pr:", "code_review_status_comment:"} {
+					var acquired bool
+					err := pool.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, prefix+orgID.String()+":"+prID.String()).Scan(&acquired)
+					require.NoError(t, err, "an independent connection can probe the lock")
+					require.False(t, acquired, "the settings mutation must share the scheduler and publication fences")
+				}
+				return RevokeUnsentScheduledEvidence(ctx, tx, orgID, state)
+			})
+			require.NoError(t, err, "revoke only evidence with no external send")
+			var status, foreignStatus, requestStatus string
+			require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, orgID, assessmentID).Scan(&status), "read the active assessment")
+			require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, foreignOrg, foreignID).Scan(&foreignStatus), "read the foreign assessment")
+			require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND id=$2`, orgID, requestID).Scan(&requestStatus), "read the joined request")
+			require.Equal(t, []string{tt.wantStatus, tt.status, tt.wantRequest}, []string{status, foreignStatus, requestStatus}, "resolution must preserve foreign and uncertain publication state")
+			state, err := schedules.Get(ctx, orgID, prID)
+			require.NoError(t, err, "read the settled scheduling state")
+			if tt.wantStatus == "superseded" {
+				require.Nil(t, state.ActiveAssessmentID, "superseded evidence releases its scheduler ownership")
+				require.Equal(t, models.CodeReviewScheduleIdle, state.State, "a superseded assessment with no pending review leaves the schedule idle")
+			} else {
+				require.Equal(t, &assessmentID, state.ActiveAssessmentID, "uncertain publication must retain ownership for recovery")
+			}
 		})
 	}
 }

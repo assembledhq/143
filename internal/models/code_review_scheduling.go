@@ -163,6 +163,9 @@ type CodeReviewPRState struct {
 	WaitReason           CodeReviewWaitReason    `db:"wait_reason" json:"wait_reason"`
 	CreatedAt            time.Time               `db:"created_at" json:"created_at"`
 	UpdatedAt            time.Time               `db:"updated_at" json:"updated_at"`
+
+	SizeLimitOverrideVersion int64 `db:"size_limit_override_version" json:"-"`
+	SizeLimitsOverridden     bool  `db:"size_limits_overridden" json:"size_limits_overridden"`
 }
 
 const JobTypeReconcileCodeReviewSchedule = "reconcile_code_review_schedule"

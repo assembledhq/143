@@ -22,6 +22,43 @@ type codeReviewRecheckJob struct {
 	AssessmentID uuid.UUID `json:"assessment_id"`
 }
 
+// Rechecks inherit the current PR preference, never the baseline review's
+// one-time override. Fresh capture fingerprints that preference before this
+// context is bound to the comparison being assessed.
+func codeReviewRecheckRequestContext(capture codereviewsvc.AssessmentInputCaptureResult) *codereviewsvc.ReviewRequestContext {
+	request := &codereviewsvc.ReviewRequestContext{
+		Body:             capture.Manifest.Request.SubstantiveText,
+		UseReviewHistory: capture.Manifest.Request.UseReviewHistory,
+	}
+	if capture.Manifest.Request.PRSizeLimitOverride {
+		request.PRSizeLimitOverride = true
+		request.OverrideSizeLimits = true
+		request.OverrideSizeLimitsHeadSHA = capture.Snapshot.HeadSHA
+		request.OverrideSizeLimitsBaseSHA = capture.Snapshot.BaseSHA
+		request.OverrideSizeLimitsBaseRef = capture.Snapshot.BaseRef
+	}
+	return request
+}
+
+type codeReviewRecheckStructuredOutcome struct {
+	Synthesis                codeReviewOrchestratorSynthesis            `json:"synthesis"`
+	SourceAssessmentID       uuid.UUID                                  `json:"source_assessment_id"`
+	Dispatch                 models.CodeReviewRecheckDispatch           `json:"execution"`
+	RequirementReassessments []models.CodeReviewRequirementReassessment `json:"requirement_reassessments"`
+	FindingReassessments     []models.CodeReviewFindingReassessment     `json:"finding_reassessments"`
+	SizeLimitOverrideApplied bool                                       `json:"size_limit_override_applied,omitempty"`
+	OverriddenSizeLimits     []models.CodeReviewRiskReason              `json:"overridden_size_limits,omitempty"`
+}
+
+func codeReviewRecheckOutcome(validated codeReviewRecheckValidation, baselineID uuid.UUID, dispatch models.CodeReviewRecheckDispatch, decision models.CodeReviewDecisionEvaluation) (json.RawMessage, error) {
+	return json.Marshal(codeReviewRecheckStructuredOutcome{
+		Synthesis: validated.Synthesis, SourceAssessmentID: baselineID, Dispatch: dispatch,
+		RequirementReassessments: validated.RequirementReassessments, FindingReassessments: validated.FindingReassessments,
+		SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+		OverriddenSizeLimits:     decision.OverriddenSizeLimits,
+	})
+}
+
 type codeReviewAssessmentFallback interface {
 	FallbackAssessmentToFull(context.Context, uuid.UUID, uuid.UUID, string) error
 }
@@ -281,7 +318,7 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 		if fresh.Manifest.InputDigest != a.InputDigest {
 			return refreshUnsentCodeReviewEvidence(ctx, services, a, "inputs changed during evidence assessment")
 		}
-		payload := runCodeReviewPayload{OrgID: a.OrgID, SessionID: a.SessionID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID, PolicyID: a.PolicyID, HeadSHA: a.HeadSHA, OutputKey: a.PublicationKey, FromFork: fresh.Snapshot.FromFork, PullRequestAuthor: fresh.Snapshot.AuthorLogin, RequestContext: requestContext}
+		payload := runCodeReviewPayload{OrgID: a.OrgID, SessionID: a.SessionID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID, PolicyID: a.PolicyID, HeadSHA: a.HeadSHA, OutputKey: a.PublicationKey, FromFork: fresh.Snapshot.FromFork, PullRequestAuthor: fresh.Snapshot.AuthorLogin, RequestContext: codeReviewRecheckRequestContext(fresh)}
 		health, err := loadStoredCodeReviewHealth(ctx, stores, payload, fresh.PullRequest)
 		if err != nil {
 			return err
@@ -310,13 +347,7 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 			EvidenceRecheckURL:    codeReviewEvidenceRecheckURL(services, fresh.Policy.Config(), a.ID, true),
 			ReviewProvenance:      "Code review reused from assessment `" + baseline.ID.String() + "`. Updated evidence was checked in this assessment.",
 		})
-		outcome, err := json.Marshal(struct {
-			Synthesis                codeReviewOrchestratorSynthesis            `json:"synthesis"`
-			SourceAssessmentID       uuid.UUID                                  `json:"source_assessment_id"`
-			Dispatch                 models.CodeReviewRecheckDispatch           `json:"execution"`
-			RequirementReassessments []models.CodeReviewRequirementReassessment `json:"requirement_reassessments"`
-			FindingReassessments     []models.CodeReviewFindingReassessment     `json:"finding_reassessments"`
-		}{validated.Synthesis, baseline.ID, dispatch, validated.RequirementReassessments, validated.FindingReassessments})
+		outcome, err := codeReviewRecheckOutcome(validated, baseline.ID, dispatch, decision)
 		if err != nil {
 			return err
 		}

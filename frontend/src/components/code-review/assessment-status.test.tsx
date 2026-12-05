@@ -1,6 +1,6 @@
 import { it, expect } from "vitest";
 import { http, HttpResponse } from "msw";
-import { renderWithProviders, screen, userEvent } from "@/test/test-utils";
+import { renderWithProviders, screen, userEvent, waitFor } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
 import { AssessmentFromLink, AssessmentStatus, ReviewAssessmentDialog, assessmentForReview } from "./assessment-status";
 import { QueryClient } from "@tanstack/react-query";
@@ -186,6 +186,23 @@ function reviewFixture(): CodeReviewListItem {
     pull_request_title: "Improve date handling", pull_request_author: "alice", created_at: "2026-09-25T10:00:00Z",
   };
 }
+
+it("restores limits from a previous review's details using the current PR setting", async () => {
+  const review = reviewFixture();
+  let overridden = true;
+  server.use(
+    http.get("*/api/v1/pull-requests/pr-1/code-review", () => HttpResponse.json({ data: { head_sha: "new-head", size_limits_overridden: overridden } })),
+    http.delete("*/api/v1/pull-requests/pr-1/code-review/size-limit-override", () => {
+      overridden = false;
+      return HttpResponse.json({ data: { size_limits_overridden: overridden } });
+    }),
+  );
+  renderWithProviders(<ReviewAssessmentDialog review={review} isLoading={false} error={null} onRetryEvidence={() => {}} open onOpenChange={() => {}} schedulingEnabled />);
+  expect(await screen.findByText("Size limit override saved for this PR")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Restore size limits" }));
+  await waitFor(() => expect(screen.queryByText("Size limit override saved for this PR")).not.toBeInTheDocument());
+  expect(overridden).toBe(false);
+});
 
 it.each([
   { name: "another session", session: "session-other", head: "123456789abcdef" },

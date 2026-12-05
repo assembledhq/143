@@ -704,6 +704,11 @@ snapshot/change/wait/start/eligibility/retry timestamps, nullable session/reques
 FKs, private pending-input JSONB, checked state/reason strings, and creation/update
 timestamps. A partial due index covers rows with pending input. State and exact
 column contracts are defined in migration 000289 and `models.CodeReviewPRState`.
+Migration 000399 adds `size_limits_overridden boolean NOT NULL DEFAULT false`
+and `size_limit_override_version bigint NOT NULL DEFAULT 0`. The preference is
+scoped to the same organization and PR and survives retargeting and reopening.
+Its version advances when the setting changes so old review inputs cannot
+regain publication authority after a restore and re-enable cycle.
 
 `code_review_requests` retains org/repository/PR FKs, source kind/identity,
 checked mode, nullable requester FK, immutable input hash, target generation,

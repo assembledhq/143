@@ -9,6 +9,30 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// RevokeUnsentScheduledEvidence fences the active evidence turn after a PR
+// setting changes. The caller holds both scheduling and publication locks.
+func RevokeUnsentScheduledEvidence(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, state *models.CodeReviewPRState) error {
+	if state.ActiveAssessmentID == nil {
+		return nil
+	}
+	var assessmentID uuid.UUID
+	err := tx.QueryRow(ctx, `UPDATE code_review_revision_assessments
+ SET status='superseded',failure_detail='pull request size limit setting changed',
+     completed_at=now(),superseded_at=now()
+ WHERE org_id=$1 AND pull_request_id=$2 AND id=$3 AND review_scope='evidence_only'
+   AND ((status IN ('reserved','running') AND publication_state='not_started')
+     OR (status='publishing' AND publication_state='reserved'))
+   AND publication_receipt IS NULL AND github_review_id IS NULL
+ RETURNING id`, orgID, state.PullRequestID, *state.ActiveAssessmentID).Scan(&assessmentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return settleAssessmentLockedPR(ctx, tx, orgID, assessmentID, state.RepositoryID, state.PullRequestID, state)
+}
+
 // SettleAssessment reconciles the PR scheduler after an assessment reaches a
 // terminal state. It also settles every request joined to that assessment.
 // Repeating the call is safe; a newer pending request keeps its wake and state.

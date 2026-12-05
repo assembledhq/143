@@ -12,6 +12,7 @@ function mockContext({ capability = true, continuation = true, status = "complet
   server.use(
     http.get(`*/api/v1/code-reviews/${sessionID}`, () => HttpResponse.json({ data: target })),
     http.get(`*/api/v1/code-review-assessments/${assessmentID}`, () => HttpResponse.json({ data: { ...target, status } })),
+    http.get("*/api/v1/pull-requests/pr-1/code-review", () => HttpResponse.json({ error: { code: "CODE_REVIEW_NOT_FOUND", message: "Review target not found" } }, { status: 404 })),
     http.get("*/api/v1/code-review-policies", () => HttpResponse.json({ data: { capabilities: { scheduling: capability, conditional_recheck: capability }, config: { continuation_policy: { enabled: continuation } } } })),
   );
 }
@@ -88,6 +89,7 @@ describe.each(modes)("$mode confirmation", ({ mode, title, queued, id, Component
     expect(screen.getByRole("button", { name: title })).toBeDisabled();
   });
   it("rejects malformed deep links", async () => {
+    mockContext();
     open(true, "invalid");
     expect(await screen.findByRole("alert")).toHaveTextContent("link is invalid");
     expect(screen.queryByRole("button", { name: title })).not.toBeInTheDocument();

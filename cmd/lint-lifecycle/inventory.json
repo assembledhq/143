@@ -2083,10 +2083,10 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.withLockedPRInTx",
-      "source_sha256": "77268a1cf32dc59ee51b292706c8c67ad0a8ffce3a2b28ba6e7d535b256ce9a8",
+      "source_sha256": "eec73ae1c084e9e555815ff002eefc0b298532d6dd42bf51a83db06b7ea46b80",
       "operation": "caller-owned PR lock/callback/scheduling-state persistence",
       "owner": "private CodeReviewScheduleStore persistence protocol; caller owns physical transaction",
-      "predicate": "Rejects nil/typed-nil concrete pgx.Tx; validates org/PR/repository ownership even for an existing scheduling row. Callback runs on that exact transaction/state; state and wait-reason enums are validated before final UPDATE.",
+      "predicate": "Rejects nil/typed-nil concrete pgx.Tx; validates org/PR/repository ownership even for an existing scheduling row. Callback runs on that exact transaction/state; state and wait-reason enums are validated before final UPDATE. Persists size_limits_overridden and size_limit_override_version with the same locked PR state; ordinary updates preserve both values.",
       "lock": "Exact retained order on supplied transaction: PR advisory lock, repository/org ownership read, FK-backed INSERT ON CONFLICT, scheduling SELECT FOR UPDATE, callback/shared terminal policy, enum validation, final UPDATE. Protocol itself has no Begin/savepoint, settlement, retry, publisher or pool fallback; callback must retain supplied transaction ownership.",
       "stale_result": "Ownership miss returns pgx.ErrNoRows; raw query/callback/validation/write failures return zero state. Earlier row insertion or callback writes may remain staged, so the caller must roll back its complete unit; returned state is neither commit proof nor execution authority.",
       "migration": "0a explicit persistence protocol shared by WithLockedPR and SettleAssessmentInTx. Scheduling serialization itself is not a newly authorized lifecycle writer and does not select a compatible canonical lock protocol.",
@@ -2096,13 +2096,14 @@
       "authority": "Future ReviewAuthority for any shared projection: exact PR/assessment/generation/input/domain owner plus immutable current allocation, admission/end epochs and attempt/receipt proof. Existing scheduler/domain predicates and transaction ownership do not establish this authority.",
       "fence_outcome": "This 0a persistence composition adds no canonical stale-authority fence. AuthorizationRejected must abort future shared projection; stale own-attempt handling must not project current status/result/phase/ack/owner state or publish. Exact current authority and compatible lock/floor proof remain prerequisites.",
       "evidence": [
-        "internal/db/code_review_scheduling.go:124",
+        "internal/db/code_review_scheduling.go:151",
         "Discovered: boundary-definition",
         "Lock/transaction syntax: FOR UPDATE",
         "Lock/transaction syntax: caller-supplied pgx.Tx",
         "Lock/transaction syntax: pg_advisory_xact_lock",
         "internal/db/code_review_schedule_assessment_persistence_test.go",
-        "internal/db/code_review_schedule_assessment_persistence_postgres_test.go"
+        "internal/db/code_review_schedule_assessment_persistence_postgres_test.go",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -6832,8 +6833,8 @@
       "source_sha256": "54db162c1cae68df3a0ed1ab562e0eb33d5882669e85355b82a01c469112e58b",
       "operation": "Orchestrator.failTimedOutSession: indirect lifecycle caller",
       "owner": "Orchestrator in internal/services/agent",
-      "predicate": "Syntactic boundary/callee candidates: o.failRunWithCategoryForThreadAndActivityPhase -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; o.failRunWithCategoryForThreadAndActivityPhase(cleanupCtx, run, nil, errMsg, FailureCategoryTimeout, explanation, []string{\"Raise Max session duration on the Coding agents settings page if these runs legitimately need more time\", \"Split the task into smaller sub-tasks so each fits inside the limit\", \"Retry the session — transient slowness (LLM latency, git clone) may have pushed the run over the edge\"}, activityExecution) -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; no independent authorization proof inferred.",
-      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: o.failRunWithCategoryForThreadAndActivityPhase -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; o.failRunWithCategoryForThreadAndActivityPhase(cleanupCtx, run, nil, errMsg, FailureCategoryTimeout, explanation, []string{\"Raise Max session duration on the Coding agents settings page if these runs legitimately need more time\", \"Split the task into smaller sub-tasks so each fits inside the limit\", \"Retry the session — transient slowness (LLM latency, git clone) may have pushed the run over the edge\"}, activityExecution) -> internal/services/agen [excerpt; see symbol source]",
+      "predicate": "Syntactic boundary/callee candidates: o.failRunWithCategoryForThreadAndActivityPhase -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; o.failRunWithCategoryForThreadAndActivityPhase(cleanupCtx, run, nil, errMsg, FailureCategoryTimeout, explanation, []string{\"Raise Max session duration on the Coding agents settings page if these runs legitimately need more time\", \"Split the task into smaller sub-tasks so each fits inside the limit\", \"Retry the session \u2014 transient slowness (LLM latency, git clone) may have pushed the run over the edge\"}, activityExecution) -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; no independent authorization proof inferred.",
+      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: o.failRunWithCategoryForThreadAndActivityPhase -> internal/services/agent/orchestrator.go:Orchestrator.failRunWithCategoryForThreadAndActivityPhase; o.failRunWithCategoryForThreadAndActivityPhase(cleanupCtx, run, nil, errMsg, FailureCategoryTimeout, explanation, []string{\"Raise Max session duration on the Coding agents settings page if these runs legitimately need more time\", \"Split the task into smaller sub-tasks so each fits inside the limit\", \"Retry the session \u2014 transient slowness (LLM latency, git clone) may have pushed the run over the edge\"}, activityExecution) -> internal/services/agen [excerpt; see symbol source]",
       "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
@@ -8315,21 +8316,22 @@
     },
     {
       "id": "internal/services/codereview/scheduling.go:Service.refreshSchedule",
-      "source_sha256": "c8e17c338ffb8a49812690b35cabb1d660487705ea830c2b3538aab41b1b082a",
+      "source_sha256": "693c368a5cdc9db0f2fa90a68041673d9111447a3fab7ff3dcf1c003941ec535",
       "operation": "Service.refreshSchedule: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "AST-observed SQL predicates: WHERE org_id=$1 AND id=$2 | WHERE org_id=$1 AND id=$2 AND status='pending' | WHERE org_id=$1 AND id=$2 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND session_id=$3 FOR UPDATE | WHERE org_id=$1 AND pull_request_id=$2 AND status='pending' | WHERE org_id=$1 AND session_id=$2)",
-      "lock": "Observed transaction/lock syntax: FOR UPDATE; s.scheduling.store.WithLockedPR. This does not establish caller ownership or lock order.",
+      "lock": "PR size grant uses publication lock before the existing PR scheduling lock; other scheduling updates retain WithLockedPR. Source validation, immutable request replay and durable grant/version update share the transaction.",
       "stale_result": "Observed guard/error branches: !force && snapshot.State == \"open\" && (state.PendingInput == nil || joinIntake) && latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) && (latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) && latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged; !input.ExplicitRequest && !changed && latestErr == nil && latest.StatusCode != nil && *latest.StatusCode == models.CodeReviewStatusCodeLoopDetected && latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA ==  [excerpt; see symbol source]. These are syntax observations, not a proven stale-result contract.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/services/codereview/scheduling.go:251",
+        "internal/services/codereview/scheduling.go:367",
         "Discovered: indirect-caller",
         "Boundary/call candidate: s.cancelForcedEvidenceAssessment -> internal/services/codereview/recheck_admission.go:Service.cancelForcedEvidenceAssessment",
         "Boundary/call candidate: s.cancelStaleScheduledThreads -> internal/services/codereview/scheduling.go:Service.cancelStaleScheduledThreads",
         "Lock/transaction syntax: FOR UPDATE",
-        "Lock/transaction syntax: s.scheduling.store.WithLockedPR"
+        "Lock/transaction syntax: s.scheduling.store.WithLockedPR",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -8441,7 +8443,7 @@
     },
     {
       "id": "internal/services/codereview/service.go:Service.RetryReview",
-      "source_sha256": "6adf986634fa7ea0680f79824c5394c09d107e37e8d44b9592513976b2ba4641",
+      "source_sha256": "2ffdf8071793f4b94c53826db3271548c1ed6e4b4a47d4cfc11f826d3c0bb3da",
       "operation": "Service.RetryReview: indirect lifecycle caller",
       "owner": "Service in internal/services/codereview",
       "predicate": "Syntactic boundary/callee candidates: s.retryReview -> internal/services/codereview/service.go:Service.retryReview; s.retryReview(ctx, input, nil) -> internal/services/codereview/service.go:Service.retryReview; no independent authorization proof inferred.",
@@ -8450,9 +8452,10 @@
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/services/codereview/service.go:298",
+        "internal/services/codereview/service.go:311",
         "Discovered: indirect-caller",
-        "Boundary/call candidate: s.retryReview -> internal/services/codereview/service.go:Service.retryReview"
+        "Boundary/call candidate: s.retryReview -> internal/services/codereview/service.go:Service.retryReview",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -10947,7 +10950,7 @@
     },
     {
       "id": "internal/worker/code_review_assessment.go:resumeStagedFullAssessment",
-      "source_sha256": "58c15585835aa4398930f8f2d408eae2307e0a1e33dcf1b5e315a92aa8ce67c2",
+      "source_sha256": "e6277fe2c9f6e0c29700990ec94535db8a6b389d1fc4e8929b560bb1daa4168a",
       "operation": "resumeStagedFullAssessment: indirect lifecycle caller",
       "owner": "resumeStagedFullAssessment in internal/worker",
       "predicate": "AST-observed guard expressions: assessment.Status == models.CodeReviewAssessmentSuperseded && assessment.FailureDetail != nil | metadata.Status == models.CodeReviewSessionStatusRunning || metadata.Status == models.CodeReviewSessionStatusQueued",
@@ -10956,10 +10959,11 @@
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/worker/code_review_assessment.go:595",
+        "internal/worker/code_review_assessment.go:622",
         "Discovered: indirect-caller",
         "Boundary/call candidate: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment",
-        "Boundary/call candidate: stopUnsentStagedReviewIfParentCancelled -> internal/worker/code_review_publication_recovery.go:stopUnsentStagedReviewIfParentCancelled"
+        "Boundary/call candidate: stopUnsentStagedReviewIfParentCancelled -> internal/worker/code_review_publication_recovery.go:stopUnsentStagedReviewIfParentCancelled",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -11014,7 +11018,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure",
-      "source_sha256": "53c9a6f3b0f848c18a7921e8e8ccdfcc170bddb3fe6905c3ef45c94870528462",
+      "source_sha256": "ceb662a0009ec25c0d4f6366d19e53c774bc8576f9dfd8be106a092cb43c06d7",
       "operation": "completeCodeReviewAfterStableDeterministicFailure: indirect lifecycle caller",
       "owner": "completeCodeReviewAfterStableDeterministicFailure in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment; completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body) -> internal/worker/code_review_assessment.go:completeFullAssessment; reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; reconcileCodeReviewSessionSuccess(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; no independent authorization proof inferred.",
@@ -11023,10 +11027,11 @@
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/worker/code_review_handler.go:3767",
+        "internal/worker/code_review_handler.go:3938",
         "Discovered: indirect-caller",
         "Boundary/call candidate: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment",
-        "Boundary/call candidate: reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess"
+        "Boundary/call candidate: reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -11125,7 +11130,7 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "4486ec60dd8458f03f6739efefef8777750a827f5666282715ca558fcc7b7a2e",
+      "source_sha256": "46177235dd438384e0f7c74f477d5d2eaccc01f3f96aebb0a791a43bdcc87754",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
@@ -11154,7 +11159,8 @@
         "Boundary/call candidate: internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity",
         "Boundary/call candidate: internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead",
         "Boundary/call candidate: internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment",
-        "Boundary/call candidate: internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent"
+        "Boundary/call candidate: internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent",
+        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
       ]
     },
     {
@@ -12939,7 +12945,7 @@
       "source_sha256": "a7f42c261ef6c376b1c30409d3ba19e7f3b56f7dad5dc39351e841ab173bb2a2",
       "operation": "historical schema/data migration SQL (or conservative commented SQL candidate)",
       "owner": "historical migration, not runtime lifecycle owner",
-      "predicate": "WHERE agent_type IN ('amp', 'pi') -- GROUP BY agent_type; -- -- 2. Pick ONE of: -- a) Archive + delete (recommended when Amp/Pi are being sunset): -- DELETE FROM sessions WHERE agent_type IN ('amp', 'pi'); -- Note: cascades to session_logs / session_messages / session_threads -- via ON DELETE CASCADE; operators who want an audit trail should -- export the rows to cold storage first. -- b) Reassign to a still-supported agent (for in-flight sessions only): -- UPDATE sessions SET agent_type = 'claude_code' -- WHERE agent_type IN ('amp', 'pi') AND status IN ('running','idle','pending'); -- Historical/completed rows should not be rewritten — prefer (a). -- -- 3. Re-run this migration. The ADD CONSTRAINT ... NOT VALID step always -- succeeds; the VALIDATE step is what enforces the invariant. -- Pre-flight: surface a clear, actionable error up-front if Amp/Pi rows -- still exist, instead of letting VALIDATE CONSTRAINT fail with the generic -- \"check constraint violated\" message the operator would otherwise get. DO $$ DECLARE leftover_count bigint; BEGIN SELECT count(*) INTO leftover_count FROM sessions WHERE agent_type IN ('amp', 'pi'); IF leftover_count > 0 THEN RAISE EXCEPTION 'cannot roll back migration 000078: % session row(s) still reference agent_type IN (''amp'', ''pi''). Resolve [excerpt; see symbol source]",
+      "predicate": "WHERE agent_type IN ('amp', 'pi') -- GROUP BY agent_type; -- -- 2. Pick ONE of: -- a) Archive + delete (recommended when Amp/Pi are being sunset): -- DELETE FROM sessions WHERE agent_type IN ('amp', 'pi'); -- Note: cascades to session_logs / session_messages / session_threads -- via ON DELETE CASCADE; operators who want an audit trail should -- export the rows to cold storage first. -- b) Reassign to a still-supported agent (for in-flight sessions only): -- UPDATE sessions SET agent_type = 'claude_code' -- WHERE agent_type IN ('amp', 'pi') AND status IN ('running','idle','pending'); -- Historical/completed rows should not be rewritten \u2014 prefer (a). -- -- 3. Re-run this migration. The ADD CONSTRAINT ... NOT VALID step always -- succeeds; the VALIDATE step is what enforces the invariant. -- Pre-flight: surface a clear, actionable error up-front if Amp/Pi rows -- still exist, instead of letting VALIDATE CONSTRAINT fail with the generic -- \"check constraint violated\" message the operator would otherwise get. DO $$ DECLARE leftover_count bigint; BEGIN SELECT count(*) INTO leftover_count FROM sessions WHERE agent_type IN ('amp', 'pi'); IF leftover_count > 0 THEN RAISE EXCEPTION 'cannot roll back migration 000078: % session row(s) still reference agent_type IN (''amp'', ''pi''). Resolve [excerpt; see symbol source]",
       "lock": "Migration runner transaction semantics; this inventory does not execute SQL or authorize runtime mutation.",
       "stale_result": "Not runtime attempt settlement. Historical data rewrite/comment examples are kept as exact entries.",
       "classification": "non-lifecycle-candidate",
@@ -13195,6 +13201,111 @@
         "internal/services/agent/sandbox_gc.go:174",
         "Discovered: indirect-caller",
         "Boundary/call candidate: finalizer.FinalizeAbandonedTerminalSessionContainer -> internal/db/terminal_session_container.go:SessionStore.FinalizeAbandonedTerminalSessionContainer"
+      ]
+    },
+    {
+      "id": "internal/db/code_review_schedule_assessment.go:RevokeUnsentScheduledEvidence",
+      "source_sha256": "40d69c211f9a6fb05a8f36be6e41cba792a0eded9ffcca9cec563c6c7df2bbf4",
+      "operation": "revoke and settle unsent evidence assessment after PR size setting changes",
+      "owner": "RevokeUnsentScheduledEvidence in internal/db/code_review_schedule_assessment.go",
+      "predicate": "Tenant/PR/active assessment identity and evidence_only scope; only reserved/running not_started or publishing reserved, with no publication receipt or GitHub review ID.",
+      "lock": "Caller-supplied pgx.Tx under PR publication lock followed by PR scheduling lock; conditional UPDATE and settleAssessmentLockedPR share that transaction.",
+      "stale_result": "No matching unsent assessment is a no-op; uncertain/confirmed receipts remain available for reconciliation. SQL and settlement errors roll back the caller transaction.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve this domain-specific review fence when composing future canonical lifecycle authority; no shared runtime epoch or allocation authority is introduced.",
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "Future ReviewAuthority must prove exact tenant/PR/session/assessment, immutable attempt allocation and current admission/end epochs; existing review generation and receipt checks are domain fences only.",
+      "fence_outcome": "Reject invalid authority before shared projection. Preserve exact already-sent receipt reconciliation; stale attempts must not initiate a new provider publication.",
+      "prerequisite_0a": "Compose compatible canonical review authority and locks before runtime projection; keep existing rollback and receipt contracts.",
+      "evidence": [
+        "internal/db/code_review_schedule_assessment.go:14",
+        "Discovered: boundary-caller, indirect-caller",
+        "internal/services/codereview/scheduling_postgres_test.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
+      ]
+    },
+    {
+      "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.WithLockedPRPublication",
+      "source_sha256": "a71df68ef4aa3d44e2bd561768df6ef3c01b15f8257e078571205f8596fe568e",
+      "operation": "serialize PR setting mutation with GitHub publication and scheduler persistence",
+      "owner": "CodeReviewScheduleStore.WithLockedPRPublication in internal/db/code_review_scheduling.go",
+      "predicate": "Delegates org/PR/repository validation and state enum validation to withLockedPRInTx; callback does not establish independent runtime authority.",
+      "lock": "RunWithGitHubPublicationLock owns the transaction, then withLockedPRInTx takes the scheduler advisory and row locks. Post-commit schedule notification follows successful persistence.",
+      "stale_result": "Callback/lock/persistence failure aborts the complete transaction and suppresses notification; no successful state projection is inferred from a failed callback.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve this domain-specific review fence when composing future canonical lifecycle authority; no shared runtime epoch or allocation authority is introduced.",
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "Future ReviewAuthority must prove exact tenant/PR/session/assessment, immutable attempt allocation and current admission/end epochs; existing review generation and receipt checks are domain fences only.",
+      "fence_outcome": "Reject invalid authority before shared projection. Preserve exact already-sent receipt reconciliation; stale attempts must not initiate a new provider publication.",
+      "prerequisite_0a": "Compose compatible canonical review authority and locks before runtime projection; keep existing rollback and receipt contracts.",
+      "evidence": [
+        "internal/db/code_review_scheduling.go:120",
+        "Discovered: boundary-caller, indirect-caller",
+        "internal/services/codereview/scheduling_postgres_test.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
+      ]
+    },
+    {
+      "id": "internal/services/codereview/scheduling.go:Service.RestoreSizeLimits",
+      "source_sha256": "29f475aa6edbcda9d3f1384ecc6f2cfc965b1b00923b510bdd9e8efde1cbbe0f",
+      "operation": "restore PR size limits and revoke incompatible pending publication authority",
+      "owner": "Service.RestoreSizeLimits in internal/services/codereview/scheduling.go",
+      "predicate": "Authenticated member/admin route and tenant PR lookup; locked false preference is idempotent. A true preference is cleared and override version and scheduling generation advance atomically.",
+      "lock": "Publication lock before scheduling lock in one transaction; completed joins settle, unsent evidence/full reviews revoke, and existing pending intent gets the new generation and wake.",
+      "stale_result": "Uncertain/confirmed publication receipts survive for reconciliation. No pending intent is invented or discarded. Post-commit thread cancellation errors are logged; durable revocation remains authoritative.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve this domain-specific review fence when composing future canonical lifecycle authority; no shared runtime epoch or allocation authority is introduced.",
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "Future ReviewAuthority must prove exact tenant/PR/session/assessment, immutable attempt allocation and current admission/end epochs; existing review generation and receipt checks are domain fences only.",
+      "fence_outcome": "Reject invalid authority before shared projection. Preserve exact already-sent receipt reconciliation; stale attempts must not initiate a new provider publication.",
+      "prerequisite_0a": "Compose compatible canonical review authority and locks before runtime projection; keep existing rollback and receipt contracts.",
+      "evidence": [
+        "internal/services/codereview/scheduling.go:1226",
+        "Discovered: indirect-caller",
+        "internal/services/codereview/scheduling_postgres_test.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
+      "source_sha256": "a4a7f098d98de3bdabf0e084e44e104c71bc254c14258f02460aa1b0acd0e338",
+      "operation": "publish assessed or uncaptured full review with PR override freshness fences",
+      "owner": "submitFullReviewWithAssessment in internal/worker/code_review_assessment.go",
+      "predicate": "Assessed publication requires current assessment generation/digest and job lease plus fresh captured request/policy inputs. Uncaptured PR override publication requires active matching metadata, live saved grant and current allowed policy under publication lock.",
+      "lock": "GitHub publication lock encloses freshness validation and provider send; changed uncaptured grant/policy hands off replacement only after releasing that lock.",
+      "stale_result": "Revoked unsent work cannot submit; uncertain assessed work reconciles receipts. Existing uncaptured receipts return without re-sending. Failed replacement handoff retries rather than acknowledging active metadata.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve this domain-specific review fence when composing future canonical lifecycle authority; no shared runtime epoch or allocation authority is introduced.",
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "Future ReviewAuthority must prove exact tenant/PR/session/assessment, immutable attempt allocation and current admission/end epochs; existing review generation and receipt checks are domain fences only.",
+      "fence_outcome": "Reject invalid authority before shared projection. Preserve exact already-sent receipt reconciliation; stale attempts must not initiate a new provider publication.",
+      "prerequisite_0a": "Compose compatible canonical review authority and locks before runtime projection; keep existing rollback and receipt contracts.",
+      "evidence": [
+        "internal/worker/code_review_assessment.go:223",
+        "Discovered: indirect-caller",
+        "internal/services/codereview/scheduling_postgres_test.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
+      ]
+    },
+    {
+      "id": "internal/worker/code_review_pr_override_publication.go:replaceUncapturedPROverrideReview",
+      "source_sha256": "2e405b5678041b325778d189bac6306e4f4b143137624a76ed21b128f0897cd3",
+      "operation": "durably replace uncaptured review after live PR override permission changes",
+      "owner": "replaceUncapturedPROverrideReview in internal/worker/code_review_pr_override_publication.go",
+      "predicate": "Exact org/PR/session job and metadata passed to existing supersedeCodeReviewForCapturedIdentity; provider snapshot and current policy are resolved by replacement admission.",
+      "lock": "Called after publication lock release; existing durable captured-identity handoff owns replacement scheduling and subsequent old-attempt retirement.",
+      "stale_result": "Load/handoff failures return bounded retry; successful durable handoff retires old review and returns publication superseded. No provider send is authorized by this helper.",
+      "classification": "unfenced-needs-conversion",
+      "migration": "Preserve this domain-specific review fence when composing future canonical lifecycle authority; no shared runtime epoch or allocation authority is introduced.",
+      "canonical_target": "ProjectTurnInTx",
+      "authority": "Future ReviewAuthority must prove exact tenant/PR/session/assessment, immutable attempt allocation and current admission/end epochs; existing review generation and receipt checks are domain fences only.",
+      "fence_outcome": "Reject invalid authority before shared projection. Preserve exact already-sent receipt reconciliation; stale attempts must not initiate a new provider publication.",
+      "prerequisite_0a": "Compose compatible canonical review authority and locks before runtime projection; keep existing rollback and receipt contracts.",
+      "evidence": [
+        "internal/worker/code_review_pr_override_publication.go:63",
+        "Discovered: indirect-caller",
+        "internal/services/codereview/scheduling_postgres_test.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
       ]
     }
   ]

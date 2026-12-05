@@ -422,10 +422,11 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 	})
 	codeReviewSvc.SetReviewStatusCommentJobs(jobStore)
 	codeReviewSvc.SetGitHubTriggerStore(codeReviewStore)
+	codeReviewScheduleStore := db.NewCodeReviewScheduleStore(pool)
 	if prService != nil {
 		codeReviewSvc.SetRetryDependencies(pullRequestStore, prService)
 		codeReviewSvc.SetRetryCandidateStore(codeReviewStore)
-		codeReviewSvc.SetScheduling(db.NewCodeReviewScheduleStore(pool), prService)
+		codeReviewSvc.SetScheduling(codeReviewScheduleStore, prService)
 		codeReviewSvc.SetSandboxAdmission()
 		codeReviewSvc.SetCodexCredentialBudget(cfg.CodeReviewCodexReviewsPerCredential)
 		codeReviewSvc.SetSchedulingStreams(codeReviewStreams)
@@ -1107,6 +1108,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 			codereviewsvc.WithGitHubSubmitterHTTPClient(githubtelemetry.NewControlledHTTPClient(15*time.Second, logger, githubRateLimitController, "code_review")),
 		)
 		inputCapture := codereviewsvc.NewAssessmentInputCaptureService(codeReviewStore, pullRequestStore, repoStore, orgStore, prService, visualEvidence, codeReviewSubmitter)
+		inputCapture.SetPRSizeLimitOverrideReader(codeReviewScheduleStore)
 		inputCapture.SetExternalContextResolver(agent.CodeReviewExternalContextResolver{Credentials: credentialStore, Orgs: orgStore, GitHubTools: true, SessionTools: cfg.BaseURL != "" && cfg.SessionSecret != ""})
 		if checker, ok := automationActionTokens.(interface {
 			IsActiveTeamMember(context.Context, int64, string, string, string) (bool, error)
@@ -1738,6 +1740,7 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 				r.Post("/api/v1/code-reviews/{id}/retry", codeReviewHandler.Retry)
 				r.Post("/api/v1/pull-requests/{id}/code-review/requests", codeReviewHandler.RequestReviewNow)
 				r.Patch("/api/v1/pull-requests/{id}/code-review", codeReviewHandler.PauseSchedule)
+				r.Delete("/api/v1/pull-requests/{id}/code-review/size-limit-override", codeReviewHandler.RestoreSizeLimits)
 				r.Post("/api/v1/code-reviews/{id}/disputes", codeReviewHandler.CreateDispute)
 				r.Get("/api/v1/code-reviews/{id}/disputes", codeReviewHandler.ListSessionDisputes)
 				r.Post("/api/v1/code-review-disputes/{id}/escalate", codeReviewHandler.EscalateDispute)

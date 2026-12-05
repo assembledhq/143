@@ -130,6 +130,7 @@ type ReviewRequestContext struct {
 	Body                      string     `json:"body"`
 	URL                       string     `json:"url,omitempty"`
 	UseReviewHistory          bool       `json:"use_review_history,omitempty"`
+	PRSizeLimitOverride       bool       `json:"pr_size_limit_override,omitempty"`
 	OverrideSizeLimits        bool       `json:"override_size_limits,omitempty"`
 	OverrideReviewSessionID   *uuid.UUID `json:"override_review_session_id,omitempty"`
 	OverrideSizeLimitsHeadSHA string     `json:"override_size_limits_head_sha,omitempty"`
@@ -160,6 +161,7 @@ type ReviewChangedInput struct {
 	PullRequestTitle       string                         `json:"pull_request_title"`
 	PullRequestAuthor      string                         `json:"pull_request_author,omitempty"`
 	BaseSHA                string                         `json:"base_sha"`
+	BaseRef                string                         `json:"base_ref,omitempty"`
 	HeadSHA                string                         `json:"head_sha"`
 	FromFork               bool                           `json:"from_fork"`
 	ChangeKey              string                         `json:"change_key"`
@@ -310,13 +312,13 @@ func (s *Service) RetryReview(ctx context.Context, input RetryReviewInput) (Retr
 	if s.SchedulingEnabled() {
 		return s.retryScheduledReview(ctx, input)
 	}
-	return s.retryReview(ctx, input, nil)
+	return s.retryReview(ctx, input, nil, false)
 }
 
 // Scheduled retries already hold a live provider snapshot under the PR lock.
 // Reuse that authority instead of invoking the pool-backed mirror synchronizer
 // from inside the admission transaction. Legacy callers retain their refresh.
-func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, currentSnapshot *ghservice.CodeReviewPullRequestSnapshot) (RetryReviewResult, error) {
+func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, currentSnapshot *ghservice.CodeReviewPullRequestSnapshot, prOverride bool) (RetryReviewResult, error) {
 	if input.OrgID == uuid.Nil || input.SessionID == uuid.Nil {
 		return RetryReviewResult{}, fmt.Errorf("org_id and session_id are required")
 	}
@@ -404,6 +406,15 @@ func (s *Service) retryReview(ctx context.Context, input RetryReviewInput, curre
 		RequestedTeam:     codeReviewRevisionContextString(priorSession.RevisionContext, "requested_team_slug"),
 		RequestContext:    codeReviewRevisionRequestContext(priorSession.RevisionContext),
 	}
+	if prOverride {
+		policy, err := s.policies.ResolvePolicy(ctx, input.OrgID)
+		if err != nil {
+			return RetryReviewResult{}, err
+		}
+		prOverride = policy.Config.RiskPolicy.AllowSizeLimitOverride
+	}
+	requested.RequestContext = resolvePRSizeLimitOverride(requested.RequestContext, prOverride,
+		ghservice.CodeReviewPullRequestSnapshot{HeadSHA: currentHead, BaseSHA: currentBase, BaseRef: currentBaseRef})
 	submitted := failed
 	if submitted.GitHubReviewID == nil {
 		submitted, err = s.metadata.GetLatestSubmittedByPullRequest(ctx, input.OrgID, failed.PullRequestID)
@@ -951,6 +962,7 @@ func (s *Service) HandleReviewChanged(ctx context.Context, input ReviewChangedIn
 		PullRequestTitle:  input.PullRequestTitle,
 		PullRequestAuthor: input.PullRequestAuthor,
 		BaseSHA:           input.BaseSHA,
+		BaseRef:           input.BaseRef,
 		HeadSHA:           input.HeadSHA,
 		FromFork:          input.FromFork,
 		RequestedLogin:    input.RequestedReviewerLogin,
@@ -1471,6 +1483,24 @@ func HasGitHubTeamMention(body string) bool {
 	return len(githubTeamMentions(body)) > 0
 }
 
+// resolvePRSizeLimitOverride binds the stored PR setting to one attempt.
+// A historical effective PR override cannot become a legacy one-time override.
+func resolvePRSizeLimitOverride(input *ReviewRequestContext, allowed bool, snapshot ghservice.CodeReviewPullRequestSnapshot) *ReviewRequestContext {
+	if !allowed && (input == nil || !input.PRSizeLimitOverride) {
+		return input
+	}
+	var request ReviewRequestContext
+	if input != nil {
+		request = *input
+	}
+	request.PRSizeLimitOverride = allowed
+	request.OverrideSizeLimits = allowed
+	request.OverrideSizeLimitsHeadSHA = ""
+	request.OverrideSizeLimitsBaseSHA = ""
+	request.OverrideSizeLimitsBaseRef = ""
+	return normalizeReviewRequestContext(bindSizeLimitOverrideToComparison(&request, snapshot))
+}
+
 // bindSizeLimitOverrideToComparison records the original comparison once.
 // Previously bound requests, including head-only legacy requests, keep their scope.
 func bindSizeLimitOverrideToComparison(input *ReviewRequestContext, snapshot ghservice.CodeReviewPullRequestSnapshot) *ReviewRequestContext {
@@ -1500,6 +1530,7 @@ func reviewRequestContextForComparison(input *ReviewRequestContext, headSHA, bas
 	if context.Body == "" && !context.UseReviewHistory {
 		return nil
 	}
+	context.PRSizeLimitOverride = false
 	context.OverrideSizeLimits = false
 	context.OverrideSizeLimitsHeadSHA = ""
 	context.OverrideSizeLimitsBaseSHA = ""
@@ -1517,13 +1548,14 @@ func normalizeReviewRequestContext(input *ReviewRequestContext) *ReviewRequestCo
 		Body:                      strings.TrimSpace(input.Body),
 		URL:                       strings.TrimSpace(input.URL),
 		UseReviewHistory:          input.UseReviewHistory,
+		PRSizeLimitOverride:       input.PRSizeLimitOverride,
 		OverrideSizeLimits:        input.OverrideSizeLimits,
 		OverrideReviewSessionID:   input.OverrideReviewSessionID,
 		OverrideSizeLimitsHeadSHA: strings.TrimSpace(input.OverrideSizeLimitsHeadSHA),
 		OverrideSizeLimitsBaseSHA: strings.TrimSpace(input.OverrideSizeLimitsBaseSHA),
 		OverrideSizeLimitsBaseRef: strings.TrimSpace(input.OverrideSizeLimitsBaseRef),
 	}
-	if normalized.Body == "" && !normalized.OverrideSizeLimits && !normalized.UseReviewHistory {
+	if normalized.Body == "" && !normalized.OverrideSizeLimits && !normalized.PRSizeLimitOverride && !normalized.UseReviewHistory {
 		return nil
 	}
 	runes := []rune(normalized.Body)

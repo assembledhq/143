@@ -180,6 +180,10 @@ func assessmentRequestContext(req ScheduleRequestInput) *ReviewRequestContext {
 		request := normalizeReviewRequestContext(req.RequestContext)
 		if request != nil {
 			request.UseReviewHistory = request.UseReviewHistory || useReviewHistory
+			if req.OverridePRSizeLimits {
+				request.PRSizeLimitOverride = true
+				request.OverrideReviewSessionID = req.OverrideReviewSessionID
+			}
 			if overrideSizeLimits {
 				request.OverrideSizeLimits = true
 				request.OverrideReviewSessionID = req.OverrideReviewSessionID
@@ -187,11 +191,11 @@ func assessmentRequestContext(req ScheduleRequestInput) *ReviewRequestContext {
 			return request
 		}
 	}
-	if strings.TrimSpace(req.Reason) == "" && !overrideSizeLimits && !useReviewHistory {
+	if strings.TrimSpace(req.Reason) == "" && !overrideSizeLimits && !req.OverridePRSizeLimits && !useReviewHistory {
 		return nil
 	}
-	request := &ReviewRequestContext{Source: "ui", Body: strings.TrimSpace(req.Reason), OverrideSizeLimits: overrideSizeLimits, UseReviewHistory: useReviewHistory}
-	if overrideSizeLimits {
+	request := &ReviewRequestContext{Source: "ui", Body: strings.TrimSpace(req.Reason), OverrideSizeLimits: overrideSizeLimits, PRSizeLimitOverride: req.OverridePRSizeLimits, UseReviewHistory: useReviewHistory}
+	if overrideSizeLimits || req.OverridePRSizeLimits {
 		request.OverrideReviewSessionID = req.OverrideReviewSessionID
 	}
 	return request
