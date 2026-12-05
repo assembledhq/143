@@ -7912,7 +7912,13 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 // been cancelled, but it is not reported as a cancel.
 func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, onCancel func(), log zerolog.Logger) func() bool {
 	return func() bool {
-		if sessionStop() != StopReasonNone {
+		if reason := sessionStop(); reason != StopReasonNone {
+			// A user cancel already reached the registry during its grace
+			// period. Settle it as terminal like a cancel found below, so the
+			// worker does not treat the stopped turn as a success.
+			if reason == StopReasonUserCancel {
+				onCancel()
+			}
 			return true
 		}
 		if o.honorPendingCancelRequest(ctx, orgID, sessionID, log) {

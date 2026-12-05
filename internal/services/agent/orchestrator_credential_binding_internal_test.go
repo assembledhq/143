@@ -344,7 +344,8 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 		wantCancel     bool
 	}{
 		{name: "running turn without a cancel", thread: models.SessionThread{Status: models.ThreadStatusRunning}},
-		{name: "session stop", sessionStop: StopReasonUserCancel, want: true},
+		{name: "user cancel already in the registry settles as a cancel", sessionStop: StopReasonUserCancel, want: true, wantCancel: true},
+		{name: "policy stop skips the fallback without a cancel", sessionStop: StopReasonNoProgress, want: true},
 		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
 		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
 		{name: "tab cancel stored but not yet observed", thread: models.SessionThread{Status: models.ThreadStatusRunning, CancelRequestedAt: &requested}, want: true, wantCancel: true},
