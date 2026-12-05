@@ -337,6 +337,9 @@ type scriptedInteractiveHandle struct {
 	// waitErr is returned by Wait once the command ends, like a provider that
 	// cannot confirm the exec stopped.
 	waitErr error
+	// stillRunningUntilKilled makes Wait report the exec still running until
+	// Kill is called, like output that closed before the process exited.
+	stillRunningUntilKilled bool
 	// killErr is returned by Kill after it closes the streams, like a
 	// force-stop whose signal failed but whose connection still closed.
 	killErr error
@@ -430,6 +433,9 @@ func (h *scriptedInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	defer h.mu.Unlock()
 	if h.waitErr != nil {
 		return -1, h.waitErr
+	}
+	if h.stillRunningUntilKilled && !h.killed {
+		return -1, agent.ErrInteractiveExecStillRunning
 	}
 	return h.exitCode, nil
 }
@@ -572,6 +578,55 @@ func TestRunInteractiveCommand_UnconfirmedAbortDestroysSandbox(t *testing.T) {
 			}
 			require.Equal(t, wantCalls, provider.GetDestroyCalls(), "only an unconfirmed stop should destroy the sandbox")
 			require.Equal(t, tt.wantDestroyed, res.SandboxDestroyed, "the result should report the destroy")
+		})
+	}
+}
+
+func TestRunInteractiveCommand_ForceStopsBeforeRetiringStillRunningExec(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		killStops     bool
+		wantDestroyed bool
+	}{
+		{name: "force-stop that ends the exec keeps the sandbox", killStops: true},
+		{name: "exec still running after force-stop retires the sandbox", killStops: false, wantDestroyed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The output closes right after the abort, while the interrupt grace
+			// period is still running and Docker still reports the exec.
+			exitCode := 0
+			handle := newScriptedInteractiveHandle([]string{"stuck"}, nil, false, &exitCode)
+			if tt.killStops {
+				handle.stillRunningUntilKilled = true
+			} else {
+				handle.waitErr = fmt.Errorf("%w: deadline exceeded", agent.ErrInteractiveExecStillRunning)
+			}
+			provider := testutil.NewMockSandboxProvider()
+			provider.StartInteractiveCommandFn = func(context.Context, *agent.Sandbox, agent.InteractiveCommandSpec) (agent.InteractiveCommandHandle, error) {
+				return handle, nil
+			}
+			abort := make(chan struct{})
+			var abortOnce sync.Once
+			res, _ := runInteractiveCommand(agent.WithSandboxProvider(context.Background(), provider), &agent.Sandbox{ID: "t", WorkDir: "/w", HomeDir: "/h"}, InteractiveRunSpec{
+				Cmd:        "agent",
+				Profile:    agent.AgentRuntimeProfile{Cancellation: agent.DefaultCancellationSpec, PreferSplitOutput: true},
+				OnStdout:   func([]byte) { abortOnce.Do(func() { close(abort) }) },
+				Abort:      abort,
+				AbortGrace: 50 * time.Millisecond,
+			})
+			_, killed := handle.stopCalls()
+			require.True(t, killed, "the abort should escalate to a force-stop before any sandbox retirement")
+			wantCalls := 0
+			if tt.wantDestroyed {
+				wantCalls = 1
+			}
+			require.Equal(t, wantCalls, provider.GetDestroyCalls(), "the sandbox should be retired only if the exec survives the force-stop")
+			require.Equal(t, tt.wantDestroyed, res.SandboxDestroyed, "the result should report the retirement")
 		})
 	}
 }

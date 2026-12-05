@@ -246,6 +246,17 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 	}
 
 	exitCode, waitErr := handle.Wait(ctx)
+	if errors.Is(waitErr, agent.ErrInteractiveExecStillRunning) && ctx.Err() == nil && spec.Abort != nil {
+		// The output closed but the exec still runs. Once the output handlers
+		// have seen every line, any abort they requested is visible; let it
+		// escalate to a force-stop with the handle still open (rather than end
+		// in its interrupt grace period), then check the exit again.
+		wg.Wait()
+		if abortRequested(spec.Abort) {
+			abortWg.Wait()
+			exitCode, waitErr = handle.Wait(ctx)
+		}
+	}
 	close(exited)
 	if waitErr != nil {
 		closeHandleFunc()
@@ -279,6 +290,15 @@ func runInteractiveCommand(ctx context.Context, sandbox *agent.Sandbox, spec Int
 		return result, fmt.Errorf("read agent stderr: %w", stderrScanErr)
 	}
 	return result, nil
+}
+
+func abortRequested(abort <-chan struct{}) bool {
+	select {
+	case <-abort:
+		return true
+	default:
+		return false
+	}
 }
 
 // abortInteractiveCommand delivers the graceful interrupt, then force-stops

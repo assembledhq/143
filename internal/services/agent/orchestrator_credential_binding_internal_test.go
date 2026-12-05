@@ -297,6 +297,7 @@ func TestCredentialFallbackSkipsStoppingTurn(t *testing.T) {
 
 			require.NoError(t, err, "the retry decision should not add an error")
 			require.Equal(t, tt.wantRetried, retried, "a stopping turn must not be replayed on a fallback credential")
+			require.Positive(t, checks, "the stop check should run even when the execution context is already cancelled, so it can settle a user cancel")
 			require.Equal(t, tt.wantExecutes, executes, "the fallback should execute only when the turn is not stopping")
 			require.Equal(t, []uuid.UUID{credentials[0].ID}, coding.rateLimited, "the throttled credential should be marked whether or not the turn is retried")
 			if tt.wantRetried {
@@ -334,6 +335,7 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 	tests := []struct {
 		name           string
 		noThread       bool
+		userCancelled  bool
 		sessionStop    StopReason
 		pendingRequest bool
 		registryStop   bool
@@ -345,6 +347,7 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 	}{
 		{name: "running turn without a cancel", thread: models.SessionThread{Status: models.ThreadStatusRunning}},
 		{name: "user cancel already in the registry settles as a cancel", sessionStop: StopReasonUserCancel, want: true, wantCancel: true},
+		{name: "user cancel already on the run context settles as a cancel", userCancelled: true, want: true, wantCancel: true},
 		{name: "policy stop skips the fallback without a cancel", sessionStop: StopReasonNoProgress, want: true},
 		{name: "session cancel request not yet delivered to this worker", pendingRequest: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
 		{name: "tab cancel delivered to this worker", registryStop: true, thread: models.SessionThread{Status: models.ThreadStatusRunning}, want: true, wantCancel: true},
@@ -382,8 +385,13 @@ func TestFallbackStopRequestedSeesTabCancels(t *testing.T) {
 			if !tt.noThread {
 				thread = &threadID
 			}
+			runCtx, cancelRun := context.WithCancelCause(context.Background())
+			defer cancelRun(nil)
+			if tt.userCancelled {
+				cancelRun(ErrUserCancelCause)
+			}
 			runCancelled := 0
-			stop := o.fallbackStopRequested(context.Background(), uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, func() { runCancelled++ }, zerolog.Nop())
+			stop := o.fallbackStopRequested(runCtx, uuid.New(), sessionID, thread, func() StopReason { return tt.sessionStop }, func() { runCancelled++ }, zerolog.Nop())
 			require.Equal(t, tt.want, stop(), "the fallback should see every way the turn can be stopping")
 			wantRunCancelled := 0
 			if tt.wantCancel {

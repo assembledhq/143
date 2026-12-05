@@ -7912,6 +7912,11 @@ func (o *Orchestrator) continueStopReason(session *models.Session, threadID *uui
 // been cancelled, but it is not reported as a cancel.
 func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, sessionID uuid.UUID, threadID *uuid.UUID, sessionStop func() StopReason, onCancel func(), log zerolog.Logger) func() bool {
 	return func() bool {
+		if isUserCancelContext(ctx) {
+			// A user cancel already reached this run's context.
+			onCancel()
+			return true
+		}
 		if reason := sessionStop(); reason != StopReasonNone {
 			// A user cancel already reached the registry during its grace
 			// period. Settle it as terminal like a cancel found below, so the
@@ -7952,7 +7957,12 @@ func (o *Orchestrator) fallbackStopRequested(ctx context.Context, orgID, session
 // fallback must not replay it on another credential. A graceful stop records
 // its reason before the execution context is cancelled, so both are checked.
 func fallbackRetryStopped(execCtx context.Context, stopRequested func() bool) bool {
-	return execCtx.Err() != nil || (stopRequested != nil && stopRequested())
+	// Run the stop check first even when the context is already cancelled:
+	// it is what settles a user cancel as terminal for the worker.
+	if stopRequested != nil && stopRequested() {
+		return true
+	}
+	return execCtx.Err() != nil
 }
 
 func logFallbackRetryStopped(log zerolog.Logger, session *models.Session) {
