@@ -333,7 +333,7 @@ test("refreshes the emergency switch on initial load, focus, and the freshness i
 });
 
 test("keeps capsule controls usable in dark theme without horizontal overflow", async ({ page }) => {
-  await page.getByRole("button", { name: "Toggle theme" }).click();
+  await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveClass(/dark/);
   const capsule = page.getByRole("button", { name: /Working for .*1 tool call/ });
   await expect(capsule).toBeVisible();

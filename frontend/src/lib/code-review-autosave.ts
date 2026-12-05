@@ -4,6 +4,24 @@ export type PolicyPatch = { [key: string]: unknown };
 const patches = new WeakMap<CodeReviewPolicyConfig, PolicyPatch>();
 const bases = new WeakMap<CodeReviewPolicyConfig, PolicyPatch>();
 const isObject = (value: unknown): value is PolicyPatch => value !== null && typeof value === "object" && !Array.isArray(value);
+export type PolicyFieldEdit = { path: string[]; order: number; value: unknown };
+const fields = new WeakMap<CodeReviewPolicyConfig, PolicyFieldEdit[]>();
+let nextEditOrder = 0;
+
+function patchFields(patch: PolicyPatch, order: number, parent: string[] = []): PolicyFieldEdit[] {
+  return Object.entries(patch).flatMap(([key, value]) => {
+    const path = [...parent, key];
+    return isObject(value) && Object.keys(value).length ? patchFields(value, order, path) : [{ path, order, value }];
+  });
+}
+
+export function overlappingPolicyFields(a: string[], b: string[]): boolean {
+  return a.slice(0, Math.min(a.length, b.length)).every((key, i) => key === b[i]);
+}
+
+export function policyFieldEdits(config: CodeReviewPolicyConfig): PolicyFieldEdit[] {
+  return fields.get(config) ?? [];
+}
 
 export function policyMerge(target: PolicyPatch, patch: PolicyPatch): PolicyPatch {
   const result = { ...target };
@@ -27,7 +45,9 @@ export function policyDiff(before: PolicyPatch, after: PolicyPatch): PolicyPatch
 
 // Each editor records its changed fields before the optimistic cache changes.
 export function trackPolicyDraft(base: CodeReviewPolicyConfig, next: CodeReviewPolicyConfig): CodeReviewPolicyConfig {
-  patches.set(next, policyDiff(base as unknown as PolicyPatch, next as unknown as PolicyPatch));
+  const patch = policyDiff(base as unknown as PolicyPatch, next as unknown as PolicyPatch);
+  patches.set(next, patch);
+  fields.set(next, patchFields(patch, ++nextEditOrder));
   bases.set(next, base as unknown as PolicyPatch);
   return next;
 }
@@ -48,7 +68,38 @@ export function coalesceCodeReviewPolicy(a: CodeReviewPolicyConfig, b: CodeRevie
   if (!base) throw new Error("Policy edit is missing its original base");
   const final = policyMerge(policyMerge(base, policyPatchFor(a)), policyPatchFor(b));
   const result = { ...b };
-  patches.set(result, policyDiff(base, final));
+  const patch = policyDiff(base, final);
+  patches.set(result, patch);
+  const originals = [...policyFieldEdits(a), ...policyFieldEdits(b)];
+  fields.set(result, patchFields(patch, 0).map((field) => {
+    const matching = originals.filter((original) => overlappingPolicyFields(original.path, field.path));
+    return { ...field, order: Math.max(0, ...matching.map((original) => original.order)) };
+  }));
   bases.set(result, base);
   return result;
+}
+
+// Rebuild a retry from its remaining merge-patch leaves. Arrays and clears are atomic.
+export function policyDraftFromFields(origin: CodeReviewPolicyConfig, remaining: PolicyFieldEdit[]): CodeReviewPolicyConfig {
+  const patch: PolicyPatch = {};
+  for (const { path, value } of remaining) {
+    let target = patch;
+    for (const key of path.slice(0, -1)) {
+      if (!isObject(target[key])) target[key] = {};
+      target = target[key] as PolicyPatch;
+    }
+    target[path[path.length - 1]] = value;
+  }
+  const base = bases.get(origin);
+  if (!base) throw new Error("Policy edit is missing its original base");
+  const config = policyMerge(base, patch) as unknown as CodeReviewPolicyConfig;
+  bases.set(config, base);
+  fields.set(config, remaining);
+  patches.set(config, patch);
+  return config;
+}
+
+export function retryPolicyDraft(draft: CodeReviewPolicyConfig): CodeReviewPolicyConfig {
+  const order = ++nextEditOrder;
+  return policyDraftFromFields(draft, policyFieldEdits(draft).map((edit) => ({ ...edit, order })));
 }

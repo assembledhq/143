@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { queryKeys } from "@/lib/query-keys";
+import { useWorkspaceSettings } from "@/hooks/use-workspace-settings";
 import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -26,7 +26,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import type { AutomaticFollowThroughOrgSettings, Organization, OrgSettings, SingleResponse } from "@/lib/types";
+import type { AutomaticFollowThroughOrgSettings, OrgSettings } from "@/lib/types";
 
 const PR_AUTHORSHIP_OPTIONS = [
   { value: "user_preferred", label: "User preferred", description: "Use the user's GitHub token when available, fall back to the 143 app" },
@@ -69,17 +69,12 @@ function sessionAutomationPatch(patch: Partial<AutomaticFollowThroughOrgSettings
   };
 }
 
-function PRAuthorshipSettings() {
-  const { data: settingsResponse } = useQuery<SingleResponse<Organization>>({
-    queryKey: queryKeys.settings.all,
-    queryFn: () => api.settings.get(),
-  });
+function PRAuthorshipSettings({ settings, disabled }: { settings: OrgSettings; disabled: boolean }) {
   const { data: githubAccountStatus } = useQuery({
     queryKey: ["github-status"],
     queryFn: () => api.githubStatus.get(),
   });
 
-  const settings = (settingsResponse?.data?.settings ?? {}) as OrgSettings;
   const currentAuthorship = settings.pr_authorship ?? "user_preferred";
   const currentDraftDefault = settings.pr_draft_default ?? false;
   const currentAutoArchive = settings.auto_archive_on_pr_close ?? true;
@@ -147,6 +142,7 @@ function PRAuthorshipSettings() {
                     <p className="text-xs text-muted-foreground">{copy.description}</p>
                   </div>
                   <Switch
+                    disabled={disabled}
                     id={`session-automation-${key}`}
                     checked={automaticFollowThrough[key] ?? true}
                     onCheckedChange={(checked) => saveAutomaticFollowThrough({ [key]: checked })}
@@ -172,6 +168,7 @@ function PRAuthorshipSettings() {
                     <p className="text-xs text-muted-foreground">{copy.description}</p>
                   </div>
                   <Switch
+                    disabled={disabled}
                     id={`session-automation-${repairKey}`}
                     checked={repairAutomationEnabled(repairKey)}
                     onCheckedChange={(checked) => setRepairAutomation(repairKey, checked)}
@@ -195,7 +192,7 @@ function PRAuthorshipSettings() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={confirmRepairAutomation}>Enable</AlertDialogAction>
+            <AlertDialogAction disabled={disabled} onClick={confirmRepairAutomation}>Enable</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -220,6 +217,7 @@ function PRAuthorshipSettings() {
                 >
                   <input
                     type="radio"
+                    disabled={disabled}
                     name="pr_authorship"
                     value={option.value}
                     checked={currentAuthorship === option.value}
@@ -245,6 +243,7 @@ function PRAuthorshipSettings() {
           <div className="flex items-center gap-2">
             <input
               type="checkbox"
+              disabled={disabled}
               id="pr-draft-default"
               checked={currentDraftDefault}
               onChange={(e) =>
@@ -259,6 +258,7 @@ function PRAuthorshipSettings() {
             <div className="flex items-center gap-2">
               <input
                 type="checkbox"
+                disabled={disabled}
                 id="auto-archive-on-pr-close"
                 checked={currentAutoArchive}
                 onChange={(e) =>
@@ -282,10 +282,7 @@ function PRAuthorshipSettings() {
 
 export default function SettingsPage() {
   const { user } = useAuth();
-  const { data: settings } = useQuery<SingleResponse<Organization>>({
-    queryKey: queryKeys.settings.all,
-    queryFn: () => api.settings.get(),
-  });
+  const { workspaceId, organization } = useWorkspaceSettings();
   const autosave = useOrgSettingsAutosave();
 
   return (
@@ -306,15 +303,18 @@ export default function SettingsPage() {
             <Label htmlFor="org-name">Organization name</Label>
             <DebouncedInput
               id="org-name"
-              serverValue={settings?.data?.name ?? ""}
+              key={workspaceId}
+              serverValue={organization?.name ?? ""}
               onCommit={(name) => autosave.save({ name })}
-              disabled={user?.role !== "admin"}
+              disabled={!organization || user?.role !== "admin"}
               className={user?.role !== "admin" ? "bg-muted" : undefined}
             />
           </div>
         </SectionGroup>
 
-        {user?.role === "admin" && <PRAuthorshipSettings />}
+        {user?.role === "admin" && (
+          <PRAuthorshipSettings key={workspaceId} settings={(organization?.settings ?? {}) as OrgSettings} disabled={!organization} />
+        )}
 
         <SettingsLastActivity
           scopes={{ resource_type: "settings" }}

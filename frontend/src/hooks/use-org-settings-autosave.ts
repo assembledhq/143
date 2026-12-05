@@ -17,6 +17,8 @@ export function useOrgSettingsAutosave() {
     queryKey: queryKeys.settings.all,
     mutationFn: async (payload) => {
       const response = await api.settings.update(payload);
+      // A refresh triggered by an earlier visit can overlap this write.
+      await queryClient.cancelQueries({ queryKey: queryKeys.settings.all, exact: true });
       queryClient.setQueryData(queryKeys.settings.all, response);
       if (payload.name !== undefined) {
         queryClient.setQueryData<SingleResponse<MembershipsResponse> | undefined>(
@@ -42,6 +44,7 @@ export function useOrgSettingsAutosave() {
     },
     applyOptimistic: applyOrgSettingsPatch,
     coalesce: coalesceSettingsPatch,
+    hasPendingWrite: api.settings.hasPendingWrite,
     invalidateOnSettled: false,
   });
 }
