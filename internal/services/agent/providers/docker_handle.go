@@ -557,7 +557,7 @@ func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	}
 	inspect, err := h.provider.client.ContainerExecInspect(ctx, h.execID)
 	if err != nil || inspect.Running {
-		inspect, err = h.confirmExecStopped(ctx)
+		inspect, err = h.confirmExecStopped(ctx, err == nil && inspect.Running)
 		if err != nil {
 			return -1, err
 		}
@@ -568,9 +568,11 @@ func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 }
 
 // confirmExecStopped polls inspect for up to exitConfirmTimeout, riding out
-// transient inspection errors. It returns ErrInteractiveExecStillRunning only
-// when Docker's last answer was that the exec is still running.
-func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context) (container.ExecInspect, error) {
+// transient inspection errors. It returns ErrInteractiveExecStillRunning when
+// Docker reported the exec running and never reported it stopped, even if the
+// last requests failed; it returns an inspection error only when Docker never
+// answered.
+func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context, sawRunning bool) (container.ExecInspect, error) {
 	confirmCtx, cancel := context.WithTimeout(ctx, h.exitConfirmTimeout)
 	defer cancel()
 	ticker := time.NewTicker(execPollInterval)
@@ -579,10 +581,10 @@ func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context) (conta
 	for {
 		select {
 		case <-confirmCtx.Done():
-			if lastErr != nil {
-				return container.ExecInspect{}, fmt.Errorf("inspect interactive exec: %w", lastErr)
+			if sawRunning {
+				return container.ExecInspect{}, fmt.Errorf("%w: %w", agent.ErrInteractiveExecStillRunning, confirmCtx.Err())
 			}
-			return container.ExecInspect{}, fmt.Errorf("%w: %w", agent.ErrInteractiveExecStillRunning, confirmCtx.Err())
+			return container.ExecInspect{}, fmt.Errorf("inspect interactive exec: %w", errors.Join(lastErr, confirmCtx.Err()))
 		case <-ticker.C:
 			inspect, err := h.provider.client.ContainerExecInspect(confirmCtx, h.execID)
 			switch {
@@ -591,7 +593,7 @@ func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context) (conta
 			case !inspect.Running:
 				return inspect, nil
 			default:
-				lastErr = nil
+				sawRunning = true
 			}
 		}
 	}

@@ -2315,9 +2315,12 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		runningProbes  int
-		failingProbes  int
+		name          string
+		runningProbes int
+		failingProbes int
+		// failAfter makes every probe after this many fail, like a daemon
+		// that stops answering once it reported the exec running.
+		failAfter      int
 		wantExit       int
 		wantErr        bool
 		wantStillAlive bool
@@ -2327,6 +2330,7 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 		{name: "transient inspection errors before the exec reports stopped", failingProbes: 3, wantExit: 137},
 		{name: "exec never stops", runningProbes: -1, wantErr: true, wantStillAlive: true},
 		{name: "inspection never answers", failingProbes: -1, wantErr: true},
+		{name: "running observation survives later inspection errors", runningProbes: -1, failAfter: 3, wantErr: true, wantStillAlive: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2345,6 +2349,9 @@ func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				probes++
+				if tt.failAfter > 0 && probes > tt.failAfter {
+					return container.ExecInspect{}, errors.New("daemon stopped answering")
+				}
 				if tt.failingProbes < 0 || probes <= tt.failingProbes {
 					return container.ExecInspect{}, errors.New("daemon briefly unavailable")
 				}
