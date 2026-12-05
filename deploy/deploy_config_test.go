@@ -414,16 +414,17 @@ func TestDeployFleetRunsMaintenanceHostsConcurrently(t *testing.T) {
 	require.NoError(t, os.WriteFile(fleetScriptPath, fleetScript, 0o755), "test should copy deploy-fleet.sh into the temporary layout")
 	writeFleetAdmissionFixtures(t, scriptDir)
 
+	// Each fake deploy writes only its own marker, so the peers need no lock.
+	// Avoid mkdir-as-mutex here: rust-coreutils mkdir (the default on newer
+	// Ubuntu runners) can report success to two concurrent callers.
 	stateDir := filepath.Join(tempDir, "state")
+	require.NoError(t, os.Mkdir(stateDir, 0o755), "test should create the fake deploy state directory")
 	fakeDeploy := `#!/usr/bin/env bash
 set -euo pipefail
 role="$1"
 ip="$2"
 state="${FAKE_DEPLOY_STATE:?}"
-mkdir -p "$state"
-while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.01; done
 touch "$state/$role-$ip.started"
-rmdir "$state/lock"
 deadline=$((SECONDS + 5))
 while [ "$(find "$state" -name '*.started' | wc -l | tr -d ' ')" -lt 2 ]; do
   if [ "$SECONDS" -ge "$deadline" ]; then
