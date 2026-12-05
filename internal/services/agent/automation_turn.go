@@ -1093,9 +1093,15 @@ func automationPreflightOutcome(err error) (models.AutomationRunOutcomeReason, s
 // incomplete, and the session returns to idle with the turn counted so the
 // next turn is numbered after it, in the same transaction as the cancelled
 // marker.
-func (o *Orchestrator) endCancelledAutomationTurn(ctx context.Context, state *automationTurnState, session *models.Session, agentSessionID, snapshotKey string, snapshotSize int64, turnNumber int, activityExecution *activityPhaseExecution, log zerolog.Logger) {
+// endCancelledAutomationTurn settles a cancelled per-target turn.
+// sessionAgentSessionID goes to the session-level checkpoint and turn write;
+// threadAgentSessionID is the executing thread's own conversation and goes to
+// the result marker and the fenced thread write, which settle that thread. The
+// two differ when the turn ran with its own conversation (a reconstructed or
+// thread-scoped turn).
+func (o *Orchestrator) endCancelledAutomationTurn(ctx context.Context, state *automationTurnState, session *models.Session, sessionAgentSessionID, threadAgentSessionID, snapshotKey string, snapshotSize int64, turnNumber int, activityExecution *activityPhaseExecution, log zerolog.Logger) {
 	if snapshotKey != "" {
-		if _, err := o.publishAutomationCheckpoint(ctx, state, session, agentSessionID, snapshotKey, models.CheckpointKindGracefulStop, snapshotSize, time.Now().UTC(), models.RuntimeStopReasonUserCancel, false); err != nil {
+		if _, err := o.publishAutomationCheckpoint(ctx, state, session, sessionAgentSessionID, snapshotKey, models.CheckpointKindGracefulStop, snapshotSize, time.Now().UTC(), models.RuntimeStopReasonUserCancel, false); err != nil {
 			log.Warn().Err(err).Msg("failed to publish cancelled automation turn checkpoint with provenance")
 		}
 	}
@@ -1103,14 +1109,14 @@ func (o *Orchestrator) endCancelledAutomationTurn(ctx context.Context, state *au
 	if state.checkpointPublished {
 		installedKey = state.checkpointKey
 	}
-	if err := o.endAutomationAttempt(ctx, state, session, models.AutomationRunResultCancelled, agentSessionID, func(sessions SessionStore) error {
-		return sessions.UpdateTurnComplete(ctx, session.OrgID, session.ID, turnNumber, nil, agentSessionID, installedKey)
+	if err := o.endAutomationAttempt(ctx, state, session, models.AutomationRunResultCancelled, threadAgentSessionID, func(sessions SessionStore) error {
+		return sessions.UpdateTurnComplete(ctx, session.OrgID, session.ID, turnNumber, nil, sessionAgentSessionID, installedKey)
 	}); err != nil {
 		log.Error().Err(err).Msg("failed to end cancelled automation turn")
 		return
 	}
 	if session.PrimaryThreadID != nil && *session.PrimaryThreadID != uuid.Nil {
-		o.completeAutomationThreadTurn(ctx, state, session.OrgID, *session.PrimaryThreadID, turnNumber, agentSessionID, log)
+		o.completeAutomationThreadTurn(ctx, state, session.OrgID, *session.PrimaryThreadID, turnNumber, threadAgentSessionID, log)
 	}
 	completeActivityPhaseDetached(activityExecution, models.ActivityPhaseStatusCancelled, models.ActivityPhaseBoundaryCancelled, log)
 	log.Info().Int("turn", turnNumber).Msg("cancelled automation turn ended")

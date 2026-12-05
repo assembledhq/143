@@ -618,6 +618,36 @@ func TestEndAutomationAttemptBuildsMarker(t *testing.T) {
 	require.Equal(t, 1, writes, "the second end writes nothing")
 }
 
+type turnCompleteCapturingSessions struct {
+	SessionStore
+	agentSessionIDs []string
+}
+
+func (s *turnCompleteCapturingSessions) UpdateTurnComplete(_ context.Context, _, _ uuid.UUID, _ int, _ *models.SessionResult, agentSessionID, _ string) error {
+	s.agentSessionIDs = append(s.agentSessionIDs, agentSessionID)
+	return nil
+}
+
+func TestEndCancelledAutomationTurnSplitsConversationIDs(t *testing.T) {
+	t.Parallel()
+	threadID := uuid.New()
+	turn := 3
+	sessions := &turnCompleteCapturingSessions{}
+	var marker *models.AutomationRunResult
+	store := &markerCapturingStore{fakeAutomationTurnStore: &fakeAutomationTurnStore{owned: true, sessions: sessions}, capture: func(r *models.AutomationRunResult) { marker = r }}
+	o := &Orchestrator{logger: zerolog.Nop(), automationTurns: store}
+	state := &automationTurnState{run: models.AutomationRun{ID: uuid.New(), ThreadID: &threadID, TurnNumber: &turn}, lockToken: uuid.New(), jobID: uuid.New(), startedAt: time.Now()}
+	session := &models.Session{ID: uuid.New(), OrgID: uuid.New(), PrimaryThreadID: &threadID}
+
+	o.endCancelledAutomationTurn(context.Background(), state, session, "parent-conversation", "thread-conversation", "", 0, turn, nil, zerolog.Nop())
+
+	require.Equal(t, []string{"parent-conversation"}, sessions.agentSessionIDs, "the session-level write should keep the parent conversation")
+	require.NotNil(t, marker, "a cancelled marker should be written")
+	require.Equal(t, models.AutomationRunResultCancelled, marker.Outcome, "the marker should record the cancel")
+	require.Equal(t, "thread-conversation", *marker.AgentSessionID, "the marker settles the thread, so it carries the thread's own conversation")
+	require.Equal(t, []fakeThreadTurn{{ThreadID: threadID, Turn: turn, AgentSessionID: "thread-conversation"}}, store.threadTurns, "the fenced thread write should keep the thread's own conversation")
+}
+
 func TestEndAutomationAttemptLostLeaseRollsBack(t *testing.T) {
 	t.Parallel()
 	threadID := uuid.New()
