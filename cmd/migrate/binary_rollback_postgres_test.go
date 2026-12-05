@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/assembledhq/143/internal/crypto"
 	"github.com/assembledhq/143/internal/db"
+	"github.com/assembledhq/143/internal/models"
 	"github.com/assembledhq/143/internal/services/packagecredentials"
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/google/uuid"
@@ -178,23 +180,20 @@ func TestRepositoryPolicyRuntimeRollbackPostgres(t *testing.T) {
 	requireCallerIntentMigrationLedger(t, ctx, migration, conn, repositoryPolicySchemaVersion-1, false)
 	require.NoError(t, migration.Migrate(repositoryPolicySchemaVersion), "reapply schema 399 with the real migration runner")
 
-	var legacyVersion int
-	var isLegacy bool
-	err = conn.QueryRow(ctx, `SELECT version, repository_overrides IS NULL FROM code_review_policies
-		WHERE org_id=$1 AND id=$2`, org, legacy).Scan(&legacyVersion, &isLegacy)
+	store := db.NewCodeReviewStore(conn)
+	retired, err := store.GetPolicyByID(ctx, org, legacy)
 	require.NoError(t, err, "read retained legacy row after both upgrades")
-	require.Equal(t, 8, legacyVersion, "historical version must survive the schema round trip")
-	require.True(t, isLegacy, "historical version must remain legacy")
+	require.Equal(t, 8, retired.Version, "historical version must survive the schema round trip")
+	require.Nil(t, retired.RepositoryOverrides, "historical version must remain legacy")
 
-	// Seed the state after a reset without depending on the repository edit store.
-	basePolicy := uuid.New()
-	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(id,org_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,review_instructions,automated_approval_policy)
-		VALUES($1,$2,1,true,'comment_only','{}','{}','{}','','')`, basePolicy, org)
-	require.NoError(t, err, "seed the base organization policy")
-	_, err = conn.Exec(ctx, `INSERT INTO code_review_policies(org_id,repository_id,version,active,approval_mode,description_policy,risk_policy,agent_roster,
-		review_instructions,automated_approval_policy,repository_overrides,base_org_policy_id,repository_change_kind)
-		VALUES($1,$2,9,false,'comment_only','{}','{}','{}','','','{"enabled":false}',$3,'edit'),
-		      ($1,$2,10,false,'comment_only','{}','{}','{}','','','{}',$3,'reset')`, org, repo, basePolicy)
+	policy, err := store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		Set: map[string]json.RawMessage{"enabled": json.RawMessage("false")},
+	}, nil, nil)
+	require.NoError(t, err, "materialize an override under the expanded schema")
+	require.Equal(t, 9, policy.Revision.RepositoryVersion, "first modern edit should allocate above retained legacy history")
+	_, err = store.EditRepositoryReviewPolicy(ctx, org, repo, models.CodeReviewRepositoryPolicyEdit{
+		ExpectedRevision: policy.Revision, Reset: true,
+	}, nil, nil)
 	require.NoError(t, err, "retain the override and reset as inactive history")
 
 	rawURL := conn.Config().ConnString()

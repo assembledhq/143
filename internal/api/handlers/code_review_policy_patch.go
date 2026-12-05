@@ -74,6 +74,9 @@ func (h *CodeReviewHandler) PatchPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
+		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
+			return
+		}
 		var validation *models.CodeReviewPolicyValidationError
 		if errors.As(err, &validation) {
 			writeErrorWithDetails(w, r, 400, "CODE_REVIEW_POLICY_INVALID", "invalid policy", map[string]string{"field": validation.Field}, err)

@@ -801,8 +801,14 @@ func createCodeReviewProjectionFixture(t *testing.T, ctx context.Context, conn *
 	}
 	_, err := conn.Exec(ctx, `ALTER TABLE code_review_session_metadata ADD COLUMN session_id uuid NOT NULL DEFAULT gen_random_uuid()`)
 	require.NoError(t, err, "fixture should include session identity for the assessment join")
-	_, err = conn.Exec(ctx, `CREATE TABLE code_review_revision_assessments (
-        org_id uuid NOT NULL, session_id uuid NOT NULL, status text NOT NULL,
+	createCodeReviewAssessmentProjectionFixture(t, ctx, conn)
+}
+
+func createCodeReviewAssessmentProjectionFixture(t *testing.T, ctx context.Context, db DBTX) {
+	t.Helper()
+	_, err := db.Exec(ctx, `CREATE TABLE code_review_revision_assessments (
+        org_id uuid NOT NULL, session_id uuid NOT NULL, policy_id uuid NOT NULL DEFAULT gen_random_uuid(),
+        status text NOT NULL,
         superseded_by_assessment_id uuid, generation bigint NOT NULL,
         decision text, acceptable boolean, risk_reason_details jsonb,
         rendered_body text, github_review_id bigint, github_review_url text,

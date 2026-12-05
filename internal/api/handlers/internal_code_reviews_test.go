@@ -344,7 +344,7 @@ func TestInternalCodeReviewHandler_PolicyFallsBackToDefault(t *testing.T) {
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
-			"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+			"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 		}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/code-reviews/policy", nil)
@@ -374,10 +374,10 @@ func TestInternalCodeReviewHandler_PolicyByIDReturnsHistoricalVersion(t *testing
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
-			"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+			"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 		}).AddRow(
 			policyID, fx.orgID, nil, false, 3, true, models.CodeReviewApprovalModeApproveAcceptable,
-			"Focus on tenancy bugs", "Approve doc-only changes", []byte(`{}`), []byte(`{}`), []byte(`{}`), 5, nil, now, []byte(`{}`), []byte(`{}`),
+			"Focus on tenancy bugs", "Approve doc-only changes", []byte(`{}`), []byte(`{}`), []byte(`{}`), 5, nil, now, []byte(`{}`), []byte(`{}`), nil, nil, nil,
 		))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/code-reviews/policies/"+policyID.String(), nil)
@@ -401,14 +401,14 @@ func TestInternalCodeReviewHandler_PolicyByIDReturnsHistoricalVersion(t *testing
 
 var internalCodeReviewPolicyColumns = []string{
 	"id", "org_id", "repository_id", "active", "version", "enabled", "approval_mode",
-	"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy",
+	"review_instructions", "automated_approval_policy", "description_policy", "risk_policy", "agent_roster", "inline_comment_limit", "created_by_user_id", "created_at", "scheduling_policy", "continuation_policy", "repository_overrides", "base_org_policy_id", "repository_change_kind",
 }
 
 func internalCodeReviewPolicyRow(orgID uuid.UUID, version int, reviewInstructions, approvalPolicy string) []any {
 	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
 	return []any{
 		uuid.New(), orgID, nil, true, version, true, models.CodeReviewApprovalModeApproveAcceptable,
-		reviewInstructions, approvalPolicy, []byte(`{}`), []byte(`{}`), []byte(`{}`), 5, nil, now, []byte(`{}`), []byte(`{}`),
+		reviewInstructions, approvalPolicy, []byte(`{}`), []byte(`{}`), []byte(`{}`), 5, nil, now, []byte(`{}`), []byte(`{}`), nil, nil, nil,
 	}
 }
 
@@ -511,6 +511,7 @@ func TestInternalCodeReviewHandler_UpdatePolicyVersionConflict(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
 			AddRow(internalCodeReviewPolicyRow(fx.orgID, 3, "Current instructions", "Current approvals")...))
 	fx.mock.ExpectBegin()
+	fx.mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	fx.mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + fx.orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
@@ -544,6 +545,7 @@ func TestInternalCodeReviewHandler_UpdatePolicyMergesOntoActiveConfig(t *testing
 		WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
 			AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Old instructions", preservedApproval)...))
 	fx.mock.ExpectBegin()
+	fx.mock.ExpectExec("SET LOCAL lock_timeout = '2s'").WillReturnResult(pgxmock.NewResult("SET", 0))
 	fx.mock.ExpectExec("pg_advisory_xact_lock").
 		WithArgs("code_review_policy:" + fx.orgID.String()).
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
@@ -551,17 +553,20 @@ func TestInternalCodeReviewHandler_UpdatePolicyMergesOntoActiveConfig(t *testing
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"version"}).AddRow(2))
 	fx.mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Old instructions", preservedApproval)...))
-	fx.mock.ExpectExec("UPDATE code_review_policies").
-		WithArgs(pgxmock.AnyArg()).
+	fx.mock.ExpectQuery("repository_id IS NOT NULL AND active").WithArgs(fx.orgID).WillReturnRows(pgxmock.NewRows([]string{"id"}))
+	fx.mock.ExpectExec("pg_advisory_xact_lock").WithArgs("code_review_policy_publication:" + fx.orgID.String()).
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	fx.mock.ExpectExec("UPDATE code_review_policies").WithArgs(fx.orgID, (*uuid.UUID)(nil)).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	// Named-arg order: org_id, version, enabled, approval_mode,
 	// review_instructions, automated_approval_policy, description_policy,
 	// risk_policy, agent_roster, inline_comment_limit, created_by_user_id.
 	fx.mock.ExpectQuery("INSERT INTO code_review_policies").
 		WithArgs(
-			pgxmock.AnyArg(), 3, true, pgxmock.AnyArg(),
+			fx.orgID, (*uuid.UUID)(nil), true, 3, true, pgxmock.AnyArg(),
 			newInstructions, preservedApproval,
 			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+			nil, (*uuid.UUID)(nil), (*models.CodeReviewRepositoryPolicyChangeKind)(nil),
 		).
 		WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
 			AddRow(internalCodeReviewPolicyRow(fx.orgID, 3, newInstructions, preservedApproval)...))
