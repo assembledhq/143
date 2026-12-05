@@ -109,7 +109,7 @@ describe("review link from a GitHub comment", () => {
     const user = userEvent.setup();
     renderWithProviders(<ReviewNowFromComment canManage />, { searchParams: { review_now: sessionID, ...linkParams }, nuqsHasMemory: true });
     const dialog = await screen.findByRole("dialog", { name: "Request full review" });
-    const optIn = await within(dialog).findByRole("checkbox", { name: "Override size limits for this review" });
+    const optIn = await within(dialog).findByRole("checkbox", { name: "Override size limits for this pull request" });
     if (toggle) await user.click(optIn);
     await user.click(await within(dialog).findByRole("button", { name: "Request full review" }));
     const expected = override ? { override_size_limits: true, override_review_session_id: sessionID } : {};
@@ -130,7 +130,7 @@ describe("review link from a GitHub comment", () => {
     const user = userEvent.setup();
     renderWithProviders(<ReviewNowFromComment canManage />, { searchParams: { review_now: sessionID, override_size_limits: "true" }, nuqsHasMemory: true });
     const dialog = await screen.findByRole("dialog", { name: "Request full review" });
-    const optIn = await within(dialog).findByRole("checkbox", { name: "Override size limits for this review" });
+    const optIn = await within(dialog).findByRole("checkbox", { name: "Override size limits for this pull request" });
     const firstRequest = { request_id: expect.any(String), mode: "review_now", override_size_limits: true, override_review_session_id: sessionID };
     expect(bodies).toEqual([]);
     await user.click(within(dialog).getByRole("button", { name: "Request full review" }));

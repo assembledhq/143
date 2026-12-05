@@ -19,6 +19,7 @@ type CodeReviewFinalReviewInput struct {
 	ReviewNowURL              string
 	SizeLimitOverrideURL      string
 	OverriddenSizeLimits      []CodeReviewRiskReason
+	SizeLimitOverride         *CodeReviewSizeLimitOverride
 	ReviewProvenance          string
 	DescriptionPassed         *bool
 	DescriptionIssues         []string
@@ -154,6 +155,9 @@ func buildDefaultCodeReviewFinalReviewBody(input CodeReviewFinalReviewInput) str
 		messages := make([]string, 0, len(input.OverriddenSizeLimits))
 		for _, reason := range input.OverriddenSizeLimits {
 			messages = append(messages, humanizeCodeReviewRiskReason(reason, nil))
+		}
+		if origin := input.SizeLimitOverride.Origin(); origin != "" {
+			messages = append(messages, origin)
 		}
 		paragraphs = append(paragraphs, "**Size limits overridden for this review:** "+strings.Join(messages, " "))
 	}
@@ -709,4 +713,30 @@ func SelectCodeReviewInlineFindings(findings []CodeReviewFinding, limit int) []C
 		}
 	}
 	return selected
+}
+
+// CodeReviewSizeLimitOverride is the first accepted size limit override on a
+// pull request. It applies to every later review of that pull request.
+type CodeReviewSizeLimitOverride struct {
+	RequestedBy string
+	HeadSHA     string
+	CreatedAt   time.Time
+}
+
+// Origin names who overrode the size limits, on which commit, and when.
+func (o *CodeReviewSizeLimitOverride) Origin() string {
+	if o == nil {
+		return ""
+	}
+	text := "Overridden for this pull request"
+	if requester := strings.TrimSpace(o.RequestedBy); requester != "" {
+		text += " by " + requester
+	}
+	if revision := codeReviewShortSHA(o.HeadSHA); revision != "" {
+		text += " at `" + revision + "`"
+	}
+	if !o.CreatedAt.IsZero() {
+		text += " on " + o.CreatedAt.UTC().Format("Jan 2, 2006")
+	}
+	return text + "."
 }

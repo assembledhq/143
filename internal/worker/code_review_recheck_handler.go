@@ -282,6 +282,9 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 			return refreshUnsentCodeReviewEvidence(ctx, services, a, "inputs changed during evidence assessment")
 		}
 		payload := runCodeReviewPayload{OrgID: a.OrgID, SessionID: a.SessionID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID, PolicyID: a.PolicyID, HeadSHA: a.HeadSHA, OutputKey: a.PublicationKey, FromFork: fresh.Snapshot.FromFork, PullRequestAuthor: fresh.Snapshot.AuthorLogin, RequestContext: requestContext}
+		if err := loadCodeReviewSizeLimitOverride(ctx, stores, services, &payload); err != nil {
+			return err
+		}
 		health, err := loadStoredCodeReviewHealth(ctx, stores, payload, fresh.PullRequest)
 		if err != nil {
 			return err

@@ -53,6 +53,9 @@ type runCodeReviewPayload struct {
 	TriggeringDisputeID     *uuid.UUID                          `json:"triggering_dispute_id,omitempty"`
 
 	RepositoryGuidance *models.CodeReviewRepositoryGuidance `json:"-"`
+	// SizeLimitOverride is loaded per attempt so a pull request's accepted
+	// override applies to every later review, not only its original commit.
+	SizeLimitOverride *models.CodeReviewSizeLimitOverride `json:"-"`
 }
 
 const codeReviewRawOutputInlineLimit = 32 * 1024
@@ -137,6 +140,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		}
 		if job.RequestContext != nil && job.RequestContext.OverrideSizeLimits && !codeReviewCanValidateOverrideScope(services) {
 			job.RequestContext.OverrideSizeLimits = false
+		}
+		if err := loadCodeReviewSizeLimitOverride(ctx, stores, services, &job); err != nil {
+			return err
 		}
 		reviewLog := codeReviewTimingLogger(ctx, logger, job)
 		defer func() {
@@ -1111,6 +1117,21 @@ func syncCodeReviewPullRequestState(ctx context.Context, services *Services, log
 		return err
 	}
 	return refreshCodeReviewPullRequestState(ctx, services, logger, job)
+}
+
+// loadCodeReviewSizeLimitOverride attaches the pull request's accepted size
+// limit override. Policy still decides whether it applies.
+func loadCodeReviewSizeLimitOverride(ctx context.Context, stores *Stores, services *Services, job *runCodeReviewPayload) error {
+	job.SizeLimitOverride = nil
+	if stores == nil || stores.CodeReviews == nil || job.PullRequestID == uuid.Nil || !codeReviewCanValidateOverrideScope(services) {
+		return nil
+	}
+	override, err := stores.CodeReviews.GetSizeLimitOverride(ctx, job.OrgID, job.PullRequestID)
+	if err != nil {
+		return fmt.Errorf("load size limit override: %w", err)
+	}
+	job.SizeLimitOverride = override
+	return nil
 }
 
 func codeReviewCanValidateOverrideScope(services *Services) bool {
@@ -3926,6 +3947,7 @@ func codeReviewStableFailureReviewBody(services *Services, job runCodeReviewPayl
 		ReviewNowURL:         codeReviewAvailableReviewNowURL(services, job.SessionID),
 		SizeLimitOverrideURL: codeReviewSizeLimitOverrideURL(policy, codeReviewAvailableReviewNowURL(services, job.SessionID)),
 		OverriddenSizeLimits: decision.OverriddenSizeLimits,
+		SizeLimitOverride:    job.SizeLimitOverride,
 		ReviewProvenance:     codeReviewHistoryProvenance(liveCodeReviewOutcomeInput{Job: job}),
 		ChangeStatsAvailable: true,
 		FilesChanged:         len(changedFiles),
@@ -4116,6 +4138,7 @@ func evaluateLiveCodeReviewOutcome(input liveCodeReviewOutcomeInput) (models.Cod
 		ReviewNowURL:              input.ReviewNowURL,
 		SizeLimitOverrideURL:      codeReviewSizeLimitOverrideURL(policy, input.ReviewNowURL),
 		OverriddenSizeLimits:      decision.OverriddenSizeLimits,
+		SizeLimitOverride:         input.Job.SizeLimitOverride,
 		ReviewProvenance:          codeReviewHistoryProvenance(input),
 		DescriptionPassed:         descriptionPassed,
 		DescriptionIssues:         codeReviewFailedDescriptionRequirements(descriptionEvaluation.RequirementSummaries),

@@ -731,6 +731,13 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		if requesterID != nil && !policy.Config.Enabled {
 			return ErrReviewIneligible
 		}
+		// An accepted override covers every later review of this pull request.
+		if input.ExplicitRequest && input.RequestContext != nil && input.RequestContext.OverrideSizeLimits &&
+			policy.Config.RiskPolicy.AllowSizeLimitOverride {
+			if err := db.RecordCodeReviewSizeLimitOverride(ctx, tx, input.OrgID, input.PullRequestID, requesterID, snapshot.HeadSHA); err != nil {
+				return err
+			}
+		}
 		approved, err := scoped.metadata.HasApprovedByPullRequest(ctx, input.OrgID, input.PullRequestID)
 		if err != nil {
 			return err

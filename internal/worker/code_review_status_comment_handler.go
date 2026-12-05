@@ -305,6 +305,9 @@ func codeReviewAvailableReviewNowURL(services *Services, sessionID uuid.UUID) st
 }
 
 func codeReviewOverrideSizeLimits(job runCodeReviewPayload, pr models.PullRequest, health *models.PullRequestHealthResponse) bool {
+	if job.SizeLimitOverride != nil {
+		return true
+	}
 	requestContext := job.RequestContext
 	if requestContext == nil || !requestContext.OverrideSizeLimits ||
 		requestContext.OverrideSizeLimitsHeadSHA == "" || requestContext.OverrideSizeLimitsBaseSHA == "" ||

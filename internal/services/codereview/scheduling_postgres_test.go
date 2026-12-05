@@ -372,6 +372,7 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 		}},
 		{"size limit override expires when a retry changes the base ref", testSchedulingSizeLimitOverrideRetry},
 		{"size limit override rejects an older link with no base ref", testSchedulingSizeLimitOverrideMissingBaseRef},
+		{"accepted size limit override covers later pushes", testSchedulingSizeLimitOverrideCoversPullRequest},
 		{"snapshot preparation outage preserves pending intent", testSchedulingPreparationRecovery},
 		{"snapshot preparation outage preserves replay and terminal paths", testSchedulingPreparationFastPaths},
 		{"single connection validation", func(t *testing.T, p *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
@@ -1221,6 +1222,43 @@ func testSchedulingSizeLimitOverrideMissingBaseRef(t *testing.T, pool *pgxpool.P
 	request.OverrideReviewSessionID = nil
 	_, err = service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "a plain review remains available from an older link")
+}
+
+func testSchedulingSizeLimitOverrideCoversPullRequest(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	service, _, sessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	original, err := snapshot.GetCodeReviewPullRequestSnapshot(ctx, org, repo, 17)
+	require.NoError(t, err, "read the comparison before the override request")
+
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow, OverrideSizeLimits: true, OverrideReviewSessionID: &sessionID}
+	_, err = service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "an override request is accepted while the policy disallows it")
+	override, err := store.GetSizeLimitOverride(ctx, org, pr)
+	require.NoError(t, err, "read the override while the policy disallows it")
+	require.Nil(t, override, "a request the policy disallows must not cover later reviews")
+
+	policy, err := store.ResolvePolicy(ctx, org)
+	require.NoError(t, err, "read the scheduling policy")
+	config := policy.Config
+	config.RiskPolicy.AllowSizeLimitOverride = true
+	_, err = store.SavePolicy(ctx, org, config, nil)
+	require.NoError(t, err, "allow size limit overrides")
+	request.RequestID = uuid.New()
+	_, err = service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "the allowed override request should be accepted")
+	override, err = store.GetSizeLimitOverride(ctx, org, pr)
+	require.NoError(t, err, "read the accepted override")
+	require.NotNil(t, override, "an accepted override should cover the pull request")
+	require.Equal(t, original.HeadSHA, override.HeadSHA, "the override should name the commit it was accepted on")
+
+	snapshot.update(func(s *ghservice.CodeReviewPullRequestSnapshot) { s.HeadSHA = strings.Repeat("c", 40) })
+	_, err = service.QueueReviewChanged(ctx, ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr})
+	require.NoError(t, err, "a push should schedule another review")
+	override, err = store.GetSizeLimitOverride(ctx, org, pr)
+	require.NoError(t, err, "read the override after the push")
+	require.NotNil(t, override, "the override should still cover the pull request after a push")
+	require.Equal(t, original.HeadSHA, override.HeadSHA, "a later request must not replace the override's origin")
 }
 
 func requireScheduledSizeLimitOverrideContext(t *testing.T, pool *pgxpool.Pool, org, sessionID uuid.UUID, expected *ReviewRequestContext) {

@@ -1,0 +1,1 @@
+DROP TABLE code_review_size_limit_overrides;
