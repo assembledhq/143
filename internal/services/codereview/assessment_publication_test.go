@@ -133,6 +133,10 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 		name         string
 		approval     bool
 		providerWait bool
+		guarded      bool
+		readFails    bool
+		claimFails   bool
+		wantClaims   int
 		oldSummary   bool
 		thirdReview  bool
 		unchanged    bool
@@ -143,6 +147,10 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 		{name: "complete approval receipt needs no correction", approval: true},
 		{name: "failed approval lookup never corrects the body", providerWait: true},
 		{name: "advanced summary is left alone", oldSummary: true},
+		{name: "final repair claims only after verifying the live rolling review", guarded: true, wantClaims: 1, wantPuts: 1},
+		{name: "unavailable live rolling review leaves final repair unclaimed", guarded: true, readFails: true},
+		{name: "a failed claim prevents the corrective write", guarded: true, claimFails: true, wantClaims: 1},
+		{name: "already corrected summary needs no final claim", guarded: true, unchanged: true},
 		{name: "ambiguous restore success is not repeated", putStatus: 503, wantPuts: 1},
 		{name: "third review restores the second review with its first decision in history", thirdReview: true, wantPuts: 1},
 		{name: "unchanged second review settles with its prior marker and history intact", thirdReview: true, unchanged: true},
@@ -161,7 +169,7 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 			if tt.unchanged {
 				visible = withCodeReviewOutputMarker(previousVisibleBody, previousKey)
 			}
-			var puts, lists int
+			var puts, lists, ownedReads, claims int
 			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
 				status := http.StatusOK
 				body := "[]"
@@ -179,15 +187,22 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 						status, body = http.StatusServiceUnavailable, `{"message":"temporarily unavailable"}`
 					}
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews/10"):
+					ownedReads++
 					if tt.oldSummary {
 						visible = withCodeReviewOutputMarker("A newer result.", "newer-output")
 					}
 					raw, err := json.Marshal(githubReviewListItem{ID: 10, User: githubReviewAuthor{Type: "Bot"}, App: githubAppIdentity{ID: 143}, Body: visible})
 					require.NoError(t, err, "marshal the current body on the exact review ID")
 					body = string(raw)
+					if tt.readFails {
+						status, body = http.StatusServiceUnavailable, `{"message":"temporarily unavailable"}`
+					}
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
 				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/reviews/10"):
 					puts++
+					if tt.guarded {
+						require.Equal(t, 1, claims, "the corrective PUT must follow the final claim")
+					}
 					var update map[string]string
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&update), "decode the summary correction")
 					require.Equal(t, map[string]string{"body": withCodeReviewOutputMarker(previousVisibleBody, previousKey)}, update,
@@ -211,14 +226,31 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 			if tt.thirdReview && !tt.unchanged {
 				request.PreviousPublishedBody = previousVisibleBody
 			}
-			result, found, err := submitter.ReconcileLegacyPublication(t.Context(), request)
-			if tt.providerWait || tt.putStatus != 0 {
+			var result SubmitReviewResult
+			var found bool
+			var err error
+			if tt.guarded {
+				result, found, err = submitter.RepairIncompleteApprovalPublication(t.Context(), request, func() error {
+					require.Equal(t, 1, ownedReads, "claim only after the last authenticated review read")
+					require.Zero(t, puts, "claim before applying the correction")
+					claims++
+					if tt.claimFails {
+						return io.ErrClosedPipe
+					}
+					return nil
+				})
+			} else {
+				result, found, err = submitter.ReconcileLegacyPublication(t.Context(), request)
+			}
+			if tt.claimFails {
+				require.ErrorIs(t, err, io.ErrClosedPipe, "propagate the rejected final claim")
+			} else if tt.providerWait || tt.putStatus != 0 || tt.readFails {
 				require.Error(t, err, "surface provider failure for worker retry before retiring the review")
 			} else {
 				require.NoError(t, err, "reconcile persisted GitHub state")
 			}
 			require.Equal(t, tt.approval, found, "only a valid formal receipt confirms approval")
-			if tt.thirdReview {
+			if tt.thirdReview || tt.unchanged {
 				require.True(t, result.SummaryRestored, "the third assessment can settle after verifying the previous review")
 				require.Equal(t, withCodeReviewOutputMarker(previousVisibleBody, previousKey), visible, "preserve the second review and its original decision history")
 			}
@@ -231,6 +263,7 @@ func TestReconcileLegacyPublicationRepairsOnlyMatchingPartialApproval(t *testing
 				require.False(t, found, "a restored body does not imply formal approval")
 				require.True(t, result.SummaryRestored, "the exact restored body and absence of a formal approval should settle recovery")
 			}
+			require.Equal(t, tt.wantClaims, claims, "only an authenticated pending correction can claim a final write")
 			require.Equal(t, tt.wantPuts, puts, "only the original partial approval may trigger a body correction")
 		})
 	}

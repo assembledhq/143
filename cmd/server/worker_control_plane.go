@@ -14,8 +14,8 @@ import (
 )
 
 // Two short-lived connections let a heartbeat proceed alongside lease renewal.
-// Ordinary work, advisory-lock leadership and session executors never use this
-// reserve. These process-local overrides do not change inherited configuration.
+// Legacy review uses this reserve for short lease-bound publication checkpoints.
+// Long-running work and advisory locks use the ordinary pool.
 func workerControlPlanePoolConfig(cfg config.Config) (*pgxpool.Config, error) {
 	if cfg.Mode != "worker" && cfg.Mode != "all" {
 		return nil, nil

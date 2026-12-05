@@ -163,6 +163,9 @@ type scheduledReviewIntent struct {
 	// Intake may arrive between a wake's hydration and dispatch transactions.
 	// Only a locked snapshot refresh clears this marker.
 	NeedsSnapshot bool `json:"needs_snapshot,omitempty"`
+	// Link a retired automatic source for status display when the pending
+	// request still carries its original human provenance.
+	ReplacementStatusSourceID *uuid.UUID `json:"replacement_status_source_id,omitempty"`
 }
 
 func reviewRequestHash(prID uuid.UUID, mode models.CodeReviewRequestMode, context *ReviewRequestContext, force bool) (string, error) {
@@ -281,7 +284,7 @@ func (s *Service) RequestScheduledReview(ctx context.Context, req ScheduleReques
 	}
 	state, err = s.GetSchedule(ctx, req.OrgID, req.PullRequestID)
 	disposition := models.CodeReviewRequestQueued
-	if result.Reused {
+	if result.Reused && result.SessionID != uuid.Nil {
 		disposition = models.CodeReviewRequestJoined
 	}
 	if result.Reused && !result.Deferred {
@@ -382,6 +385,36 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 	result := ReviewRequestedResult{Processed: true, Deferred: true}
 	err := s.scheduling.store.WithLockedPR(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
 		scoped := s.transactionalService(tx)
+		var pending scheduledReviewIntent
+		if state.PendingInput != nil {
+			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
+				return err
+			}
+		}
+		// Prune retired fallback authority before it can force a generation,
+		// revoke another controller or overwrite a new explicit request.
+		if pending.Input.RequestContext != nil && pending.Input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, pending.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				pending = scheduledReviewIntent{}
+				if !input.ExplicitRequest && input.ChangeReason == "" && input.HeadSHA == "" && input.ChangeKey == "" {
+					return nil // wake that was hydrating only the retired intent
+				}
+			}
+		}
+		if input.RequestContext != nil && input.RequestContext.Source == "assessment_fallback" {
+			retired, err := db.DiscardRetiredFullReviewFallback(ctx, tx, state, input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				result = ReviewRequestedResult{Processed: true, Reused: true, IgnoredReason: "source_review_retired"}
+				return nil
+			}
+		}
 		// Legacy full-review joins have no assessment link. Settle them before
 		// replay or generation advancement can retarget their recorded session.
 		if err := db.SettleCompletedFullReviewJoins(ctx, tx, input.OrgID, input.PullRequestID); err != nil {
@@ -430,10 +463,17 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			result = ReviewRequestedResult{IgnoredReason: "review_not_previously_requested"}
 			return nil
 		}
+		// An automated handoff must not replace an already accepted human
+		// request with an automatic retry of the same pull request.
+		preservePendingManual := input.AutomaticRecovery && state.PendingRequestID != nil && reviewAdmissionIsExplicit(pending.Input)
+		// Capture handoff is the only recovery producer whose source is
+		// still active. Assessment fallback starts from a terminal source.
+		retireCaptureSource := preservePendingManual && input.ChangeReason == captureIdentityChangeReason
+		sourceSessionID := input.PriorSessionID
 		// Explicit request identity excludes mutable provider revisions. Redelivery
 		// remains idempotent after a push while genuinely different intent conflicts.
 		var requestID uuid.UUID
-		if input.ExplicitRequest {
+		if input.ExplicitRequest && !preservePendingManual {
 			identity := strings.TrimSpace(input.GitHubDeliveryID)
 			if identity == "" {
 				identity = strings.TrimSpace(input.ChangeKey)
@@ -511,12 +551,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 				return err
 			}
 		}
-		var pending scheduledReviewIntent
-		if state.PendingInput != nil {
-			if err := json.Unmarshal(state.PendingInput, &pending); err != nil {
-				return err
-			}
-		}
 		inputs := reviewSnapshotInputs(snapshot)
 		var latestInputs *scheduledReviewInputs
 		activeFull := latestErr == nil && (latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning)
@@ -575,8 +609,13 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			input.RequestContext = bindSizeLimitOverrideToComparison(input.RequestContext, snapshot)
 		}
 		// Automated updates move the target but preserve a pending explicit request.
-		if pending.Input.ExplicitRequest && !input.ExplicitRequest {
+		if pending.Input.ExplicitRequest && (!input.ExplicitRequest || preservePendingManual) {
 			input.ExplicitRequest = true
+			if preservePendingManual {
+				requesterID = pending.RequesterID
+				input.PriorSessionID = pending.Input.PriorSessionID
+				force = pending.Force
+			}
 			input.AutomaticRecovery = pending.Input.AutomaticRecovery
 			input.GitHubDeliveryID = pending.Input.GitHubDeliveryID
 			input.RequestContext = pending.Input.RequestContext
@@ -645,10 +684,19 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			}
 			force = force || string(before) != string(after)
 		}
+		// A replay already returned its recorded disposition. Joining an active
+		// session is a new admission and must use today's repository policy.
+		policy, err := scoped.policies.ResolveRepositoryReviewPolicy(ctx, input.OrgID, state.RepositoryID)
+		if err != nil {
+			return err
+		}
+		if requestID != uuid.Nil && requesterID != nil && !policy.Config.Enabled {
+			return ErrReviewIneligible
+		}
 		joinIntake := isGitHubReviewIntake(pending.Input, pending.Mode, pending.RequesterID)
-		if !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
-			latestErr == nil && (state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
-			(latest.Status == models.CodeReviewSessionStatusQueued || latest.Status == models.CodeReviewSessionStatusRunning) &&
+		if policy.Config.Enabled && !preservePendingManual && !force && snapshot.State == "open" && (state.PendingInput == nil || joinIntake) &&
+			activeFull && policy.Policy != nil && latest.PolicyID == policy.Policy.ID &&
+			(state.ActiveSessionID == nil || latest.SessionID == *state.ActiveSessionID) &&
 			latest.HeadSHA == snapshot.HeadSHA && latest.BaseSHA == snapshot.BaseSHA && !baseRefChanged {
 			active, err := db.HasActiveCodeReviewSession(ctx, tx, input.OrgID, input.PullRequestID, latest.SessionID, codeReviewJobEnqueueGracePeriod)
 			if err != nil {
@@ -695,7 +743,13 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		if _, err = tx.Exec(ctx, `UPDATE code_review_requests SET target_generation=$3 WHERE org_id=$1 AND pull_request_id=$2 AND status IN ('pending','joined')`, input.OrgID, input.PullRequestID, state.Generation); err != nil {
 			return err
 		}
-		state.PendingInput, err = db.EncodeCodeReviewScheduleInput(scheduledReviewIntent{Input: input, Mode: mode, Force: force, RequesterID: requesterID, Inputs: inputs})
+		intent := scheduledReviewIntent{Input: input, Mode: mode, Force: force, RequesterID: requesterID, Inputs: inputs}
+		if retireCaptureSource {
+			intent.ReplacementStatusSourceID = &sourceSessionID
+		} else if requestID == uuid.Nil {
+			intent.ReplacementStatusSourceID = pending.ReplacementStatusSourceID
+		}
+		state.PendingInput, err = db.EncodeCodeReviewScheduleInput(intent)
 		if err != nil {
 			return err
 		}
@@ -724,13 +778,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			state.RetryAt = nil
 			return nil
 		}
-		policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
-		if err != nil {
-			return err
-		}
-		if requesterID != nil && !policy.Config.Enabled {
-			return ErrReviewIneligible
-		}
 		approved, err := scoped.metadata.HasApprovedByPullRequest(ctx, input.OrgID, input.PullRequestID)
 		if err != nil {
 			return err
@@ -741,7 +788,11 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		applyScheduleWait(state, policy.Config, reviewAdmissionIsExplicit(input), approved, mode, now)
 		// Revoke obsolete target revisions in the same transaction as replacement
 		// intent. Actual thread cancellation follows commit.
-		if latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
+		if retireCaptureSource {
+			if err := db.RevokeScheduledCodeReviews(ctx, tx, input.OrgID, input.PullRequestID, "", &sourceSessionID, state); err != nil {
+				return err
+			}
+		} else if !preservePendingManual && latestErr == nil && (latest.HeadSHA != snapshot.HeadSHA || latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force) {
 			head := snapshot.HeadSHA
 			if latest.BaseSHA != snapshot.BaseSHA || baseRefChanged || analysisChanged || force {
 				head = ""
@@ -987,6 +1038,15 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		if err := json.Unmarshal(current.PendingInput, &intent); err != nil {
 			return err
 		}
+		if intent.Input.RequestContext != nil && intent.Input.RequestContext.Source == "assessment_fallback" {
+			discarded, err := db.DiscardRetiredFullReviewFallback(ctx, tx, current, intent.Input.GitHubDeliveryID)
+			if err != nil {
+				return err
+			}
+			if discarded {
+				return finish()
+			}
+		}
 		// Evidence admission owns these deliberately unhydrated intents. Its
 		// active/context wait must survive this full-review dispatch phase.
 		if intent.Mode == models.CodeReviewRecheck && !intent.Force {
@@ -1011,7 +1071,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 			return wait(now)
 		}
 		scoped := s.transactionalService(tx)
-		policy, err := scoped.policies.ResolvePolicy(ctx, wake.OrgID)
+		policy, err := scoped.policies.EnsureRepositoryReviewPolicy(ctx, wake.OrgID, current.RepositoryID)
 		if err != nil {
 			return err
 		}
@@ -1060,7 +1120,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 		if source == "" {
 			source = models.CodeReviewTriggerSourceAutoPolicy
 		}
-		opts := reviewStartOptions{triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
+		opts := reviewStartOptions{admissionPolicy: &policy, triggerSource: source, forceReassessment: intent.Force, changeKey: fmt.Sprintf("schedule:%d", current.Generation), changeReason: in.ChangeReason, triggeringDisputeID: in.TriggeringDisputeID, automaticRecovery: in.AutomaticRecovery}
 		submitted, err := scoped.metadata.GetLatestSubmittedByPullRequest(ctx, in.OrgID, in.PullRequestID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

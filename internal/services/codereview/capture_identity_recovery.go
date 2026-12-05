@@ -29,7 +29,7 @@ func (s *Service) QueueCapturedIdentityReplacement(ctx context.Context, input Re
 	if err != nil {
 		return ReviewRequestedResult{}, fmt.Errorf("load captured-identity source authorization: %w", err)
 	}
-	input.AutomaticRecovery, err = captureIdentityAutomaticSource(parent.RevisionContext, input.TriggerSource)
+	input.AutomaticRecovery, err = s.recoveryIsAutomatic(ctx, input.OrgID, input.RepositoryID, input.PullRequestID, input.PriorSessionID, parent.RevisionContext, input.TriggerSource)
 	if err != nil {
 		return ReviewRequestedResult{}, fmt.Errorf("decode captured-identity source authorization: %w", err)
 	}
@@ -90,6 +90,18 @@ func retiredCaptureIdentitySource(source models.CodeReviewSessionMetadata) Revie
 // source review into human authorization to bypass pause or approval policy.
 func reviewAdmissionIsExplicit(input ReviewChangedInput) bool {
 	return input.ExplicitRequest && !input.AutomaticRecovery
+}
+
+func (s *Service) recoveryIsAutomatic(ctx context.Context, orgID, repoID, prID, sessionID uuid.UUID, raw json.RawMessage, trigger models.CodeReviewTriggerSource) (bool, error) {
+	automatic, err := captureIdentityAutomaticSource(raw, trigger)
+	if err != nil || !automatic || !s.SchedulingEnabled() {
+		return automatic, err
+	}
+	accepted, err := s.scheduling.store.HasAcceptedReviewRetry(ctx, orgID, repoID, prID, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("read accepted retry authorization: %w", err)
+	}
+	return !accepted, nil
 }
 
 func captureIdentityAutomaticSource(raw json.RawMessage, trigger models.CodeReviewTriggerSource) (bool, error) {

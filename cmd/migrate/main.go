@@ -185,8 +185,8 @@ func verifyInactiveBinaryRollback(ctx context.Context, rawURL string, schema uin
 // inactiveRuntimeSchemaVersion. The package-credential table, review phase
 // constraint, size-limit override flag, automation review actions, and
 // review-history receipt roles leave the inspected caller and lifecycle state intact.
-// This schema-only release supports the expanded tables while they contain no
-// repository revisions or recovered provider approvals.
+// The runtime honors recovered approvals at schema 399. Repository revisions
+// also require the repository-aware management API before this build can serve.
 func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSchema uint) (result error) {
 	// Worker DATABASE_URL values include pool options. Parse them as a pool
 	// configuration so they are not sent to PostgreSQL as runtime parameters;
@@ -252,7 +252,7 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 		return errors.New(refusal)
 	}
 	// Check the physical schema even when the ledger reports an older version.
-	// This runtime cannot honor either kind of history at any ledger version.
+	// A legacy ledger cannot run with verified approvals on the physical schema.
 	var policiesExpanded, approvalsExpanded bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM pg_attribute
@@ -276,7 +276,7 @@ func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSch
 			return errors.New("retained repository review policy revisions require a repository-policy-aware runtime")
 		}
 	}
-	if approvalsExpanded {
+	if approvalsExpanded && expectedSchema < repositoryPolicySchemaVersion {
 		var retained bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM public.code_review_session_metadata WHERE provider_approval_verified

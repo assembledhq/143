@@ -150,6 +150,7 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 		{name: "unstaged outcome cannot acquire publication authority", mode: "unstaged", want: db.ErrCodeReviewAssessmentState},
 		{name: "provider failure keeps original unsent state", change: "provider", want: providerFailure, captures: 1},
 		{name: "changed inputs supersede without sending", change: "inputs", want: errCodeReviewPublicationSuperseded, captures: 1},
+		{name: "repository edit committed during evidence capture supersedes without sending", change: "policy_during", want: errCodeReviewPublicationSuperseded, captures: 1},
 		{name: "lost job lease blocks capture and reservation", change: "lease", want: pgx.ErrNoRows},
 		{name: "generation mismatch blocks capture and reservation", change: "generation_before", want: db.ErrCodeReviewAssessmentState},
 		{name: "submitted head mismatch blocks capture and reservation", change: "head_before", want: db.ErrCodeReviewAssessmentState},
@@ -162,6 +163,12 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 			f.stores.CodeReviews = reviews
 			f.stores.SessionLogs = nil
 			seedSavedReviewResults(t, pool, f)
+			if tt.change == "policy_during" {
+				roster, err := json.Marshal(models.DefaultCodeReviewPolicyConfig().AgentRoster)
+				require.NoError(t, err, "encode the complete test policy roster")
+				_, err = pool.Exec(ctx, `UPDATE code_review_policies SET agent_roster=$3 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.job.PolicyID, roster)
+				require.NoError(t, err, "seed an editable approval policy")
+			}
 			capture := &captureHandoffProbe{result: codereviewsvc.AssessmentInputCaptureResult{Manifest: f.manifest, Policy: models.CodeReviewPolicyRecord{ID: f.job.PolicyID}, Files: []codereviewsvc.PullRequestFile{}}}
 			publisher := &freshnessPublicationPublisher{}
 			lifecycle := &fakeRecheckLifecycle{}
@@ -190,6 +197,14 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 				require.NoError(t, err, "read independently committed state while capture runs")
 				require.Equal(t, models.CodeReviewAssessmentRunning, before.Status, "a first capture must precede publication reservation")
 				require.Equal(t, models.CodeReviewPublicationNotStarted, before.PublicationState, "a provider wait must retain the original unsent fence")
+				if tt.change == "policy_during" {
+					editor, readErr := f.stores.CodeReviews.GetRepositoryReviewPolicy(lockCtx, f.job.OrgID, f.job.RepositoryID)
+					require.NoError(t, readErr, "load the repository edit revision")
+					edit := models.CodeReviewRepositoryPolicyEdit{ExpectedRevision: editor.Revision, Set: map[string]json.RawMessage{"review_instructions": json.RawMessage(`"New policy instructions"`)}}
+					_, err = f.stores.CodeReviews.EditRepositoryReviewPolicy(lockCtx, f.job.OrgID, f.job.RepositoryID, edit, nil, nil)
+					require.NoError(t, err, "commit a repository override while evidence capture holds only the PR lock")
+				}
+
 				if tt.change == "generation_during" {
 					_, err = pool.Exec(lockCtx, `UPDATE code_review_revision_assessments SET generation=generation+1 WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
 					require.NoError(t, err, "simulate loss of exact assessment authority during provider capture")
@@ -230,7 +245,7 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 				err = completeCodeReviewAfterStableDeterministicFailure(callCtx, f.stores, services, zerolog.Nop(), f.job, metadata, models.DefaultCodeReviewPolicyConfig(), models.PullRequest{}, []codereviewsvc.PullRequestFile{}, models.CodeReviewRiskEvaluation{Acceptable: false}, &assessment)
 			default:
 				if tt.change == "lease" || tt.change == "generation_before" || tt.change == "generation_during" || tt.change == "head_before" || tt.mode == "unstaged" {
-					_, _, err = submitFullReviewWithAssessment(callCtx, f.stores, services, f.job, metadata, &assessment, models.CodeReviewDecisionNeedsHumanReview, "original saved review", []codereviewsvc.PullRequestFile{})
+					_, _, err = submitFullReviewWithAssessment(callCtx, f.stores, services, f.job, metadata, &assessment, models.CodeReviewDecisionNeedsHumanReview, "original saved review", []codereviewsvc.PullRequestFile{}, nil)
 				} else {
 					err = resumeStagedFullAssessment(callCtx, f.stores, services, f.job, metadata, assessment, []codereviewsvc.PullRequestFile{})
 				}
@@ -255,7 +270,7 @@ func TestFullAssessmentPublicationCaptureHandoffPostgres(t *testing.T) {
 					wantPublication = models.CodeReviewPublicationNotRequired
 				}
 				require.Equal(t, wantPublication, after.PublicationState, "publisher absence must retain the explicit not_required outcome")
-			} else if tt.change == "inputs" {
+			} else if tt.change == "inputs" || tt.change == "policy_during" {
 				require.Equal(t, models.CodeReviewAssessmentSuperseded, after.Status, "changed unsent inputs must retain the replacement path")
 				require.Equal(t, []uuid.UUID{f.assessment}, lifecycle.fallbacks, "changed unsent inputs must admit replacement exactly once")
 			} else {

@@ -803,6 +803,9 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 			mock.ExpectExec("SELECT pg_advisory_xact_lock").
 				WithArgs(pgx.NamedArgs{"lock_key": "code_review_status_comment:" + orgID.String() + ":" + pullRequestID.String()}).
 				WillReturnResult(pgxmock.NewResult("SELECT", 1))
+			mock.ExpectQuery("(?s)SELECT EXISTS.*legacy_publication.*summary_restored").
+				WithArgs(orgID, pullRequestID, (*uuid.UUID)(nil), &sessionID).
+				WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectCommit()
 			mock.ExpectQuery("(?s)UPDATE code_review_session_metadata.*github_review_id = @github_review_id").
 				WithArgs(pgx.NamedArgs{
@@ -822,7 +825,7 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 			submitter := &capturingCodeReviewSubmitter{
 				submitResult: codereview.SubmitReviewResult{ID: 9001, URL: reviewURL, Body: finalBody},
 			}
-			submission, submitted, err := submitCodeReviewToGitHub(
+			submission, submitted, err := submitCodeReviewToGitHubWithOptions(
 				context.Background(),
 				&Stores{
 					CodeReviews:  db.NewCodeReviewStore(mock),
@@ -838,6 +841,11 @@ func TestSubmitCodeReviewToGitHubUsesPublicationLock(t *testing.T) {
 				models.CodeReviewDecisionNeedsHumanReview,
 				finalBody,
 				[]codereview.PullRequestFile{{Filename: path, Patch: tt.patch}},
+				func(ctx context.Context, _ db.DBTX, request codereview.SubmitReviewRequest) (codereview.SubmitReviewResult, bool, error) {
+					result, err := submitter.SubmitReview(ctx, request)
+					return result, false, err
+				},
+				false,
 			)
 
 			require.NoError(t, err, "GitHub review submission should succeed under the publication lock")
@@ -1634,7 +1642,7 @@ func TestCodeReviewPromptPolicyRouting(t *testing.T) {
 
 	empty := cfg
 	empty.ReviewInstructions = ""
-	require.NotContains(t, codeReviewReviewerPrompt(agentsvc.CodeReviewInputTarget{}, models.PullRequest{}, empty, nil, models.CodeReviewVisualEvidenceSnapshot{}, nil, codeReviewPullRequestContext{}), "<organization_review_instructions>", "empty instructions should omit the organization section")
+	require.NotContains(t, codeReviewReviewerPrompt(agentsvc.CodeReviewInputTarget{}, models.PullRequest{}, empty, nil, models.CodeReviewVisualEvidenceSnapshot{}, nil, codeReviewPullRequestContext{}), "<effective_review_instructions>", "empty instructions should omit the organization section")
 }
 
 func TestCodeReviewOrchestratorPromptIncludesMentionContext(t *testing.T) {
@@ -4612,15 +4620,15 @@ func TestCodeReviewPolicySettingsURL(t *testing.T) {
 		expected    string
 	}{
 		{name: "empty frontend URL omits link", expected: ""},
-		{name: "trims trailing slash", frontendURL: "https://143.dev/", expected: "https://143.dev/code-reviews?tab=policy"},
-		{name: "uses base URL", frontendURL: "https://app.143.dev", expected: "https://app.143.dev/code-reviews?tab=policy"},
+		{name: "trims trailing slash", frontendURL: "https://143.dev/", expected: "https://143.dev/code-reviews?tab=policy&policy_repository_id=00000000-0000-4000-8000-000000000001"},
+		{name: "uses base URL", frontendURL: "https://app.143.dev", expected: "https://app.143.dev/code-reviews?tab=policy&policy_repository_id=00000000-0000-4000-8000-000000000001"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			actual := codeReviewPolicySettingsURL(tt.frontendURL)
+			actual := codeReviewPolicySettingsURL(tt.frontendURL, uuid.MustParse("00000000-0000-4000-8000-000000000001"))
 
 			require.Equal(t, tt.expected, actual, "codeReviewPolicySettingsURL should build stable policy links")
 		})
