@@ -4,7 +4,7 @@
 
 ## Implementation status
 
-The schema, versioned store, and review workers support repository policies and verified GitHub approvals. The repository management API and dashboard follow in the rollout.
+The schema, workers, and management API support repository review policies. Repository writes default to disabled. The dashboard integration is the final step in the stack.
 
 Deploy schema 399 and compatible API and worker binaries before enabling repository writes. Record the compatible release as the minimum rollback target. The [rollback procedure](../self-hosting/inactive-lifecycle-rollback.md) describes the schema and binary constraints.
 

@@ -237,6 +237,7 @@ type CodeReviewHandler struct {
 	policyHistory                codeReviewPolicyHistoryService
 	conditionalRecheckCapability bool
 	reviewHistoryCapability      bool
+	repositoryPolicyWrites       bool
 }
 
 // SetContinuationCapabilities is wired from the server's staged rollout
@@ -742,6 +743,12 @@ func (h *CodeReviewHandler) Get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 500, "CODE_REVIEW_ASSESSMENT_FAILED", "failed to load current review assessments", err)
 		return
 	}
+	snapshot, err := codereviewsvc.LoadDecisionPolicySnapshot(r.Context(), h.store, orgID, item.RepositoryID, item.PolicyID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load the review's policy snapshot", err)
+		return
+	}
+	items[0].PolicySnapshot = &snapshot
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewListItem]{Data: items[0]})
 }
 
@@ -1001,37 +1008,39 @@ func (h *CodeReviewHandler) emitRetryAuditWithDetails(r *http.Request, result co
 }
 
 func (h *CodeReviewHandler) GetPolicy(w http.ResponseWriter, r *http.Request) {
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
 	orgID := middleware.OrgIDFromContext(r.Context())
 	resolved, err := h.store.ResolvePolicy(r.Context(), orgID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load code review policy", err)
 		return
 	}
-	scheduler, ok := h.retryService.(codeReviewSchedulingService)
-	resolved.Capabilities = map[string]bool{"scheduling": ok && scheduler.SchedulingEnabled(),
-		"conditional_recheck": h.conditionalRecheckCapability, "automatic_evidence_recheck": false,
-		"review_history": h.reviewHistoryCapability}
+	resolved.OrgID = &orgID
+	resolved.Capabilities = h.PolicyCapabilities()
+	history, err := h.store.HasRepositoryReviewPolicyHistory(r.Context(), orgID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to check repository policy history", err)
+		return
+	}
+	resolved.Capabilities["repository_policy_history"] = history
+
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewResolvedPolicy]{Data: resolved})
 }
 
 func (h *CodeReviewHandler) ListPolicyVersions(w http.ResponseWriter, r *http.Request) {
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
 	if h.policyHistory == nil {
 		writeError(w, r, http.StatusServiceUnavailable, "CODE_REVIEW_POLICY_HISTORY_UNAVAILABLE", "code review policy history is unavailable")
 		return
 	}
 	orgID := middleware.OrgIDFromContext(r.Context())
-	limit := queryInt(r, "limit", 15)
-	if limit <= 0 || limit > 50 {
-		limit = 15
-	}
-	var beforeVersion *int
-	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
-		parsed, err := strconv.Atoi(rawCursor)
-		if err != nil || parsed <= 0 {
-			writeError(w, r, http.StatusBadRequest, "INVALID_CURSOR", "cursor must be a positive policy version")
-			return
-		}
-		beforeVersion = &parsed
+	beforeVersion, limit, ok := parsePolicyVersionPage(w, r)
+	if !ok {
+		return
 	}
 	page, err := h.policyHistory.List(r.Context(), orgID, beforeVersion, limit)
 	if err != nil {
@@ -1045,18 +1054,15 @@ func (h *CodeReviewHandler) ListPolicyVersions(w http.ResponseWriter, r *http.Re
 }
 
 func (h *CodeReviewHandler) ComparePolicyVersions(w http.ResponseWriter, r *http.Request) {
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
 	if h.policyHistory == nil {
 		writeError(w, r, http.StatusServiceUnavailable, "CODE_REVIEW_POLICY_HISTORY_UNAVAILABLE", "code review policy history is unavailable")
 		return
 	}
-	newerID, err := uuid.Parse(strings.TrimSpace(r.URL.Query().Get("newer_id")))
-	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_NEWER_POLICY_ID", "newer_id must be a valid policy ID")
-		return
-	}
-	olderID, err := uuid.Parse(strings.TrimSpace(r.URL.Query().Get("older_id")))
-	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_OLDER_POLICY_ID", "older_id must be a valid policy ID")
+	newerID, olderID, ok := parsePolicyComparison(w, r)
+	if !ok {
 		return
 	}
 	orgID := middleware.OrgIDFromContext(r.Context())
@@ -1076,6 +1082,13 @@ func (h *CodeReviewHandler) ComparePolicyVersions(w http.ResponseWriter, r *http
 }
 
 func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.Request) {
+	orgID := middleware.OrgIDFromContext(r.Context())
+	if rejectOrganizationPolicyWriteOrg(w, r, orgID) {
+		return
+	}
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
 	if h.policyHistory == nil {
 		writeError(w, r, http.StatusServiceUnavailable, "CODE_REVIEW_POLICY_HISTORY_UNAVAILABLE", "code review policy history is unavailable")
 		return
@@ -1088,8 +1101,7 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 	var req struct {
 		ExpectedVersion *int `json:"expected_version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {
@@ -1101,7 +1113,6 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "user is required")
 		return
 	}
-	orgID := middleware.OrgIDFromContext(r.Context())
 	toRestore, err := h.store.GetPolicyByID(r.Context(), orgID, policyID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1111,16 +1122,20 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 		}
 		return
 	}
+	if toRestore.RepositoryID != nil {
+		writeError(w, r, http.StatusNotFound, "CODE_REVIEW_POLICY_VERSION_NOT_FOUND", "code review policy version not found")
+		return
+	}
 	if (toRestore.ContinuationPolicy.Effective().Enabled && !h.conditionalRecheckCapability) || toRestore.ContinuationPolicy.Effective().AutomaticEvidenceRechecks {
 		writeError(w, r, http.StatusConflict, "CODE_REVIEW_CAPABILITY_UNAVAILABLE", "code review continuation is not available")
 		return
 	}
 	result, err := h.policyHistory.Restore(r.Context(), orgID, policyID, user.ID, *req.ExpectedVersion)
 	if err != nil {
-		var conflict *codereviewsvc.CodeReviewPolicyRestoreConflictError
 		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
 			return
 		}
+		var conflict *codereviewsvc.CodeReviewPolicyRestoreConflictError
 		var validationErr *models.CodeReviewPolicyValidationError
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -1139,7 +1154,10 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewPolicyRestoreResult]{Data: result})
 	resourceID := result.Policy.ID.String()
 	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{
+		"scope":                   "organization",
 		"source":                  "restore",
+		"changed_keys":            result.Policy.ChangedKeys,
+		"repository_versions":     result.Policy.PropagatedRepositoryVersions,
 		"version":                 result.Policy.Version,
 		"expected_version":        *req.ExpectedVersion,
 		"restored_from_policy_id": result.RestoredFrom.ID,
@@ -1150,13 +1168,17 @@ func (h *CodeReviewHandler) RestorePolicyVersion(w http.ResponseWriter, r *http.
 
 func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	orgID := middleware.OrgIDFromContext(r.Context())
-	var req struct {
-		RepositoryID *uuid.UUID                        `json:"repository_id,omitempty"`
-		Config       json.RawMessage                   `json:"config"`
-		Source       models.CodeReviewPolicyEditSource `json:"source,omitempty"`
+	if rejectOrganizationPolicyWriteOrg(w, r, orgID) {
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_BODY", "invalid request body")
+	if rejectRepositoryPolicyScope(w, r, organizationPolicyScopeHints{}) {
+		return
+	}
+	var req struct {
+		Config json.RawMessage                   `json:"config"`
+		Source models.CodeReviewPolicyEditSource `json:"source,omitempty"`
+	}
+	if !decodeOrganizationPolicyRequest(w, r, r.Body, &req, "INVALID_BODY", "invalid request body") {
 		return
 	}
 	if req.Source == "" {
@@ -1164,10 +1186,6 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := req.Source.Validate(); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_SOURCE", "invalid policy edit source", err)
-		return
-	}
-	if req.RepositoryID != nil {
-		writeError(w, r, http.StatusBadRequest, "CODE_REVIEW_POLICY_SCOPE_UNSUPPORTED", "code review policy applies to all repositories")
 		return
 	}
 	var config models.CodeReviewPolicyConfig
@@ -1192,25 +1210,12 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	_, reviewInstructionsSupplied := supplied["review_instructions"]
 	_, automatedApprovalPolicySupplied := supplied["automated_approval_policy"]
-	if !reviewInstructionsSupplied || !automatedApprovalPolicySupplied {
-		current, err := h.store.ResolvePolicy(r.Context(), orgID)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "CODE_REVIEW_POLICY_LOAD_FAILED", "failed to load code review policy", err)
-			return
-		}
-		if !reviewInstructionsSupplied {
-			config.ReviewInstructions = current.Config.ReviewInstructions
-		}
-		if !automatedApprovalPolicySupplied {
-			config.AutomatedApprovalPolicy = current.Config.AutomatedApprovalPolicy
-		}
-	}
 	user := middleware.UserFromContext(r.Context())
 	if user == nil {
 		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "user is required")
 		return
 	}
-	record, err := h.store.SavePolicy(r.Context(), orgID, config, &user.ID)
+	record, err := h.store.SavePolicyPreservingPromptFields(r.Context(), orgID, config, reviewInstructionsSupplied, automatedApprovalPolicySupplied, &user.ID)
 	if err != nil {
 		if writePolicyWriteBusy(w, r, err) || writePolicyInheritanceConflict(w, r, err, nil) {
 			return
@@ -1224,7 +1229,7 @@ func (h *CodeReviewHandler) PutPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, models.SingleResponse[models.CodeReviewPolicyRecord]{Data: record})
-	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"source": req.Source, "version": record.Version, "review_instructions_runes": utf8.RuneCountInString(record.ReviewInstructions), "automated_approval_policy_runes": utf8.RuneCountInString(record.AutomatedApprovalPolicy)})
+	details := marshalAuditDetails(*zerolog.Ctx(r.Context()), map[string]any{"scope": "organization", "source": req.Source, "version": record.Version, "changed_keys": record.ChangedKeys, "repository_versions": record.PropagatedRepositoryVersions, "review_instructions_runes": utf8.RuneCountInString(record.ReviewInstructions), "automated_approval_policy_runes": utf8.RuneCountInString(record.AutomatedApprovalPolicy)})
 	resourceID := record.ID.String()
 	emitUserAudit(h.audit, r, models.AuditActionCodeReviewPolicyUpdated, models.AuditResourceCodeReviewPolicy, &resourceID, details)
 }

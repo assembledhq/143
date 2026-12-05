@@ -340,6 +340,8 @@ func TestInternalCodeReviewHandler_PolicyFallsBackToDefault(t *testing.T) {
 	t.Parallel()
 
 	fx := newInternalCodeReviewFixture(t, models.AgentCapabilityReviewFeedback)
+	publicCapabilities := map[string]bool{"repository_policy_writes": true, "review_history": true}
+	fx.handler.SetPolicyCapabilities(func() map[string]bool { return publicCapabilities })
 	fx.mock.ExpectQuery("FROM code_review_policies").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{
@@ -353,13 +355,11 @@ func TestInternalCodeReviewHandler_PolicyFallsBackToDefault(t *testing.T) {
 	fx.handler.Policy(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code, "policy should resolve: %s", rec.Body.String())
-	var resp struct {
-		Data struct {
-			Source string `json:"source"`
-		} `json:"data"`
-	}
+	var resp models.SingleResponse[models.CodeReviewResolvedPolicy]
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), "policy response should be JSON")
 	require.Equal(t, "default", resp.Data.Source, "orgs without a saved policy should resolve the default config")
+	require.Equal(t, map[string]bool{"repository_policy_writes": false, "review_history": true}, resp.Data.Capabilities, "the agent's organization read must not advertise a repository writer")
+	require.True(t, publicCapabilities["repository_policy_writes"], "the agent response must leave public write availability intact")
 	require.NoError(t, fx.mock.ExpectationsWereMet(), "policy should query the active org policy")
 }
 
@@ -499,6 +499,39 @@ func TestInternalCodeReviewHandler_WriteGrantAlsoReadsPolicyButNotHistory(t *tes
 	fx.handler.List(listRec, listReq)
 	require.Equal(t, http.StatusForbidden, listRec.Code, "the write grant alone should not open the review history reads")
 	require.NoError(t, fx.mock.ExpectationsWereMet(), "only the policy read should reach the database")
+}
+
+func TestInternalUpdatePolicyScopesInheritanceConflicts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		ownConflict bool
+	}{
+		{name: "a sibling conflict reveals no repository details"},
+		{name: "a mixed conflict includes only the session repository", ownConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newInternalCodeReviewWriteFixture(t)
+			issues := []db.CodeReviewPolicyInheritanceIssue{{RepositoryID: uuid.New(), Field: "agent_roster.reviewer_count"}}
+			visible := []db.CodeReviewPolicyInheritanceIssue{}
+			if tc.ownConflict {
+				visible = append(visible, db.CodeReviewPolicyInheritanceIssue{RepositoryID: fx.repoID, Field: "automated_approval_policy"})
+				issues = append(issues, visible...)
+			}
+			fx.mock.ExpectQuery("FROM code_review_policies").WithArgs(pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows(internalCodeReviewPolicyColumns).
+					AddRow(internalCodeReviewPolicyRow(fx.orgID, 2, "Current instructions", "Current guidance")...))
+			fx.mock.ExpectBegin().WillReturnError(&db.CodeReviewPolicyInheritanceConflict{Repositories: issues})
+			rec := httptest.NewRecorder()
+			fx.handler.UpdatePolicy(rec, newUpdatePolicyRequest(t, fx, `{"config":{"enabled":true},"expected_version":2,"reason":"Adjust review settings"}`))
+			require.Equal(t, http.StatusConflict, rec.Code, "a conflict anywhere must reject the organization write")
+			want, err := json.Marshal(visible)
+			require.NoError(t, err, "encode visible conflicts")
+			require.JSONEq(t, `{"error":{"code":"CODE_REVIEW_POLICY_INHERITANCE_CONFLICT","message":"the organization policy would invalidate repository policies","details":{"repositories":`+string(want)+`}}}`, rec.Body.String(), "agent response should include only the bound repository")
+			require.NoError(t, fx.mock.ExpectationsWereMet(), "a rejected write should end at the store error")
+		})
+	}
 }
 
 func TestInternalCodeReviewHandler_UpdatePolicyVersionConflict(t *testing.T) {
