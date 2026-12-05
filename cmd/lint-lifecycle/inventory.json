@@ -5898,16 +5898,16 @@
     },
     {
       "id": "internal/services/agent/automation_turn.go:Orchestrator.endCancelledAutomationTurn",
-      "source_sha256": "d187f6391d44f7e8babc4b8973d784b4ac96b702962d82f734dc95d98ce6974b",
+      "source_sha256": "a6256d20035d06942fb51a40d2a647deeccae8b3c2af0d017fc9f1bf4a074d99",
       "operation": "settle cancelled automation checkpoint/session/thread/phase",
       "owner": "Orchestrator in internal/services/agent",
-      "predicate": "Optional provenance checkpoint first; installedKey only if checkpointPublished. endAutomationAttempt callback uses generic session UpdateTurnComplete; primary thread completion uses automation attempt fence; detached phase terminalization afterward.",
+      "predicate": "Optional provenance checkpoint first; installedKey only if checkpointPublished. endAutomationAttempt callback uses generic session UpdateTurnComplete with the session-level (parent) conversation ID; the result marker and the fenced primary thread completion carry the executing thread's own conversation ID; detached phase terminalization afterward.",
       "lock": "Automation end wrapper owns domain transaction, callback inherits tx-bound session store; checkpoint/thread/phase are separate bounded operations.",
       "stale_result": "Failure logs/returns; callback lacks shared epoch proof even where domain attempt is exact. Checkpoint failure cannot justify installing unproven key.",
       "classification": "unfenced-needs-conversion",
       "migration": "0a: retain exact run/attempt/checkpoint provenance; compose explicit shared projection fence in same domain transaction and independently gate checkpoint before publication. Stale own receipt settlement skips current session/thread/checkpoint/phase projection.",
       "evidence": [
-        "internal/services/agent/automation_turn.go:1075",
+        "internal/services/agent/automation_turn.go:1102",
         "Discovered: boundary-caller, indirect-caller",
         "Boundary/call candidate: o.completeAutomationThreadTurn -> internal/services/agent/automation_turn.go:Orchestrator.completeAutomationThreadTurn",
         "Boundary/call candidate: o.completeAutomationThreadTurn -> internal/worker/handlers.go:completeAutomationThreadTurn",
@@ -6866,7 +6866,7 @@
     },
     {
       "id": "internal/services/agent/orchestrator.go:Orchestrator.handleCancelledSession",
-      "source_sha256": "37ea430c88aba5f841b073ae4d844ea7c0b75b0237064b5d7b1bf6677dfb8259",
+      "source_sha256": "18ca25e054101edccb620298c2d43f5a9fb8a8f07c847f6671d43fbabfff866d",
       "operation": "cancelled runtime checkpoint and idle/cancelled projection",
       "owner": "Orchestrator in internal/services/agent",
       "predicate": "Job token obtained; snapshot then fenced PublishCheckpoint; ordinary turn-complete/activity fallback may generic cancelled, primary mirrored only for a turn that ran on the primary thread. A thread-scoped (tab) turn keeps the parent conversation ID on session-level checkpoint/turn writes and leaves its own thread to the caller. Automation has endCancelledAutomationTurn.",

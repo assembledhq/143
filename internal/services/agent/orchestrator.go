@@ -9257,7 +9257,7 @@ func (o *Orchestrator) handleCancelledSession(ctx context.Context, session *mode
 		// Per-target turn: a cancelled attempt publishes its checkpoint with
 		// provenance (review incomplete) and ends with a cancelled marker in
 		// the same transaction as the status write.
-		o.endCancelledAutomationTurn(bgCtx, automationTurn, session, sessionAgentSessionID, snapshotKey, snapshotSize, turnNumber, activityExecution, log)
+		o.endCancelledAutomationTurn(bgCtx, automationTurn, session, sessionAgentSessionID, agentSessionID, snapshotKey, snapshotSize, turnNumber, activityExecution, log)
 		return
 	}
 	if snapshotKey != "" {
