@@ -91,11 +91,12 @@ migrations. The reverted runtime includes schema 393 for package-registry
 credentials, schema 394 for the workspace-preparation phase, schema 395 for
 applied size-limit overrides, schema 396 for automation comment updates,
 schema 397 for review-history receipt roles, and schema 398 for automation
-inline reviews. It retains the normal migration runner.
+inline reviews, and schema 399 for repository code review policies. It retains
+the normal migration runner.
 
-For this source revert, `migrate up` checks clean schemas 392 through 398 for disabled
+For this source revert, `migrate up` checks clean schemas 392 through 399 for disabled
 participation and absence of incompatible lifecycle/caller history before making
-changes. It verifies the same inactive-state conditions at clean schema 398 after
+changes. It verifies the same inactive-state conditions at clean schema 399 after
 migration, including on fresh installations and no-change runs. Unsupported later
 schemas fail closed. These checks do not disable activation or delete retained
 history. A refusal requires investigation; do not bypass it or run down migrations.
@@ -133,3 +134,140 @@ If an older release is already running with an incompatible grant, restore a
 schema-398-compatible release, clean up the grants, and verify the remaining
 actions on a fresh run before attempting the rollback again. Keep existing
 receipts throughout recovery so pending and uncertain sends can be reconciled.
+
+
+### Rolling back a release with repository code review policies
+
+Migration 399 tries to lock the repository, review metadata, and policy tables
+as one set. It releases any partial set before retrying, for up to 30 seconds.
+After acquiring the locks it holds them through commit. Allow for the time
+to validate constraints and build policy indexes. The downgrade history scan
+has a separate 30-second statement timeout while it holds exclusive locks.
+
+The schema-only app release checks for retained repository revisions and verified
+historical approvals in its migration preflight. The normal fleet deploy runs
+that app check before rolling the workers. A worker-only deploy skips the app
+migrator, and its schema check does not establish runtime compatibility. Choose
+a worker image that understands the retained history before rolling back workers
+on their own. Record a compatible worker rollback target before activating
+repository writes or verified historical approval recovery.
+
+Deploy schema 399 and the repository-policy-aware API and workers before enabling
+`CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED`. All serving API writers and workers
+must use the same policy locks so a new GitHub approval observes a committed edit.
+Workers must also recover the original verdict saved before a GitHub send.
+Record that compatible release as the minimum rollback target. If an older
+worker published before saving its verdict, recovery verifies the GitHub App
+and review identity, links the existing review, and leaves the local verdict
+unknown. A verified GitHub approval for the assessed commit counts as a prior
+approval when scheduling reviews. If an older worker updated a rolling approval
+summary, recovery also verifies the separate formal approval on that commit.
+If the receipt cannot be verified, inspect the pending attempt before requesting
+a replacement.
+
+To pause repository editing, set `CODE_REVIEW_REPOSITORY_POLICY_WRITES_ENABLED=false`
+on the serving API. Keep schema 399 and a compatible API and workers so new
+reviews still honor repository overrides and historical decisions remain readable.
+
+The binary-only procedure above requires schema 392 or 393. Older source releases
+refuse schema 399. Migration 399 down refuses to alter the schema once a repository
+revision exists (including a reset) or a worker has recovered a verified historical
+approval. Select a rollback release that can resolve repository policy, apply
+organization changes to customized repositories, authorize historical reads by
+scope and honor recovered approvals.
+
+Migration 399 retries its table locks together for up to 30 seconds in either
+direction. Between attempts it releases every partial lock so existing reviews
+and repository deletions can finish.
+
+#### Recovering a dirty ledger after a migration 399 refusal
+
+Use this procedure when migration 399 exhausts its lock attempts
+(`lock_not_available`, SQLSTATE `55P03`), when a shorter connection-level
+`statement_timeout` cancels the lock retry block during up or down
+(`query_canceled`, SQLSTATE `57014`), or when the down history guard times out or
+refuses to drop durable history.
+
+For `57014`, use PostgreSQL's error context to confirm where the statement timed
+out. A lock retry can report `pg_sleep(0.05)` in the
+`acquire_review_policy_locks` block. A downgrade history timeout identifies a
+query checking for retained repository revisions or verified approvals. Use the
+matching recovery case below after you verify the physical schema and dirty
+ledger. Investigate a cancellation whose source is unclear before changing the
+ledger.
+
+The migration rolls back its physical changes, and the migration runner leaves
+its attempted target marked dirty. Address lock contention before retrying an
+upgrade. Retain the compatible runtime after a timed-out downgrade guard until
+you can inspect the history.
+
+1. Pause migration and deployment jobs and wait for the failed migrator to exit.
+   Confirm the failed command and initial clean schema version in the migration
+   logs. Inspect the ledger and both table definitions in a read-only `psql` session.
+
+   ```sql
+   SELECT version, dirty FROM public.schema_migrations;
+   \d+ public.code_review_policies
+   \d+ public.code_review_session_metadata
+   ```
+
+2. Expect exactly one dirty ledger row and confirm which schema remains
+   physically installed. Compare the definitions with
+   [migration 399](../../migrations/000399_repository_code_review_policy.up.sql)
+   and its [down migration](../../migrations/000399_repository_code_review_policy.down.sql).
+
+   - **Up exhausted its lock attempts or timed out during lock acquisition.** Expect dirty version 399 and physical
+     schema 398. The prior `chk_code_review_policies_active_org_scope` constraint
+     must be present. Every column, index and constraint introduced by 399 must
+     be absent on both tables.
+   - **Down exhausted its lock attempts, timed out during lock acquisition or its history check, or refused to drop durable history.**
+     Expect dirty version 398 and unchanged physical schema 399. Verify the three added
+     policy columns, four validated policy constraints, and two valid indexes.
+     Confirm `chk_code_review_policies_active_org_scope` is absent. On the
+     metadata table, confirm `provider_approval_verified`, its false default,
+     and the `chk_code_review_metadata_verified_provider_approval` check.
+     Migration 399 adds this check as `NOT VALID` because all existing rows
+     already satisfy it. PostgreSQL enforces it on new writes.
+
+     For a durable-history refusal, also confirm that the matching check below
+     returns true. Retain the compatible runtime and the expanded schema.
+
+     ```sql
+     SELECT EXISTS (SELECT 1 FROM public.code_review_policies
+                    WHERE repository_overrides IS NOT NULL) AS has_modern_history;
+     SELECT EXISTS (SELECT 1 FROM public.code_review_session_metadata
+                    WHERE provider_approval_verified) AS has_recovered_approval;
+     ```
+
+   Investigate any other error, ledger state, or table definition before
+   changing the ledger.
+
+3. Once these checks match, use a migration maintenance connection to restore
+   the ledger to the schema actually present. Begin a transaction and lock the
+   ledger table.
+
+   ```sql
+   BEGIN;
+   LOCK TABLE public.schema_migrations IN EXCLUSIVE MODE;
+   ```
+
+   For confirmed physical schema 398 after a failed upgrade, run:
+
+   ```sql
+   UPDATE public.schema_migrations SET version = 398, dirty = false
+   WHERE version = 399 AND dirty RETURNING version, dirty;
+   ```
+
+   For confirmed physical schema 399 after a failed downgrade, run:
+
+   ```sql
+   UPDATE public.schema_migrations SET version = 399, dirty = false
+   WHERE version = 398 AND dirty RETURNING version, dirty;
+   ```
+
+   Commit only if the update returns exactly one row with the verified physical
+   version and `dirty = false`. Otherwise run `ROLLBACK` and investigate.
+   Read back the clean ledger before resuming migration jobs. For a failed
+   upgrade, retry `migrate up` when contention clears. For a failed downgrade,
+   keep a release compatible with schema 399 running and confirm that any
+   retained history or approval evidence is still present.

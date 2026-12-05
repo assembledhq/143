@@ -87,6 +87,7 @@ func TestBinaryRollbackRequiresPinnedInactiveMode(t *testing.T) {
 		{name: "missing guard", extra: "BINARY_ROLLBACK_GUARD_TAG=", wantError: true},
 		{name: "missing schema", extra: "BINARY_ROLLBACK_SCHEMA_VERSION=", wantError: true},
 		{name: "future schema", extra: "BINARY_ROLLBACK_SCHEMA_VERSION=394", wantError: true},
+		{name: "repository policy schema", extra: "BINARY_ROLLBACK_SCHEMA_VERSION=399", wantError: true},
 		{name: "older schema", extra: "BINARY_ROLLBACK_SCHEMA_VERSION=391", wantError: true},
 		{name: "schema suffix", extra: "BINARY_ROLLBACK_SCHEMA_VERSION=393x", wantError: true},
 		{name: "same image", extra: "TAG=$BINARY_ROLLBACK_GUARD_TAG", wantError: true},

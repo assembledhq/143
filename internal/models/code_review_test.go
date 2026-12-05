@@ -1082,20 +1082,36 @@ func TestCodeReviewPolicyConfig_ValidateReturnsStructuredAdvancedFields(t *testi
 func TestCodeReviewPolicyEditSource_Validate(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name    string
-		value   CodeReviewPolicyEditSource
-		wantErr bool
-	}{{name: "manual", value: CodeReviewPolicyEditSourceManual}, {name: "example", value: CodeReviewPolicyEditSourceExample}, {name: "reset", value: CodeReviewPolicyEditSourceReset}, {name: "invalid", value: "prompt text", wantErr: true}}
+		name          string
+		value         CodeReviewPolicyEditSource
+		orgErr        bool
+		repositoryErr bool
+	}{
+		{name: "manual", value: CodeReviewPolicyEditSourceManual},
+		{name: "example", value: CodeReviewPolicyEditSourceExample},
+		{name: "reset", value: CodeReviewPolicyEditSourceReset},
+		{name: "mixed repository provenance", value: CodeReviewPolicyEditSourceMixed, orgErr: true},
+		{name: "invalid", value: "prompt text", orgErr: true, repositoryErr: true},
+	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := tt.value.Validate()
-			if tt.wantErr {
-				require.Error(t, err, "unknown edit sources should be rejected")
-				return
-			}
-			require.NoError(t, err, "known privacy-safe edit sources should validate")
+			require.Equal(t, tt.orgErr, tt.value.Validate() != nil, "organization edits retain the original audit source vocabulary")
+			require.Equal(t, tt.repositoryErr, tt.value.ValidateRepository() != nil, "repository edits can record mixed provenance")
 		})
 	}
+}
+
+func TestCodeReviewPolicyAggregateValidationHandlesShortReasoningEfforts(t *testing.T) {
+	t.Parallel()
+	config := DefaultCodeReviewPolicyConfig()
+	config.AgentRoster.ReviewerReasoningEfforts = []ReasoningEffort{ReasoningEffortHigh}
+
+	var messages []string
+	config.validateFields(func(err error) bool {
+		messages = append(messages, err.Error())
+		return true
+	})
+	require.Equal(t, []string{"reviewer_reasoning_efforts must match the number of ranked models"},
+		messages, "aggregate validation reports the shape mismatch and safely checks the remaining reviewers")
 }
