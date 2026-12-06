@@ -17,11 +17,12 @@ func TestExecutorRetentionEnvironment(t *testing.T) {
 		retention   time.Duration
 		batchSize   int
 		timeout     time.Duration
+		listTimeout time.Duration
 		wantErr     bool
 	}{
-		{name: "default evidence window and bounded cadence", interval: 5 * time.Minute, retention: 24 * time.Hour, batchSize: 100, timeout: 30 * time.Second},
-		{name: "operator overrides", environment: map[string]string{"SESSION_EXECUTOR_GC_INTERVAL": "10m", "SESSION_EXECUTOR_RETENTION": "72h", "SESSION_EXECUTOR_GC_BATCH_SIZE": "25", "SESSION_EXECUTOR_GC_TIMEOUT": "15s"}, interval: 10 * time.Minute, retention: 72 * time.Hour, batchSize: 25, timeout: 15 * time.Second},
-		{name: "operator disables collection", environment: map[string]string{"SESSION_EXECUTOR_GC_INTERVAL": "0"}, retention: 24 * time.Hour, batchSize: 100, timeout: 30 * time.Second},
+		{name: "default evidence window and bounded cadence", interval: 5 * time.Minute, retention: 24 * time.Hour, batchSize: 100, timeout: 30 * time.Second, listTimeout: 2 * time.Minute},
+		{name: "operator overrides", environment: map[string]string{"SESSION_EXECUTOR_GC_INTERVAL": "10m", "SESSION_EXECUTOR_RETENTION": "72h", "SESSION_EXECUTOR_GC_BATCH_SIZE": "25", "SESSION_EXECUTOR_GC_TIMEOUT": "15s", "SESSION_EXECUTOR_GC_LIST_TIMEOUT": "4m"}, interval: 10 * time.Minute, retention: 72 * time.Hour, batchSize: 25, timeout: 15 * time.Second, listTimeout: 4 * time.Minute},
+		{name: "operator disables collection", environment: map[string]string{"SESSION_EXECUTOR_GC_INTERVAL": "0"}, retention: 24 * time.Hour, batchSize: 100, timeout: 30 * time.Second, listTimeout: 2 * time.Minute},
 		{name: "invalid retention is rejected", environment: map[string]string{"SESSION_EXECUTOR_RETENTION": "yesterday"}, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -44,6 +45,7 @@ func TestExecutorRetentionEnvironment(t *testing.T) {
 			require.Equal(t, tt.retention, cfg.SessionExecutorRetention, "operator evidence retention window should be honored")
 			require.Equal(t, tt.batchSize, cfg.SessionExecutorGCBatchSize, "operator candidate limit should be honored")
 			require.Equal(t, tt.timeout, cfg.SessionExecutorGCTimeout, "operator pass deadline should be honored")
+			require.Equal(t, tt.listTimeout, cfg.SessionExecutorGCListTimeout, "operator listing deadline should be honored")
 		})
 	}
 }

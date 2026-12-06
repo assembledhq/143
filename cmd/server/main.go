@@ -1386,10 +1386,11 @@ func configureExecutorContainerGC(svc *worker.Services, cfg *config.Config, pool
 		return fmt.Errorf("executor container retention requires Docker and database clients")
 	}
 	gc, err := worker.NewExecutorContainerGC(dockerCli, db.NewSessionExecutorStore(pool), worker.ExecutorContainerGCConfig{
-		Interval:  cfg.SessionExecutorGCInterval,
-		Retention: cfg.SessionExecutorRetention,
-		BatchSize: cfg.SessionExecutorGCBatchSize,
-		Timeout:   cfg.SessionExecutorGCTimeout,
+		Interval:    cfg.SessionExecutorGCInterval,
+		Retention:   cfg.SessionExecutorRetention,
+		BatchSize:   cfg.SessionExecutorGCBatchSize,
+		Timeout:     cfg.SessionExecutorGCTimeout,
+		ListTimeout: cfg.SessionExecutorGCListTimeout,
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("configure executor container retention: %w", err)

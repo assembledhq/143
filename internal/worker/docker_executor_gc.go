@@ -32,7 +32,12 @@ type ExecutorContainerGCConfig struct {
 	Interval  time.Duration
 	Retention time.Duration
 	BatchSize int
-	Timeout   time.Duration
+	// Timeout bounds inspection, ownership checks, and removal after listing.
+	Timeout time.Duration
+	// ListTimeout bounds the Docker inventory listing on its own. Listing cost
+	// grows with the stopped-container backlog, so it must not consume the
+	// pass deadline: once it did, a large backlog failed every pass and grew.
+	ListTimeout time.Duration
 }
 
 // ExecutorContainerGC removes only old, stopped executor containers with
@@ -51,7 +56,7 @@ func NewExecutorContainerGC(client executorContainerGCClient, store executorCont
 	if client == nil || store == nil {
 		return nil, fmt.Errorf("executor container retention requires Docker and database clients")
 	}
-	if cfg.Interval <= 0 || cfg.Retention <= 0 || cfg.BatchSize <= 0 || cfg.BatchSize > 1000 || cfg.Timeout <= 0 {
+	if cfg.Interval <= 0 || cfg.Retention <= 0 || cfg.BatchSize <= 0 || cfg.BatchSize > 1000 || cfg.Timeout <= 0 || cfg.ListTimeout <= 0 {
 		return nil, fmt.Errorf("executor container retention requires positive durations and a batch size between 1 and 1000")
 	}
 	return &ExecutorContainerGC{client: client, store: store, cfg: cfg, logger: logger}, nil
@@ -87,26 +92,20 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	defer g.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
-	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	listed, err := g.listExitedExecutors(ctx)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
+	defer cancel()
 	// Leave time for ownership checks and removals even when inspection of one
 	// candidate stalls. Discarding a fully inspected batch at every deadline
 	// would prevent cleanup from making progress under daemon pressure.
 	inventoryCtx, inventoryCancel := context.WithTimeout(ctx, max(g.cfg.Timeout/2, time.Nanosecond))
 	defer inventoryCancel()
-	listed, err := g.client.ContainerList(inventoryCtx, container.ListOptions{
-		All: true,
-		Filters: filters.NewArgs(
-			filters.Arg("label", "com.143.role=session-executor"),
-			filters.Arg("status", "exited"),
-		),
-	})
-	if err != nil {
-		return fmt.Errorf("list exited executor containers: %w", err)
-	}
 	slices.SortFunc(listed, func(a, b container.Summary) int { return strings.Compare(a.ID, b.ID) })
 	start, _ := slices.BinarySearchFunc(listed, g.cursor, func(c container.Summary, id string) int { return strings.Compare(c.ID, id) })
 	for start < len(listed) && listed[start].ID <= g.cursor {
@@ -205,6 +204,24 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 			Msg("removed retained terminal executor container")
 	}
 	return errors.Join(failures...)
+}
+
+// listExitedExecutors lists the whole local inventory under its own deadline
+// so the per-pass budget stays available for inspection and removal.
+func (g *ExecutorContainerGC) listExitedExecutors(ctx context.Context) ([]container.Summary, error) {
+	listCtx, cancel := context.WithTimeout(ctx, g.cfg.ListTimeout)
+	defer cancel()
+	listed, err := g.client.ContainerList(listCtx, container.ListOptions{
+		All: true,
+		Filters: filters.NewArgs(
+			filters.Arg("label", "com.143.role=session-executor"),
+			filters.Arg("status", "exited"),
+		),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list exited executor containers: %w", err)
+	}
+	return listed, nil
 }
 
 func (g *ExecutorContainerGC) retainedWorker(ctx context.Context) (string, error) {
