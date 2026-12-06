@@ -1019,6 +1019,15 @@ else
   esac
   LOG_MAX_FILE="5"
   LOG_ROTATION_READY=1
+  # Workers also bound the host's /var/log/syslog: install-log-rotation.sh
+  # --host-syslog runs the sibling install-syslog-limits.sh (logrotate size
+  # cap, hourly logrotate timer, rsyslog per-process rate limit). The sibling
+  # is deliberately not in WORKER_DOCKER_DAEMON_FINGERPRINT_FILES: it never
+  # restarts docker or touches sandboxes, so routine deploys may roll it.
+  LOG_ROTATION_HOST_SYSLOG_ARG=""
+  if [ "$ROLE" = "worker" ]; then
+    LOG_ROTATION_HOST_SYSLOG_ARG=" --host-syslog"
+  fi
 
   # Sync install-log-rotation.sh: stage to .new, atomic rename. Same ETXTBSY
   # avoidance as sandbox-firewall.sh — a lingering FD on the old inode would
@@ -1049,6 +1058,20 @@ else
     fi
   fi
 
+  # Stage the worker syslog helper the same way (.new + atomic rename). A
+  # failed sync leaves the previous copy, if any, and the docker log rotation
+  # below still runs.
+  if [ "$LOG_ROTATION_READY" -eq 1 ] && [ "$ROLE" = "worker" ]; then
+    if ! { scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/install-syslog-limits.sh" \
+             deploy@"$HOST":/opt/143/deploy/scripts/install-syslog-limits.sh.new \
+           && ssh "${SSH_OPTS[@]}" deploy@"$HOST" \
+             "mv /opt/143/deploy/scripts/install-syslog-limits.sh.new /opt/143/deploy/scripts/install-syslog-limits.sh \
+              && chmod +x /opt/143/deploy/scripts/install-syslog-limits.sh \
+              || { rm -f /opt/143/deploy/scripts/install-syslog-limits.sh.new; exit 1; }"; }; then
+      echo "WARNING: install-syslog-limits.sh sync failed; host syslog limits use the copy already on $HOST, if any."
+    fi
+  fi
+
   if [ "$LOG_ROTATION_READY" -eq 1 ]; then
     echo "Ensuring docker log rotation (max-size=$LOG_MAX_SIZE, max-file=$LOG_MAX_FILE)..."
     # `sudo -n` so missing-sudoers fails fast instead of hanging on a password
@@ -1057,7 +1080,7 @@ else
     # or database rollout itself.
     run_log_rotation() {
       ssh "${SSH_OPTS[@]}" deploy@"$HOST" \
-        "sudo -n /opt/143/deploy/scripts/install-log-rotation.sh $LOG_MAX_SIZE $LOG_MAX_FILE"
+        "sudo -n /opt/143/deploy/scripts/install-log-rotation.sh $LOG_MAX_SIZE $LOG_MAX_FILE$LOG_ROTATION_HOST_SYSLOG_ARG"
     }
     if ! run_log_rotation; then
       echo "install-log-rotation.sh failed under deploy+sudo; trying no-teardown deploy sudoers repair..."

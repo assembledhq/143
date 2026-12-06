@@ -12,15 +12,38 @@
 # in /etc/sudoers.d/99-deploy so the deploy user can call it with no
 # password and no broader privileges.
 #
+# With --host-syslog (worker deploys), it first runs the sibling
+# install-syslog-limits.sh to bound the host's /var/log/syslog. That runs
+# here because this script is the deploy user's existing sudo entry point on
+# already-provisioned hosts. The syslog step never restarts docker, and its
+# failure is reported without blocking the daemon.json update.
+#
 # Usage:
-#   install-log-rotation.sh <max-size> <max-file>
+#   install-log-rotation.sh <max-size> <max-file> [--host-syslog]
 # Example:
-#   install-log-rotation.sh 100m 5
+#   install-log-rotation.sh 100m 5 --host-syslog
 
 set -euo pipefail
 
 MAX_SIZE="${1:?max-size required (e.g. 100m)}"
 MAX_FILE="${2:?max-file required (e.g. 5)}"
+HOST_SYSLOG="${3:-}"
+case "$HOST_SYSLOG" in
+  ""|--host-syslog) ;;
+  *)
+    echo "Usage: $0 <max-size> <max-file> [--host-syslog]" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$HOST_SYSLOG" = "--host-syslog" ]; then
+  SYSLOG_LIMITS="$(dirname "${BASH_SOURCE[0]}")/install-syslog-limits.sh"
+  if [ ! -f "$SYSLOG_LIMITS" ]; then
+    echo "log-rotation: WARNING: $SYSLOG_LIMITS is missing; host syslog stays unbounded." >&2
+  elif ! bash "$SYSLOG_LIMITS"; then
+    echo "log-rotation: WARNING: host syslog limits were not fully applied; continuing with docker log rotation." >&2
+  fi
+fi
 
 DAEMON_JSON="/etc/docker/daemon.json"
 CURRENT='{}'

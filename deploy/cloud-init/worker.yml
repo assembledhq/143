@@ -74,6 +74,12 @@ runcmd:
   - su - deploy -c 'cp -r /tmp/143-repo/deploy /opt/143/deploy'
   - rm -rf /tmp/143-repo
 
+  # Bound host /var/log/syslog (logrotate size cap, hourly logrotate timer,
+  # rsyslog per-process rate limit) so a dockerd warning flood cannot fill the
+  # disk. Routine deploys keep it in place through
+  # install-log-rotation.sh --host-syslog.
+  - bash /opt/143/deploy/scripts/install-syslog-limits.sh
+
   # Pull images
   - su - deploy -c 'docker pull ghcr.io/assembledhq/143-server:latest'
   - su - deploy -c 'docker pull ghcr.io/assembledhq/143-sandbox:latest'
