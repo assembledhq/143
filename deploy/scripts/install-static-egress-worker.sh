@@ -41,7 +41,8 @@ rm -f "$CAPABILITY_FILE"
 
 install -d -m 700 /etc/wireguard
 umask 077
-cat > "/etc/wireguard/${WG_INTERFACE}.conf" <<WGCONF
+WG_CONF="/etc/wireguard/${WG_INTERFACE}.conf"
+cat > "$WG_CONF.new" <<WGCONF
 [Interface]
 PrivateKey = ${WG_PRIVATE_KEY}
 Address = ${WG_ADDRESS}
@@ -63,14 +64,36 @@ for legacy_interface in $LEGACY_WG_INTERFACES; do
   fi
 done
 
-systemctl stop "wg-quick@${WG_INTERFACE}" >/dev/null 2>&1 || true
-ip rule del fwmark "$FWMARK" table "$TABLE_ID" 2>/dev/null || true
-ip route flush table "$TABLE_ID" 2>/dev/null || true
-if ip link show "$WG_INTERFACE" >/dev/null 2>&1; then
-  ip link delete dev "$WG_INTERFACE"
+# tunnel_current: the running tunnel already uses this config, its routing is
+# in place, and it has completed a handshake recently (PersistentKeepalive
+# rekeys about every two minutes). Every worker deploy runs this script, and
+# replacing the interface strands sandbox-egress-proxy's live static-egress
+# connections: their sockets are bound to the old interface (SO_BINDTODEVICE).
+tunnel_current() {
+  local handshake
+  cmp -s "$WG_CONF.new" "$WG_CONF" || return 1
+  systemctl is-active --quiet "wg-quick@${WG_INTERFACE}" || return 1
+  ip link show "$WG_INTERFACE" >/dev/null 2>&1 || return 1
+  ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null || return 1
+  ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null || return 1
+  handshake="$(wg show "$WG_INTERFACE" latest-handshakes 2>/dev/null | awk 'NR == 1 { print $2 }')"
+  [ -n "$handshake" ] && [ "$handshake" -gt 0 ] && [ $(( $(date +%s) - handshake )) -lt 180 ]
+}
+
+if tunnel_current; then
+  rm -f "$WG_CONF.new"
+  echo "Static egress tunnel $WG_INTERFACE is up with this config; leaving it running."
+else
+  mv -f "$WG_CONF.new" "$WG_CONF"
+  systemctl stop "wg-quick@${WG_INTERFACE}" >/dev/null 2>&1 || true
+  ip rule del fwmark "$FWMARK" table "$TABLE_ID" 2>/dev/null || true
+  ip route flush table "$TABLE_ID" 2>/dev/null || true
+  if ip link show "$WG_INTERFACE" >/dev/null 2>&1; then
+    ip link delete dev "$WG_INTERFACE"
+  fi
+  systemctl start "wg-quick@${WG_INTERFACE}"
 fi
 systemctl enable "wg-quick@${WG_INTERFACE}" >/dev/null
-systemctl start "wg-quick@${WG_INTERFACE}"
 
 iptables -t mangle -N STATIC_EGRESS_MARK 2>/dev/null || true
 iptables -t mangle -F STATIC_EGRESS_MARK
@@ -91,13 +114,27 @@ netfilter-persistent save >/dev/null
 # Saved sandbox allow-list entries name live containers; a later restore must
 # not revive them for reassigned addresses (see sandbox-firewall.sh).
 if [ -f /etc/iptables/rules.v4 ]; then
-  sed -i -E '/^-A 143SBX-[0-9]+-A /d' /etc/iptables/rules.v4
+  sed -i -E '/^-A 143SBX-[0-9]+-[AR] /d' /etc/iptables/rules.v4
 fi
 
 ip link show "$WG_INTERFACE" >/dev/null
 ip rule show | grep -F "fwmark $FWMARK" | grep -F "lookup $TABLE_ID" >/dev/null
 ip route show table "$TABLE_ID" | grep -F "dev $WG_INTERFACE" >/dev/null
 
+# sandbox-egress-proxy (VIR-259) dials static-egress upstreams with this
+# interface and mark; tell it the values this install used.
+install -d -m 755 /etc/143/sandbox-egress
+cat > /etc/143/sandbox-egress/static-egress.env.tmp <<STATIC
+STATIC_EGRESS_WG_INTERFACE=${WG_INTERFACE}
+STATIC_EGRESS_FWMARK=${FWMARK}
+STATIC
+chmod 644 /etc/143/sandbox-egress/static-egress.env.tmp
+mv -f /etc/143/sandbox-egress/static-egress.env.tmp /etc/143/sandbox-egress/static-egress.env
+
+# The probe runs on the static-egress bridge like a sandbox, so it takes the
+# route sandboxes use: directly through the tunnel, or, once the firewall
+# redirects web traffic (log mode with the proxy listening, or enforce
+# mode), through sandbox-egress-proxy.
 if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
   if ! docker image inspect "$PROBE_IMAGE" >/dev/null 2>&1; then
     # This script runs as root, which has no ghcr.io registry credentials, so
@@ -124,6 +161,8 @@ if [ "${STATIC_EGRESS_SKIP_PROBES:-false}" != "true" ]; then
     sh "$PROBE_TIMEOUT" "$PROBE_URL")"; then
     echo "ERROR: static egress probe container failed on network '$STATIC_EGRESS_NETWORK' using image '$PROBE_IMAGE'." >&2
     echo "       Ensure the probe image is present locally or set STATIC_EGRESS_PROBE_IMAGE." >&2
+    echo "       In sandbox egress enforce mode, sandbox-egress-proxy must be running for the probe to get out:" >&2
+    echo "         cd /opt/143 && docker compose -f docker-compose.worker.yml up -d --no-deps sandbox-egress-proxy" >&2
     exit 1
   fi
   if [ "$observed_ip" != "$PUBLIC_IP" ]; then

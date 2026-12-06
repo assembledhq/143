@@ -434,7 +434,7 @@ apply_static_egress_worker_host_map() {
 WORKER_HOST_RUNTIME_FINGERPRINT_FILES='/opt/143/deploy/scripts/reconcile-worker-host.sh /opt/143/deploy/scripts/sandbox-firewall.sh /opt/143/deploy/scripts/sandbox-netpolicy.sh /opt/143/deploy/scripts/sandbox-resolv-conf.sh /opt/143/deploy/scripts/install-static-egress-worker.sh'
 WORKER_DOCKER_DAEMON_FINGERPRINT_FILES='/opt/143/deploy/scripts/install-docker-dns.sh /opt/143/deploy/scripts/install-log-rotation.sh'
 WORKER_SUPPORT_SERVICE_FINGERPRINT_FILES='/opt/143/Dockerfile.dnsmasq /opt/143/docker-compose.dns-probe.yml'
-WORKER_SUPPORT_SERVICE_COMPOSE_SERVICES='chrome gvisor-check sandbox-dns'
+WORKER_SUPPORT_SERVICE_COMPOSE_SERVICES='chrome gvisor-check sandbox-dns sandbox-egress-proxy'
 
 run_worker_staged_fingerprint_gate() {
   if [ "$ROLE" != "worker" ]; then
@@ -903,6 +903,9 @@ if [ "$ROLE" = "worker" ]; then
   # installs it as the 143-sandbox-netpolicy service.
   scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-netpolicy.sh" \
     deploy@"$HOST":/opt/143/deploy/scripts/sandbox-netpolicy.sh.new
+  # Waits for sandbox-egress-proxy before the worker starts.
+  scp -p "${SCP_OPTS[@]}" "$PROJECT_DIR/deploy/scripts/sandbox-egress-gate.sh" \
+    deploy@"$HOST":/opt/143/deploy/scripts/sandbox-egress-gate.sh.new
 
   # Sync the sandbox-resolv.conf writer. This is the single source of truth
   # for /etc/143/sandbox-resolv.conf, which gets bind-mounted into every
@@ -944,6 +947,8 @@ if [ "$ROLE" = "worker" ]; then
      && mv /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-firewall.sh \
      && mv /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh \
      && chmod +x /opt/143/deploy/scripts/sandbox-netpolicy.sh \
+     && mv /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh \
+     && chmod +x /opt/143/deploy/scripts/sandbox-egress-gate.sh \
      && mv /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && chmod +x /opt/143/deploy/scripts/sandbox-resolv-conf.sh \
      && mv /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh \
@@ -951,7 +956,7 @@ if [ "$ROLE" = "worker" ]; then
      && mv /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && chmod +x /opt/143/deploy/scripts/reconcile-worker-host.sh \
      && mv /opt/143/Dockerfile.dnsmasq.new /opt/143/Dockerfile.dnsmasq \
-     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
+     || { rm -f /opt/143/$COMPOSE_FILE.new /opt/143/docker-compose.dns-probe.yml.new /opt/143/deploy/scripts/sandbox-firewall.sh.new /opt/143/deploy/scripts/sandbox-netpolicy.sh.new /opt/143/deploy/scripts/sandbox-egress-gate.sh.new /opt/143/deploy/scripts/sandbox-resolv-conf.sh.new /opt/143/deploy/scripts/install-static-egress-worker.sh.new /opt/143/deploy/scripts/reconcile-worker-host.sh.new /opt/143/Dockerfile.dnsmasq.new; exit 1; }"
 
   echo "Reconciling worker host invariants..."
   if [ -n "${STATIC_EGRESS_PUBLIC_IP:-}" ]; then
@@ -1300,7 +1305,9 @@ run_registry_ssh \
 
   recreate_worker_other_services() {
     local filtered output rc attempt
-    filtered="$(compose_services_except "$HEALTH_SERVICE")"
+    # sandbox-egress-proxy carries running sandboxes' web traffic: it is
+    # replaced after the blocking drain instead (recreate_sandbox_egress_proxy).
+    filtered="$(compose_services_except "$HEALTH_SERVICE sandbox-egress-proxy")"
     # shellcheck disable=SC2086
     if [ -z "$(echo $filtered | tr -d ' ')" ]; then
       return 0
@@ -2456,6 +2463,16 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     echo "All exact old worker containers are positively stopped."
   }
 
+  # recreate_sandbox_egress_proxy replaces the proxy and waits for it on both
+  # bridges. Maintenance deploys call it after the blocking drain, so the
+  # restart can't cut a proxied download or model response, and before the
+  # new worker starts, so no sandbox is created while it's down.
+  recreate_sandbox_egress_proxy() {
+    echo "Replacing sandbox-egress-proxy after the drain..."
+    docker compose -f "$COMPOSE_FILE" up -d --force-recreate --no-deps sandbox-egress-proxy || return 1
+    /opt/143/deploy/scripts/sandbox-egress-gate.sh
+  }
+
   deploy_worker_blue_green() {
     local old_containers base_node_id worker_private_ip generation node_id host_port base_url project new_cid deploy_id preflight_node_id deploy_mode
 
@@ -2485,6 +2502,7 @@ SELECT COUNT(*) FROM endpoint_blockers;"
       else
         echo "No existing worker containers found; maintenance deploy will start a fresh generation."
       fi
+      recreate_sandbox_egress_proxy || return 1
     else
       load_worker_endpoint_check_env
       worker_host_capacity_preflight
@@ -2920,8 +2938,15 @@ SELECT COUNT(*) FROM endpoint_blockers;"
   elif [ "$ROLE" = "worker" ]; then
     if [ "${DEPLOY_MODE:-routine}" = "routine" ]; then
       echo "Skipping supporting-service recreation for routine worker deploy; use DEPLOY_MODE=maintenance for host/runtime dependency changes."
+      # The proxy isn't replaced, but it must be up before the new worker
+      # starts.
+      if ! /opt/143/deploy/scripts/sandbox-egress-gate.sh; then
+        exit 1
+      fi
     else
       echo "Updating supporting services for ${DEPLOY_MODE:-maintenance} worker deploy..."
+      # Everything but sandbox-egress-proxy, which deploy_worker_blue_green
+      # replaces once the blocking drain has finished.
       recreate_worker_other_services
     fi
   fi

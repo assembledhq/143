@@ -34,6 +34,7 @@ import (
 	"github.com/assembledhq/143/internal/metrics"
 	"github.com/assembledhq/143/internal/models"
 	"github.com/assembledhq/143/internal/observability"
+	"github.com/assembledhq/143/internal/sandboxegress"
 	"github.com/assembledhq/143/internal/services"
 	"github.com/assembledhq/143/internal/services/agent"
 	"github.com/assembledhq/143/internal/services/agent/adapters"
@@ -1662,6 +1663,29 @@ func buildServices(
 						Msg("sandbox auth: socket directory preflight failed — worker services disabled")
 					return nil, nil
 				}
+			}
+			if path := strings.TrimSpace(cfg.SandboxEgressOrgHostsFile); path != "" {
+				// The worker, not session executors, publishes org egress
+				// hosts for the host's egress proxy, so removing a host from
+				// an org's settings reaches running sandboxes too.
+				go sandboxegress.PublishOrgHosts(context.Background(), path, 30*time.Second, func(ctx context.Context) (map[string][]string, error) {
+					byOrg, err := orgStore.ListSandboxEgressAllowedHosts(ctx)
+					if err != nil {
+						return nil, err
+					}
+					out := make(map[string][]string, len(byOrg)+1)
+					for id, hosts := range byOrg {
+						out[id.String()] = hosts
+					}
+					// Every sandbox may reach the platform API (143-tools),
+					// including reused containers created without
+					// INTERNAL_API_URL in their environment.
+					if h := sandboxegress.HostFromURL(cfg.BaseURL); h != "" {
+						out[sandboxegress.PlatformHostsKey] = []string{h}
+					}
+					return out, nil
+				}, logger)
+				logger.Info().Str("path", path).Msg("sandbox egress: publishing org egress hosts")
 			}
 			sandboxAuthServer := sandboxauth.NewServer(identityResolver, cfg.SandboxAuthSocketDir, logger)
 			sandboxAuthServer.SetGitHubRateLimitController(githubRateLimitController)

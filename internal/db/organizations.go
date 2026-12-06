@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -62,6 +63,93 @@ func (s *OrganizationStore) ListIDs(ctx context.Context) ([]uuid.UUID, error) {
 		return nil, fmt.Errorf("query organization ids: %w", err)
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// ListSandboxEgressAllowedHosts returns, for every org that has any,
+// settings.sandbox_network.egress_allowed_hosts keyed by org ID. Each worker
+// publishes this for its local sandbox egress proxy (VIR-259).
+// lint:allow-no-orgid reason="organizations is the root tenant table; the worker publishes every org's egress allowlist to its local proxy"
+func (s *OrganizationStore) ListSandboxEgressAllowedHosts(ctx context.Context) (map[uuid.UUID][]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, settings->'sandbox_network'->'egress_allowed_hosts'
+		FROM organizations
+		WHERE jsonb_typeof(settings->'sandbox_network'->'egress_allowed_hosts') = 'array'
+		  AND jsonb_array_length(settings->'sandbox_network'->'egress_allowed_hosts') > 0`)
+	if err != nil {
+		return nil, fmt.Errorf("query sandbox egress allowed hosts: %w", err)
+	}
+	defer rows.Close()
+	out := map[uuid.UUID][]string{}
+	for rows.Next() {
+		var id uuid.UUID
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, fmt.Errorf("scan sandbox egress allowed hosts: %w", err)
+		}
+		var hosts []string
+		if err := json.Unmarshal(raw, &hosts); err != nil {
+			// Settings are validated on write; skip a row that isn't a
+			// string list rather than drop every org's hosts.
+			continue
+		}
+		out[id] = hosts
+	}
+	return out, rows.Err()
+}
+
+// ErrNoOrganizationChange can be returned by an UpdateLocked mutate func to
+// leave the row untouched (the transaction rolls back).
+var ErrNoOrganizationChange = errors.New("no organization change")
+
+// UpdateLocked reads the organization under a row lock, applies mutate and
+// writes its name and settings in the same transaction. Concurrent writers
+// therefore apply their changes to the current document instead of
+// overwriting it with a stale snapshot (which could, for example, restore a
+// sandbox egress host an admin just removed). Returns the row before and
+// after; if mutate returns ErrNoOrganizationChange, after equals before and
+// nothing is written.
+// lint:allow-no-orgid reason="organizations is the root tenant table; id IS the org"
+func (s *OrganizationStore) UpdateLocked(ctx context.Context, id uuid.UUID, mutate func(models.Organization) (models.Organization, error)) (before, after models.Organization, err error) {
+	starter, ok := s.db.(TxStarter)
+	if !ok {
+		return before, after, fmt.Errorf("organization store db does not support transactions")
+	}
+	tx, err := starter.Begin(ctx)
+	if err != nil {
+		return before, after, fmt.Errorf("begin organization update: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, name, settings, created_at, updated_at
+		FROM organizations
+		WHERE id = @id
+		FOR UPDATE`, pgx.NamedArgs{"id": id})
+	if err != nil {
+		return before, after, fmt.Errorf("lock organization: %w", err)
+	}
+	before, err = pgx.CollectOneRow(rows, pgx.RowToStructByName[models.Organization])
+	if err != nil {
+		return before, after, err
+	}
+	after, err = mutate(before)
+	if errors.Is(err, ErrNoOrganizationChange) {
+		return before, before, nil
+	}
+	if err != nil {
+		return before, after, err
+	}
+	if err := tx.QueryRow(ctx, `
+		UPDATE organizations
+		SET name = @name, settings = @settings, updated_at = now()
+		WHERE id = @id
+		RETURNING updated_at`, pgx.NamedArgs{"id": id, "name": after.Name, "settings": after.Settings}).Scan(&after.UpdatedAt); err != nil {
+		return before, after, fmt.Errorf("update organization: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return before, after, fmt.Errorf("commit organization update: %w", err)
+	}
+	return before, after, nil
 }
 
 // Update mutates the organization identified by org.ID.

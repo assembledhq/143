@@ -15,6 +15,7 @@ import (
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	"github.com/assembledhq/143/internal/services/preview"
+	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog"
 )
 
@@ -391,59 +392,60 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		req.Name = &trimmed
 	}
 
-	org, err := h.orgStore.GetByID(r.Context(), orgID)
-	if err != nil {
+	// Merge into the current document under a row lock, so a concurrent
+	// writer's change (for example an egress host an admin just removed) is
+	// never overwritten by this request's older snapshot.
+	var mergeErr, parseErr error
+	var changes map[string]any
+	before, org, err := h.orgStore.UpdateLocked(r.Context(), orgID, func(current models.Organization) (models.Organization, error) {
+		next := current
+		if req.Name != nil {
+			next.Name = *req.Name
+		}
+		if req.Settings != nil {
+			merged, err := mergeSettingsJSON(current.Settings, *req.Settings)
+			if err != nil {
+				mergeErr = err
+				return next, err
+			}
+			if _, err := models.ParseOrgSettings(merged); err != nil {
+				parseErr = err
+				return next, err
+			}
+			next.Settings = merged
+		}
+		// Build the audit diff from what actually changed. Skip the write
+		// (and the audit) entirely when nothing changed so a no-op PATCH
+		// (client re-saving the current values) doesn't pollute the timeline.
+		changes = map[string]any{}
+		if req.Name != nil && next.Name != current.Name {
+			changes["name"] = map[string]any{"before": current.Name, "after": next.Name}
+		}
+		if req.Settings != nil {
+			for k, v := range settingsAuditDiff(current.Settings, next.Settings) {
+				changes[k] = v
+			}
+		}
+		if len(changes) == 0 {
+			return next, db.ErrNoOrganizationChange
+		}
+		return next, nil
+	})
+	switch {
+	case mergeErr != nil:
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "failed to merge settings")
+		return
+	case parseErr != nil:
+		writeError(w, r, http.StatusBadRequest, "INVALID_SETTINGS", "invalid organization settings", parseErr)
+		return
+	case errors.Is(err, pgx.ErrNoRows):
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "organization not found")
+		return
+	case err != nil:
+		writeError(w, r, http.StatusInternalServerError, "UPDATE_FAILED", "failed to update organization", err)
 		return
 	}
 
-	// Snapshot the pre-update values so the audit entry can record a precise
-	// before/after diff. The mutations below replace these in place, so the
-	// capture has to happen up front.
-	beforeName := org.Name
-	beforeSettings := append(json.RawMessage(nil), org.Settings...)
-
-	if req.Name != nil {
-		org.Name = *req.Name
-	}
-	if req.Settings != nil {
-		merged, mergeErr := mergeSettingsJSON(org.Settings, *req.Settings)
-		if mergeErr != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "failed to merge settings")
-			return
-		}
-		if _, parseErr := models.ParseOrgSettings(merged); parseErr != nil {
-			writeError(w, r, http.StatusBadRequest, "INVALID_SETTINGS", "invalid organization settings", parseErr)
-			return
-		}
-		org.Settings = merged
-		enableStaticEgress, transitionErr := staticEgressEnableTransition(beforeSettings, org.Settings)
-		if transitionErr != nil {
-			writeError(w, r, http.StatusInternalServerError, "INVALID_SETTINGS", "failed to parse organization settings", transitionErr)
-			return
-		}
-		if enableStaticEgress {
-			status, _, availabilityErr := h.staticEgressAvailability(r.Context(), false)
-			if availabilityErr != nil {
-				logger.Warn().Err(availabilityErr).Msg("failed to verify static egress availability before settings update")
-			} else if !status.Available {
-				logger.Warn().Str("org_id", orgID.String()).Msg("static egress enabled while worker availability is degraded")
-			}
-		}
-	}
-
-	// Build the audit diff from what actually changed. Skip the emit entirely
-	// when nothing changed so a no-op PATCH (client re-saving the current
-	// values) doesn't pollute the timeline with empty "updated settings" rows.
-	changes := map[string]any{}
-	if req.Name != nil && org.Name != beforeName {
-		changes["name"] = map[string]any{"before": beforeName, "after": org.Name}
-	}
-	if req.Settings != nil {
-		for k, v := range settingsAuditDiff(beforeSettings, org.Settings) {
-			changes[k] = v
-		}
-	}
 	changedKeys := sortedSettingsChangeKeys(changes)
 	requestSettingsKeys := topLevelSettingsPatchKeys(req.Settings)
 	patchLogger := logger.Info().
@@ -461,9 +463,18 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.orgStore.Update(r.Context(), &org); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "UPDATE_FAILED", "failed to update organization", err)
-		return
+	if req.Settings != nil {
+		enableStaticEgress, transitionErr := staticEgressEnableTransition(before.Settings, org.Settings)
+		if transitionErr != nil {
+			logger.Warn().Err(transitionErr).Msg("failed to parse organization settings for the static egress check")
+		} else if enableStaticEgress {
+			status, _, availabilityErr := h.staticEgressAvailability(r.Context(), false)
+			if availabilityErr != nil {
+				logger.Warn().Err(availabilityErr).Msg("failed to verify static egress availability after settings update")
+			} else if !status.Available {
+				logger.Warn().Str("org_id", orgID.String()).Msg("static egress enabled while worker availability is degraded")
+			}
+		}
 	}
 
 	// Drop any cached agent_config for this org so the next Amp/Pi session

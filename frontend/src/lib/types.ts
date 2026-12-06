@@ -2477,6 +2477,8 @@ export interface OrgSettings {
   };
   sandbox_network?: {
     static_egress_enabled?: boolean;
+    /** Extra hostnames this org's sandboxes may reach (VIR-259). */
+    egress_allowed_hosts?: string[];
   };
   sandbox_lifecycle?: {
     completed_session_retention_minutes?: number;

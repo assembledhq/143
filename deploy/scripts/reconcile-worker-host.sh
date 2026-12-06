@@ -107,15 +107,34 @@ export DEPLOY_MODE
 ensure_bridge() {
   local network="$1"
   local subnet="$2"
-  local existing_subnet
+  # sandbox-egress-proxy, the firewall's redirect and the egress gate all
+  # use the subnet's first host address as the bridge
+  # gateway (the REDIRECT target is the bridge's own address), so pin it.
+  local gateway="${subnet%.*/*}.1"
+  local existing_subnet existing_gateway
 
   existing_subnet=$(docker network inspect "$network" \
     -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
   if [ -z "$existing_subnet" ]; then
     docker network create --driver bridge \
       --subnet "$subnet" \
+      --gateway "$gateway" \
       --label managed-by=143 "$network"
-  elif [ "$existing_subnet" != "$subnet" ]; then
+    return 0
+  fi
+  existing_gateway=$(docker network inspect "$network" \
+    -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+  # Empty means Docker's default, the first host address.
+  if [ -n "$existing_gateway" ] && [ "$existing_gateway" != "$gateway" ]; then
+    echo "ERROR: $network network has gateway '$existing_gateway'; expected $gateway." >&2
+    echo "  The sandbox egress proxy only listens on $gateway. To recreate the network:" >&2
+    echo "    1. docker compose -f /opt/143/docker-compose.worker.yml down" >&2
+    echo "    2. docker network rm $network" >&2
+    echo "    3. Re-run deploy (or provision-worker) for this host." >&2
+    echo "  Step 1 will drain in-flight coding turns; plan for a maintenance window." >&2
+    exit 1
+  fi
+  if [ "$existing_subnet" != "$subnet" ]; then
     echo "ERROR: $network network has subnet '$existing_subnet'; expected $subnet." >&2
     echo "  This worker was provisioned before the pinned-subnet change. To upgrade:" >&2
     echo "    1. docker compose -f /opt/143/docker-compose.worker.yml down" >&2
@@ -361,6 +380,18 @@ else
 fi
 
 install -d -o root -g root -m 0755 "$HOST_SCRIPT_DIR"
+# Sandbox internet egress (VIR-259): the operator-owned mode file and extra
+# allowlist live here (read by sandbox-firewall.sh and sandbox-egress-proxy).
+# Never written by deploys; a missing mode file means "log".
+install -d -o root -g root -m 0755 /etc/143/sandbox-egress
+# Runtime state for the egress proxy: the watcher's client table (root) and
+# the worker's org allowlist file (written by the worker as uid 1000).
+cat > /etc/tmpfiles.d/143-sandbox-egress.conf <<'TMPFILES'
+d /run/143 0755 root root -
+d /run/143/sandbox-egress 0755 root root -
+d /run/143/sandbox-egress/orgs 0755 1000 1000 -
+TMPFILES
+systemd-tmpfiles --create /etc/tmpfiles.d/143-sandbox-egress.conf
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-firewall.sh" "$HOST_SCRIPT_DIR/sandbox-firewall.sh"
 install -o root -g root -m 0755 "$DEPLOY_SCRIPT_DIR/sandbox-netpolicy.sh" "$HOST_SCRIPT_DIR/sandbox-netpolicy.sh"
 

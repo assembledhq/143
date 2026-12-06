@@ -388,6 +388,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 			setupMock: func(mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
 				now := time.Now()
 				// GetByID
+				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 					WithArgs(pgxmock.AnyArg()).
 					WillReturnRows(
@@ -401,6 +402,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 					WillReturnRows(
 						pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 					)
+				mock.ExpectCommit()
 			},
 			expectedCode: http.StatusOK,
 			expectedBody: "Updated Org",
@@ -410,6 +412,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 			body: `{"name":"  Updated Org  "}`,
 			setupMock: func(mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
 				now := time.Now()
+				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 					WithArgs(pgxmock.AnyArg()).
 					WillReturnRows(
@@ -422,6 +425,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 					WillReturnRows(
 						pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 					)
+				mock.ExpectCommit()
 			},
 			expectedCode: http.StatusOK,
 			expectedBody: "Updated Org",
@@ -476,6 +480,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 			body: `{"settings":{"llm_model":"gpt-5.4-mini"}}`,
 			setupMock: func(mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
 				now := time.Now()
+				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 					WithArgs(pgxmock.AnyArg()).
 					WillReturnRows(
@@ -488,6 +493,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 					WillReturnRows(
 						pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 					)
+				mock.ExpectCommit()
 			},
 			expectedCode: http.StatusOK,
 			expectedBody: "gpt-5.4-mini",
@@ -497,6 +503,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 			body: `{"settings":{"preview_max_previews_per_user":4}}`,
 			setupMock: func(mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
 				now := time.Now()
+				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 					WithArgs(pgxmock.AnyArg()).
 					WillReturnRows(
@@ -509,6 +516,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 					WillReturnRows(
 						pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 					)
+				mock.ExpectCommit()
 			},
 			expectedCode: http.StatusOK,
 			expectedBody: "preview_max_previews_per_user",
@@ -563,6 +571,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 			body: `{"settings":{"agent_config":{"codex":{"OPENAI_MODEL":"gpt-5.3-codex"},"claude_code":{"ANTHROPIC_MODEL":"claude-sonnet-4-5"},"opencode":{"OPENCODE_MODEL":"google/gemini-3-flash"}}}}`,
 			setupMock: func(mock pgxmock.PgxPoolIface, orgID uuid.UUID) {
 				now := time.Now()
+				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 					WithArgs(pgxmock.AnyArg()).
 					WillReturnRows(
@@ -575,6 +584,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 					WillReturnRows(
 						pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 					)
+				mock.ExpectCommit()
 			},
 			expectedCode: http.StatusOK,
 			expectedBody: "gpt-5.3-codex",
@@ -658,6 +668,7 @@ func TestSettingsHandler_Update_SkipsNoOpPatch(t *testing.T) {
 
 	orgID := uuid.New()
 	now := time.Now()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -692,6 +703,7 @@ func TestSettingsHandler_UpdateAllowsStaticEgressEnableWhenUnavailable(t *testin
 
 	orgID := uuid.New()
 	now := time.Now()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -708,6 +720,7 @@ func TestSettingsHandler_UpdateAllowsStaticEgressEnableWhenUnavailable(t *testin
 		WillReturnRows(
 			pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 		)
+	mock.ExpectCommit()
 
 	store := db.NewOrganizationStore(mock)
 	handler := NewSettingsHandler(store, nil)
@@ -736,6 +749,7 @@ func TestSettingsHandler_Update_LogsPatchMetadata(t *testing.T) {
 
 	orgID := uuid.New()
 	now := time.Now()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -752,6 +766,7 @@ func TestSettingsHandler_Update_LogsPatchMetadata(t *testing.T) {
 		WillReturnRows(
 			pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 		)
+	mock.ExpectCommit()
 
 	store := db.NewOrganizationStore(mock)
 	handler := NewSettingsHandler(store, nil)
@@ -785,6 +800,7 @@ func TestSettingsHandler_Update_ReturnsErrorWhenStoreUpdateFails(t *testing.T) {
 
 	orgID := uuid.New()
 	now := time.Now()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -799,6 +815,7 @@ func TestSettingsHandler_Update_ReturnsErrorWhenStoreUpdateFails(t *testing.T) {
 	mock.ExpectQuery("UPDATE organizations").
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 		WillReturnError(assertAnError("write failed"))
+	mock.ExpectRollback()
 
 	store := db.NewOrganizationStore(mock)
 	handler := NewSettingsHandler(store, nil)
@@ -822,6 +839,7 @@ func TestSettingsHandler_Update_InvalidatesOrgSettingsCacheOnSuccess(t *testing.
 
 	orgID := uuid.New()
 	now := time.Now()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -838,6 +856,7 @@ func TestSettingsHandler_Update_InvalidatesOrgSettingsCacheOnSuccess(t *testing.
 		WillReturnRows(
 			pgxmock.NewRows([]string{"updated_at"}).AddRow(now),
 		)
+	mock.ExpectCommit()
 
 	store := db.NewOrganizationStore(mock)
 	handler := NewSettingsHandler(store, nil)
@@ -1177,6 +1196,7 @@ func TestSettingsHandler_Update_AllowsSafePlatformModelPatch(t *testing.T) {
 
 	now := time.Now()
 	orgID := uuid.New()
+	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT .+ FROM organizations WHERE id").
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnRows(
@@ -1185,6 +1205,7 @@ func TestSettingsHandler_Update_AllowsSafePlatformModelPatch(t *testing.T) {
 	mock.ExpectQuery("UPDATE organizations").
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"updated_at"}).AddRow(now))
+	mock.ExpectCommit()
 
 	store := db.NewOrganizationStore(mock)
 	handler := NewSettingsHandler(store, map[string]string{"openai": "sk-...platform"})
@@ -1209,4 +1230,38 @@ type testError struct {
 
 func (e *testError) Error() string {
 	return e.msg
+}
+
+// The settings PATCH merges into the row it locks (SELECT ... FOR UPDATE in
+// the same transaction as the write), so a concurrent change that landed
+// before the lock, such as a removed sandbox egress host, isn't overwritten
+// by an older snapshot.
+func TestSettingsHandler_Update_MergesIntoLockedRow(t *testing.T) {
+	t.Parallel()
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err)
+	defer mock.Close()
+
+	orgID := uuid.New()
+	now := time.Now()
+	current := json.RawMessage(`{"sandbox_network":{"egress_allowed_hosts":["kept.example.com"]}}`)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .+ FROM organizations\s+WHERE id = @id\s+FOR UPDATE`).
+		WithArgs(pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(orgColumns()).AddRow(orgID, "Test Org", current, now, now))
+	mock.ExpectQuery("UPDATE organizations").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows([]string{"updated_at"}).AddRow(now))
+	mock.ExpectCommit()
+
+	handler := NewSettingsHandler(db.NewOrganizationStore(mock), nil)
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/settings", strings.NewReader(`{"settings":{"sandbox_network":{"static_egress_enabled":true}}}`))
+	req = req.WithContext(middleware.WithOrgID(req.Context(), orgID))
+	w := httptest.NewRecorder()
+	handler.Update(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "kept.example.com", "the patch is merged into the locked current document")
+	require.Contains(t, w.Body.String(), `"static_egress_enabled":true`)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/assembledhq/143/internal/sandboxegress"
 )
 
 // AgentType identifies a coding agent backend.
@@ -397,6 +399,27 @@ func (s AutomaticFollowThroughOrgSettings) Validate() error {
 // SandboxNetworkSettings controls per-org sandbox egress behavior.
 type SandboxNetworkSettings struct {
 	StaticEgressEnabled bool `json:"static_egress_enabled,omitempty"`
+	// EgressAllowedHosts adds hostnames this org's sandboxes may reach on top
+	// of the platform allowlist (see internal/sandboxegress). Entries are DNS
+	// names or "*.domain" wildcards; IP addresses are not accepted.
+	EgressAllowedHosts []string `json:"egress_allowed_hosts,omitempty"`
+}
+
+// MaxSandboxEgressAllowedHosts bounds egress_allowed_hosts. The hosts travel
+// on a Docker label of every sandbox the org creates.
+const MaxSandboxEgressAllowedHosts = 100
+
+// Validate checks egress_allowed_hosts.
+func (s SandboxNetworkSettings) Validate() error {
+	if len(s.EgressAllowedHosts) > MaxSandboxEgressAllowedHosts {
+		return fmt.Errorf("egress_allowed_hosts may list at most %d hosts", MaxSandboxEgressAllowedHosts)
+	}
+	for _, h := range s.EgressAllowedHosts {
+		if _, err := sandboxegress.NormalizeHostRule(h); err != nil {
+			return fmt.Errorf("egress_allowed_hosts: %w", err)
+		}
+	}
+	return nil
 }
 
 // SandboxLifecycleSettings controls cleanup and retention defaults for runtime outputs.
