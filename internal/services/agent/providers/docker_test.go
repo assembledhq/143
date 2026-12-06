@@ -2127,6 +2127,66 @@ func TestDockerHandle_Interrupt_NoTTY_DeliversSIGINT(t *testing.T) {
 	require.Contains(t, last, "/home/sandbox/.143-runtime-", "kill should target the per-handle pidfile written by the shim")
 }
 
+// TestDockerHandle_Interrupt_StalledSignalExecHonorsDeadline covers a signal
+// helper exec whose connection stalls after attach: Interrupt must still
+// return once its context ends.
+func TestDockerHandle_Interrupt_StalledSignalExecHonorsDeadline(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	helpers := 0
+	var stalled []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range stalled {
+			_ = conn.Close()
+		}
+	})
+	mock := &mockDockerClient{}
+	mock.containerExecCreateFn = func(_ context.Context, _ string, config container.ExecOptions) (container.ExecCreateResponse, error) {
+		cmd := config.Cmd[len(config.Cmd)-1]
+		if strings.Contains(cmd, "test -s") || strings.Contains(cmd, "kill -") {
+			mu.Lock()
+			defer mu.Unlock()
+			helpers++
+			return container.ExecCreateResponse{ID: fmt.Sprintf("helper-%d", helpers)}, nil
+		}
+		return container.ExecCreateResponse{ID: "agent"}, nil
+	}
+	mock.containerExecAttachFn = func(_ context.Context, execID string, _ container.ExecAttachOptions) (types.HijackedResponse, error) {
+		if !strings.HasPrefix(execID, "helper-") {
+			return newMockHijackedResponse(""), nil
+		}
+		// The daemon never sends output or closes this attachment.
+		local, remote := net.Pipe()
+		mu.Lock()
+		stalled = append(stalled, remote)
+		mu.Unlock()
+		return types.HijackedResponse{Conn: local, Reader: bufio.NewReader(local)}, nil
+	}
+
+	p := NewDockerProvider(mock, newTestLogger())
+	sb := &agent.Sandbox{ID: "c1", Provider: "docker", WorkDir: "/workspace", HomeDir: "/home/sandbox"}
+	handle, err := p.StartInteractiveCommand(context.Background(), sb, agent.InteractiveCommandSpec{
+		Cmd:              "agent",
+		CancellationSpec: agent.DefaultCancellationSpec,
+	})
+	require.NoError(t, err, "starting the interactive command should succeed")
+	defer handle.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- handle.Interrupt(ctx, agent.DefaultCancellationSpec) }()
+	select {
+	case err := <-done:
+		require.Error(t, err, "an interrupt whose signal helper never answers should report failure")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Interrupt should return once its context ends even if the signal helper's connection stalls")
+	}
+}
+
 // TestDockerHandle_StartInteractiveCommand_TTY_AllocatesTTY ensures that
 // adapters that declare RequiresTTY (e.g. Pi) get a real TTY and stdin path.
 func TestDockerHandle_StartInteractiveCommand_TTY_AllocatesTTY(t *testing.T) {
@@ -2246,6 +2306,85 @@ func TestDockerHandle_PerHandlePIDFile(t *testing.T) {
 	require.Len(t, shimCmds, 2, "each StartInteractiveCommand should produce one shim-wrapped exec")
 	require.NotEqual(t, shimCmds[0], shimCmds[1],
 		"each handle should get a unique pidfile suffix so multi-turn sessions never reuse a stale PID")
+}
+
+// TestDockerHandle_Wait_ConfirmsExecStopped covers an output stream that
+// closes before Docker reports the exec stopped, as after a force-stop whose
+// signal never reached the process.
+func TestDockerHandle_Wait_ConfirmsExecStopped(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		runningProbes int
+		failingProbes int
+		// failAfter makes every probe after this many fail, like a daemon
+		// that stops answering once it reported the exec running.
+		failAfter      int
+		wantExit       int
+		wantErr        bool
+		wantStillAlive bool
+	}{
+		{name: "exec already stopped", runningProbes: 0, wantExit: 137},
+		{name: "exec stops while Wait polls", runningProbes: 3, wantExit: 137},
+		{name: "transient inspection errors before the exec reports stopped", failingProbes: 3, wantExit: 137},
+		{name: "exec never stops", runningProbes: -1, wantErr: true, wantStillAlive: true},
+		{name: "inspection never answers", failingProbes: -1, wantErr: true},
+		{name: "running observation survives later inspection errors", runningProbes: -1, failAfter: 3, wantErr: true, wantStillAlive: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			probes := 0
+			mock := &mockDockerClient{}
+			mock.containerExecCreateFn = func(context.Context, string, container.ExecOptions) (container.ExecCreateResponse, error) {
+				return container.ExecCreateResponse{ID: "exec-1"}, nil
+			}
+			mock.containerExecAttachFn = func(context.Context, string, container.ExecAttachOptions) (types.HijackedResponse, error) {
+				return newMockHijackedResponse(""), nil
+			}
+			mock.containerExecInspectFn = func(context.Context, string) (container.ExecInspect, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				probes++
+				if tt.failAfter > 0 && probes > tt.failAfter {
+					return container.ExecInspect{}, errors.New("daemon stopped answering")
+				}
+				if tt.failingProbes < 0 || probes <= tt.failingProbes {
+					return container.ExecInspect{}, errors.New("daemon briefly unavailable")
+				}
+				if tt.runningProbes < 0 || probes <= tt.runningProbes {
+					// A running exec reports no exit code yet.
+					return container.ExecInspect{Running: true, ExitCode: 0}, nil
+				}
+				return container.ExecInspect{ExitCode: 137}, nil
+			}
+
+			p := NewDockerProvider(mock, newTestLogger())
+			sb := &agent.Sandbox{ID: "c1", Provider: "docker", WorkDir: "/workspace", HomeDir: "/home/sandbox"}
+			h, err := p.StartInteractiveCommand(context.Background(), sb, agent.InteractiveCommandSpec{
+				Cmd:              "agent",
+				CancellationSpec: agent.DefaultCancellationSpec,
+			})
+			require.NoError(t, err, "starting the interactive command should succeed")
+			defer h.Close()
+			dh, ok := h.(*dockerInteractiveHandle)
+			require.True(t, ok, "the Docker provider should return its own handle type")
+			dh.exitConfirmTimeout = 300 * time.Millisecond
+
+			exit, err := h.Wait(context.Background())
+			if tt.wantErr {
+				require.Error(t, err, "Wait should not report an exit code it could not confirm")
+				require.Equal(t, tt.wantStillAlive, errors.Is(err, agent.ErrInteractiveExecStillRunning), "only an exec Docker reports running should be reported as still running")
+				require.Equal(t, -1, exit, "an unconfirmed exit should not carry an exit code")
+				return
+			}
+			require.NoError(t, err, "Wait should succeed once Docker reports the exec stopped")
+			require.Equal(t, tt.wantExit, exit, "Wait should return the stopped exec's exit code, not the running placeholder")
+		})
+	}
 }
 
 // TestDockerHandle_Wait_ReturnsInspectedExitCode covers the post-stream

@@ -45,6 +45,10 @@ const closeCleanupTimeout = 2 * time.Second
 // goroutine to observe transport closure.
 const forceStopWaitTimeout = 5 * time.Second
 
+// execExitConfirmTimeout bounds how long Wait polls Docker for the exec to
+// stop after its output stream closed.
+const execExitConfirmTimeout = 5 * time.Second
+
 // dockerInteractiveHandle is the Docker-backed InteractiveCommandHandle. It
 // owns the hijacked exec connection, the demux goroutine, optional stdin
 // access, and any internal scaffolding needed to deliver the requested
@@ -76,6 +80,8 @@ type dockerInteractiveHandle struct {
 	exitMu      sync.Mutex
 	exitCode    int
 	exitChecked bool
+	// exitConfirmTimeout is execExitConfirmTimeout; tests shorten it.
+	exitConfirmTimeout time.Duration
 }
 
 // StartInteractiveCommand spins up a long-lived command inside the sandbox
@@ -169,6 +175,8 @@ func (d *DockerProvider) StartInteractiveCommand(ctx context.Context, sb *agent.
 		hasShim:  hasShim,
 		conn:     attachResp.Conn,
 		waitDone: make(chan struct{}),
+
+		exitConfirmTimeout: execExitConfirmTimeout,
 	}
 
 	// Wire up output. On TTY transports stdout and stderr share the same
@@ -404,7 +412,7 @@ func (h *dockerInteractiveHandle) signalTrackedChild(ctx context.Context, signal
 func (h *dockerInteractiveHandle) waitForPIDFile(ctx context.Context) error {
 	check := fmt.Sprintf("test -s '%s'", escapeSingleQuotes(h.pidFile))
 	for {
-		exitCode, err := h.provider.Exec(ctx, h.sandbox, check, io.Discard, io.Discard)
+		exitCode, err := h.signalHelperExec(ctx, check)
 		if err == nil && exitCode == 0 {
 			return nil
 		}
@@ -425,10 +433,18 @@ func (h *dockerInteractiveHandle) waitForPIDFile(ctx context.Context) error {
 // execSignal sends `kill -<signal>` to the recorded PID exactly once.
 // kill exiting non-zero (PID already gone) is treated as success — the
 // child is dead either way.
+// signalHelperExec runs a pidfile probe or signal command in its own exec.
+// The exec's output attachment is closed when ctx ends, so a connection that
+// stalls after attach cannot hold an interrupt or force-stop past its
+// deadline.
+func (h *dockerInteractiveHandle) signalHelperExec(ctx context.Context, cmd string) (int, error) {
+	return h.provider.exec(ctx, h.sandbox, cmd, io.Discard, io.Discard, true)
+}
+
 func (h *dockerInteractiveHandle) execSignal(ctx context.Context, signal string) error {
 	cmd := fmt.Sprintf("kill -%s \"$(cat '%s')\" 2>/dev/null || true",
 		signal, escapeSingleQuotes(h.pidFile))
-	if _, err := h.provider.Exec(ctx, h.sandbox, cmd, io.Discard, io.Discard); err != nil {
+	if _, err := h.signalHelperExec(ctx, cmd); err != nil {
 		return fmt.Errorf("send sig%s to tracked child: %w", strings.ToLower(signal), err)
 	}
 	return nil
@@ -520,7 +536,11 @@ func (h *dockerInteractiveHandle) waitForExecCloseAfterForceStop(ctx context.Con
 	}
 }
 
-// Wait blocks until the command exits and returns the exit code.
+// Wait blocks until the command exits and returns the exit code. The output
+// stream can close while the exec is still running: the connection dropped,
+// or a force-stop closed it after its signal never reached the process. Wait
+// only reports an exit code once Docker says the exec stopped, and returns an
+// error if that is not confirmed within exitConfirmTimeout.
 func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 	select {
 	case <-ctx.Done():
@@ -536,12 +556,47 @@ func (h *dockerInteractiveHandle) Wait(ctx context.Context) (int, error) {
 		return h.exitCode, nil
 	}
 	inspect, err := h.provider.client.ContainerExecInspect(ctx, h.execID)
-	if err != nil {
-		return -1, fmt.Errorf("inspect interactive exec: %w", err)
+	if err != nil || inspect.Running {
+		inspect, err = h.confirmExecStopped(ctx, err == nil && inspect.Running)
+		if err != nil {
+			return -1, err
+		}
 	}
 	h.exitCode = inspect.ExitCode
 	h.exitChecked = true
 	return h.exitCode, nil
+}
+
+// confirmExecStopped polls inspect for up to exitConfirmTimeout, riding out
+// transient inspection errors. It returns ErrInteractiveExecStillRunning when
+// Docker reported the exec running and never reported it stopped, even if the
+// last requests failed; it returns an inspection error only when Docker never
+// answered.
+func (h *dockerInteractiveHandle) confirmExecStopped(ctx context.Context, sawRunning bool) (container.ExecInspect, error) {
+	confirmCtx, cancel := context.WithTimeout(ctx, h.exitConfirmTimeout)
+	defer cancel()
+	ticker := time.NewTicker(execPollInterval)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		select {
+		case <-confirmCtx.Done():
+			if sawRunning {
+				return container.ExecInspect{}, fmt.Errorf("%w: %w", agent.ErrInteractiveExecStillRunning, confirmCtx.Err())
+			}
+			return container.ExecInspect{}, fmt.Errorf("inspect interactive exec: %w", errors.Join(lastErr, confirmCtx.Err()))
+		case <-ticker.C:
+			inspect, err := h.provider.client.ContainerExecInspect(confirmCtx, h.execID)
+			switch {
+			case err != nil:
+				lastErr = err
+			case !inspect.Running:
+				return inspect, nil
+			default:
+				sawRunning = true
+			}
+		}
+	}
 }
 
 // Close releases the hijacked connection and any pidfile scratch state.

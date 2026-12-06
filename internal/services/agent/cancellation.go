@@ -55,3 +55,8 @@ func ResolveCancellationSpec(adapter AgentAdapter) CancellationSpec {
 // ErrUnsupportedInterruptMethod indicates the handle/provider cannot deliver
 // the requested graceful interrupt method through its current transport.
 var ErrUnsupportedInterruptMethod = errors.New("unsupported interrupt method")
+
+// ErrInteractiveExecStillRunning reports that a provider positively observed
+// an interactive command still running after its output closed and could not
+// confirm it exited. A transient inspection error is not this error.
+var ErrInteractiveExecStillRunning = errors.New("interactive exec still running after its output closed")

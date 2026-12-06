@@ -10388,6 +10388,16 @@ func newContinueSessionHandler(stores *Stores, services *Services, logger zerolo
 					return &FatalError{Err: fmt.Errorf("%w: thread %s", agent.ErrThreadCancelledBeforeWorkspaceReady, threadID)}
 				}
 			}
+			if errors.Is(err, agent.ErrSessionCancelledBeforeFallback) {
+				// The orchestrator consumed a cancel before its normal delivery
+				// and already settled the turn. A retry would replay input the
+				// user cancelled, so the job ends here.
+				logger.Info().
+					Str("session_id", sessionID.String()).
+					Err(err).
+					Msg("continue_session cancelled before a rate-limit fallback; not retrying")
+				return &FatalError{Err: err}
+			}
 			if errors.Is(err, agent.ErrSandboxCapacity) {
 				targetNodeID, clearTargetNodeID, retryAfter := sandboxTurnCapacityRetryTarget(ctx, stores, logger)
 				var capacityThreadID *uuid.UUID

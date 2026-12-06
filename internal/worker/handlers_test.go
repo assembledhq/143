@@ -13028,6 +13028,54 @@ func TestContinueSessionHandler_DoesNotResetThreadAfterUserCancel(t *testing.T) 
 	require.NoError(t, mock.ExpectationsWereMet(), "handler should not overwrite the orchestrator's cancelled thread status")
 }
 
+func TestContinueSessionHandler_CancelBeforeFallbackIsTerminal(t *testing.T) {
+	t.Parallel()
+
+	stores, mock := newTestStores(t)
+	defer mock.Close()
+	stores.SessionThreads = db.NewSessionThreadStore(mock)
+
+	orgID := uuid.New()
+	sessionID := uuid.New()
+	threadID := uuid.New()
+	issueID := uuid.New()
+	threadModel := models.OpenCodeModelGemini3Flash
+
+	mock.ExpectQuery("SELECT .* FROM sessions").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(
+			pgxmock.NewRows(workerSessionColumns).AddRow(
+				workerSessionRow(sessionID, issueID, orgID, models.SessionStatusIdle, 2, nil, nil)...,
+			),
+		)
+	mock.ExpectQuery("SELECT .* FROM session_threads").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(workerSessionThreadColumns).AddRow(
+			workerSessionThreadRow(threadID, sessionID, orgID, models.AgentTypeOpenCode, &threadModel, models.ThreadStatusRunning)...,
+		))
+	mock.ExpectQuery("SELECT .* FROM session_threads").
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows(workerSessionThreadColumns).AddRow(
+			workerSessionThreadRow(threadID, sessionID, orgID, models.AgentTypeOpenCode, &threadModel, models.ThreadStatusRunning)...,
+		))
+
+	orch := &orchestratorServiceStub{
+		continueSessionFn: func(context.Context, *models.Session, *agent.ContinueSessionOptions) error {
+			// A session cancel consumed before a rate-limit fallback leaves no
+			// tab cancellation marker for the handler to find.
+			return agent.ErrSessionCancelledBeforeFallback
+		},
+	}
+	handler := newContinueSessionHandler(stores, &Services{Orchestrator: orch}, zerolog.Nop())
+	payload := json.RawMessage(`{"session_id":"` + sessionID.String() + `","org_id":"` + orgID.String() + `","thread_id":"` + threadID.String() + `"}`)
+
+	err := handler(context.Background(), "continue_session", payload)
+	require.ErrorIs(t, err, agent.ErrSessionCancelled, "handler should preserve the user-cancel classification")
+	var fatal *FatalError
+	require.ErrorAs(t, err, &fatal, "a cancel the orchestrator already settled must not go to the generic retry path")
+	require.NoError(t, mock.ExpectationsWereMet(), "handler should not overwrite the orchestrator's cancelled thread status")
+}
+
 // TestContinueSessionHandler_ThreadCompleteTurnUsesThreadTurn pins the
 // thread-side current_turn advancement to the thread's own counter, not the
 // session's. With multiple tabs in one sandbox, session.CurrentTurn is the
