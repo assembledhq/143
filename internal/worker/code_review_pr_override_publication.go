@@ -55,6 +55,9 @@ func (a *uncapturedPublicationAttempt) prepare(ctx context.Context, intentStore 
 		return result, false, err
 	}
 	if intent != nil {
+		if a == nil {
+			return result, false, retryUncapturedPublication()
+		}
 		a.intent = *intent
 		*request = intent.Request
 		receipt, found, err := reconcileUncapturedPublication(ctx, services, intent.Request)
@@ -75,8 +78,11 @@ func (a *uncapturedPublicationAttempt) prepare(ctx context.Context, intentStore 
 			return result, false, err
 		}
 	}
-	if err := guardReviewSummaryEdit(ctx, reviews, job.OrgID, job.PullRequestID, job.SessionID, request.ExistingReviewID); err != nil {
+	if err := routeReviewSummaryPublication(ctx, reviews, intentStore, job.OrgID, job.PullRequestID, job.SessionID, current.CreatedAt, true, true, request); err != nil {
 		return result, false, err
+	}
+	if a == nil {
+		return result, false, nil
 	}
 	request.RequirePublicationReceipt = true
 	a.intent.Request = *request
@@ -213,6 +219,34 @@ func guardReviewSummaryEdit(ctx context.Context, reviews *db.CodeReviewStore, or
 	if pending {
 		return retryUncapturedPublication()
 	}
+	return nil
+}
+
+// Route an authorized later publication to its own formal review if its
+// predecessor can no longer release the existing summary automatically.
+// Never switch the target of an already uncertain attempt.
+func routeReviewSummaryPublication(ctx context.Context, reviews, durable *db.CodeReviewStore, orgID, prID, sessionID uuid.UUID, createdAt time.Time, allowWrite, unsent bool, request *codereviewsvc.SubmitReviewRequest) error {
+	if request.ExistingReviewID == 0 {
+		return nil
+	}
+	target, err := reviews.GetReviewSummaryPublicationTarget(ctx, orgID, prID, sessionID, request.OutputKey, request.ExistingReviewID)
+	if err != nil {
+		return err
+	}
+	if !target.SeparateReview {
+		if !target.ProtectedSummary || !allowWrite {
+			return nil
+		}
+		if target.LiveIntent || !unsent || target.IntentCreatedAt == nil || !createdAt.After(*target.IntentCreatedAt) {
+			return retryUncapturedPublication()
+		}
+		if err := durable.RecordSeparatePublicationTarget(ctx, orgID, sessionID, request.OutputKey); err != nil {
+			return fmt.Errorf("record separate review publication target: %w", err)
+		}
+	}
+	request.ExistingReviewID = 0
+	request.ExistingReviewURL = ""
+	request.IncludePreviousReviewHistory = true
 	return nil
 }
 

@@ -17,3 +17,11 @@ CREATE TABLE code_review_uncaptured_publications (
     PRIMARY KEY (org_id, session_id),
     FOREIGN KEY (org_id, session_id) REFERENCES sessions(org_id, id) ON DELETE CASCADE
 );
+
+CREATE TABLE code_review_separate_publications (
+    org_id uuid NOT NULL REFERENCES organizations(id),
+    session_id uuid NOT NULL,
+    publication_key text NOT NULL,
+    PRIMARY KEY (org_id, session_id, publication_key),
+    FOREIGN KEY (org_id, session_id) REFERENCES sessions(org_id, id) ON DELETE CASCADE
+);

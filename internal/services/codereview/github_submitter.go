@@ -81,21 +81,22 @@ const (
 )
 
 type SubmitReviewRequest struct {
-	RequirePublicationReceipt bool
-	InstallationID            int64
-	Repository                string
-	PullNumber                int
-	HeadSHA                   string
-	OutputKey                 string
-	PreviousOutputKey         string
-	ExistingReviewID          int64
-	ExistingReviewURL         string
-	Decision                  SubmitReviewDecision
-	PreviousDecision          SubmitReviewDecision
-	PreviousDecidedAt         time.Time
-	PreviousBody              string
-	Body                      string
-	Comments                  []SubmitReviewComment
+	RequirePublicationReceipt    bool
+	InstallationID               int64
+	Repository                   string
+	PullNumber                   int
+	HeadSHA                      string
+	OutputKey                    string
+	PreviousOutputKey            string
+	ExistingReviewID             int64
+	ExistingReviewURL            string
+	IncludePreviousReviewHistory bool
+	Decision                     SubmitReviewDecision
+	PreviousDecision             SubmitReviewDecision
+	PreviousDecidedAt            time.Time
+	PreviousBody                 string
+	Body                         string
+	Comments                     []SubmitReviewComment
 }
 
 type SubmitReviewComment struct {
@@ -325,8 +326,10 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 		return SubmitReviewResult{}, reviewPublicationNotStarted(fmt.Errorf("get installation token: %w", err))
 	}
 	visibleReviewBody := strings.TrimSpace(req.Body)
-	if req.ExistingReviewID > 0 {
+	if req.ExistingReviewID > 0 || req.IncludePreviousReviewHistory {
 		visibleReviewBody = withCodeReviewHistory(visibleReviewBody, req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
+	}
+	if req.ExistingReviewID > 0 {
 		reviewBody := withCodeReviewOutputMarker(visibleReviewBody, req.OutputKey)
 		result, err := s.updateExistingReview(ctx, token, owner, repo, req, reviewBody)
 		result.Body = visibleReviewBody
@@ -862,7 +865,10 @@ func (s *GitHubSubmitter) findExistingReview(ctx context.Context, token, owner, 
 			if review.ID == 0 || !strings.Contains(review.Body, marker) {
 				continue
 			}
-			result := SubmitReviewResult{ID: review.ID, URL: review.HTMLURL, SubmittedCommitSHA: review.CommitID, ReviewState: review.State}
+			result := SubmitReviewResult{
+				ID: review.ID, URL: review.HTMLURL, SubmittedCommitSHA: review.CommitID, ReviewState: review.State,
+				Body: strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(review.Body), marker)),
+			}
 			comments, err := s.listReviewComments(ctx, token, owner, repo, pullNumber, review.ID)
 			if err != nil {
 				return SubmitReviewResult{}, false, err

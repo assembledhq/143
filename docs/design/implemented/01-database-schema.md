@@ -715,11 +715,18 @@ cannot regain publication authority after a restore and re-enable cycle.
 Schedule and preference updates share a transaction and the PR scheduling lock.
 
 The same migration adds `code_review_uncaptured_publications` for full reviews
-without a captured assessment. Its primary key is `(org_id, session_id)`, with
+using a saved PR grant without a captured assessment. Its primary key is `(org_id, session_id)`, with
 organization and composite session FKs, `request jsonb NOT NULL`, and
 `created_at timestamptz NOT NULL DEFAULT now()`. The exact send intent is stored
 before contacting GitHub. After revocation, recovery may reconcile an accepted
 review and retain its receipt, but cannot send that intent again.
+
+`code_review_separate_publications` records when a later authorized review must
+publish separately from a summary protected by an expired unresolved intent.
+Its primary key is `(org_id, session_id, publication_key)`, with organization and
+composite session FKs. The choice commits before submission and survives retries
+even if the older receipt later reconciles. The original intent and provider
+marker remain available for recovery; they are not expired or overwritten.
 
 `code_review_requests` retains org/repository/PR FKs, source kind/identity,
 checked mode, nullable requester FK, immutable input hash, target generation,

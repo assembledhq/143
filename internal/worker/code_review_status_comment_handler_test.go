@@ -31,6 +31,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 		previousFinalBody         *string
 		previousHeadSHA           string
 		previousPublishedReview   bool
+		protectedReviewSummary    bool
 		storedCommentID           any
 		expectedExistingCommentID *int64
 		expectedBody              string
@@ -100,6 +101,27 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			expectedAdditionalBody:  "[View previous review](https://github.com/acme/repo/pull/42#pullrequestreview-123)",
 			expectedHiddenBody:      "Prior sensitive workflow change.",
 			expectedCalls:           []string{"finalize", "upsert"},
+		},
+		{
+			name:                    "keeps progress visible without editing a protected previous review",
+			initialStatus:           models.CodeReviewSessionStatusRunning,
+			lockedStatus:            models.CodeReviewSessionStatusRunning,
+			previousFinalBody:       statusCommentStringPtr("Prior review."),
+			previousPublishedReview: true,
+			protectedReviewSummary:  true,
+			expectedBody:            "143 Code Reviewer has started reviewing this pull request",
+			expectedAdditionalBody:  "[View previous review](https://github.com/acme/repo/pull/42#pullrequestreview-123)",
+			expectedCalls:           []string{"upsert"},
+		},
+		{
+			name:                   "cleans progress without editing a protected terminal review",
+			initialStatus:          models.CodeReviewSessionStatusRunning,
+			lockedStatus:           models.CodeReviewSessionStatusCompleted,
+			lockedFinalBody:        statusCommentStringPtr("Accepted original review."),
+			lockedReviewID:         statusCommentInt64Ptr(143),
+			protectedReviewSummary: true,
+			expectedBody:           "Accepted original review.",
+			expectedCalls:          []string{"finalize"},
 		},
 		{
 			name:                      "refreshes state under lock before publishing completed result",
@@ -253,13 +275,13 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 				if tt.previousFinalBody != nil && tt.previousPublishedReview {
 					mock.ExpectQuery("(?s)SELECT EXISTS.*code_review_uncaptured_publications").
 						WithArgs(orgID, pullRequestID, uuid.Nil, int64(123)).
-						WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
+						WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(tt.protectedReviewSummary))
 				}
 			}
 			if codeReviewMetadataTerminal(tt.lockedStatus) && tt.lockedReviewID != nil {
 				mock.ExpectQuery("(?s)SELECT EXISTS.*code_review_uncaptured_publications").
 					WithArgs(orgID, pullRequestID, uuid.Nil, *tt.lockedReviewID).
-					WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
+					WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(tt.protectedReviewSummary))
 				if tt.finalizeErr == nil {
 					clear := mock.ExpectExec("(?s)UPDATE pull_requests.*code_review_status_comment_id = NULL.*org_id = @org_id.*id = @id").
 						WithArgs(pgx.NamedArgs{"org_id": orgID, "id": pullRequestID})
@@ -311,7 +333,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 					InstallationID: 99, Repository: "acme/repo", PullNumber: 42,
 					ReviewID: *tt.lockedReviewID, OutputKey: "output-key", Body: publishedBody,
 					RemoveProgressComment: true,
-					PreserveReviewBody:    tt.lockedStatus == models.CodeReviewSessionStatusStale,
+					PreserveReviewBody:    tt.lockedStatus == models.CodeReviewSessionStatusStale || tt.protectedReviewSummary,
 				}, submitter.finalRequest, "terminal result should finalize the existing formal review")
 				require.Equal(t, codereviewsvc.UpsertReviewStatusCommentRequest{}, submitter.request, "published terminal result must not create or refresh a duplicate issue comment")
 			} else {
@@ -320,7 +342,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 				require.Equal(t, "acme/repo", submitter.request.Repository, "status comment should target the pull request repository")
 				require.Equal(t, 42, submitter.request.PullNumber, "status comment should target the pull request number")
 				require.Equal(t, tt.expectedExistingCommentID, submitter.request.ExistingCommentID, "status comment should use the durable GitHub comment id when available")
-				if tt.previousPublishedReview {
+				if tt.previousPublishedReview && !tt.protectedReviewSummary {
 					require.Equal(t, int64(123), submitter.finalRequest.ReviewID, "reassessment should restore the previous formal review before replacing its issue summary")
 					require.Equal(t, "previous-output-key", submitter.finalRequest.OutputKey, "restoring the prior review must retain its publication identity")
 					require.Contains(t, submitter.finalRequest.Body, *tt.previousFinalBody, "previous review must recover its full persisted result")

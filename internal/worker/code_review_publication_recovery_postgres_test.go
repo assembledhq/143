@@ -204,6 +204,45 @@ func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing
 	}
 }
 
+func TestStagedFullPublicationReconcilesMappedSeparateTargetAfterInputsChangePostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL for detached publication recovery")
+	}
+	ctx := context.Background()
+	pool := fullRecoveryPostgresPool(t, ctx)
+	f := seedStrandedReview(t, pool, "running")
+	f.job.ExistingGitHubReviewID = new(int64(39))
+	completion := models.CodeReviewAssessmentCompletion{
+		ResultOrigin: models.CodeReviewResultExecuted, Decision: models.CodeReviewDecisionNeedsHumanReview,
+		StructuredOutcome: json.RawMessage(`{}`), RenderedBody: "original captured result",
+	}
+	store := f.stores.CodeReviewAssessments
+	require.NoError(t, store.StageOutcome(ctx, f.job.OrgID, f.assessment, 1, f.manifest.InputDigest, completion), "stage the original assessed outcome")
+	require.NoError(t, store.ReservePublication(ctx, f.job.OrgID, f.assessment, 1, f.manifest.InputDigest, f.job.HeadSHA), "reserve the initial captured send")
+	require.NoError(t, f.stores.CodeReviews.RecordSeparatePublicationTarget(ctx, f.job.OrgID, f.job.SessionID, f.job.OutputKey), "freeze the separate provider target before sending")
+	require.NoError(t, store.MarkPublicationAttemptUncertain(ctx, f.job.OrgID, f.assessment, 1, f.manifest.InputDigest), "leave the separate POST's receipt unknown")
+	assessment, err := store.GetByID(ctx, f.job.OrgID, f.assessment)
+	require.NoError(t, err, "load the uncertain assessment")
+	metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "load full review metadata")
+	changed := f.manifest
+	changed.IntentDigest = "changed-intent"
+	publisher := &legacyReceiptPublisher{found: true, result: codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", SubmittedCommitSHA: f.job.HeadSHA, ReviewState: "COMMENTED", Body: completion.RenderedBody}}
+	services := &Services{
+		CodeReviews:            publisher,
+		CodeReviewInputCapture: &fixedRecheckCapture{result: codereviewsvc.AssessmentInputCaptureResult{Manifest: changed, Policy: models.CodeReviewPolicyRecord{ID: f.job.PolicyID}}},
+	}
+	result, sent, err := submitFullReviewWithAssessment(f.ctx(), f.stores, services, f.job, metadata, &assessment, completion.Decision, completion.RenderedBody, []codereviewsvc.PullRequestFile{})
+	require.NoError(t, err, "changed inputs allow read-only reconciliation of the original output")
+	require.False(t, sent, "no provider write is authorized after the assessment changes")
+	require.Empty(t, publisher.requests, "never mutate the original or separate review during reconciliation")
+	require.Len(t, publisher.lookups, 1, "reconcile the exact previously published assessment")
+	require.Zero(t, publisher.lookups[0].ExistingReviewID, "reconciliation uses the frozen separate target rather than the historical summary")
+	require.Equal(t, f.job.OutputKey, publisher.lookups[0].OutputKey, "look up the detached review's original marker")
+	require.Equal(t, new(int64(77)), result.GitHubReviewID, "confirm the separate GitHub receipt")
+}
+
 func TestConfirmedFullPublicationRecoversBeforeTerminalAndHeadChecksPostgres(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TEST_DATABASE_URL") == "" {

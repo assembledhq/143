@@ -124,21 +124,24 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 				if previousErr == nil {
 					previousCompleted = &previous
 					if previous.GitHubReviewID != nil && strings.TrimSpace(stringPtrValue(previous.GitHubReviewURL)) != "" {
-						if err := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, *previous.GitHubReviewID); err != nil {
-							return err
+						protected := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, *previous.GitHubReviewID)
+						if protected != nil && !errors.Is(protected, errUncapturedPublicationPending) {
+							return protected
 						}
 						// Older publishers shortened this body or hid it entirely.
 						// Restore it before replacing the old issue-comment summary.
 						previousBody := codeReviewStatusCommentBody(previous, nil, codeReviewSessionURL(services.FrontendURL, previous.SessionID), "")
-						if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
-							InstallationID: repository.InstallationID,
-							Repository:     repositoryName,
-							PullNumber:     pullRequest.GitHubPRNumber,
-							ReviewID:       *previous.GitHubReviewID,
-							OutputKey:      previous.ReviewOutputKey,
-							Body:           previousBody,
-						}); err != nil {
-							return fmt.Errorf("restore previous code review summary: %w", err)
+						if protected == nil {
+							if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
+								InstallationID: repository.InstallationID,
+								Repository:     repositoryName,
+								PullNumber:     pullRequest.GitHubPRNumber,
+								ReviewID:       *previous.GitHubReviewID,
+								OutputKey:      previous.ReviewOutputKey,
+								Body:           previousBody,
+							}); err != nil {
+								return fmt.Errorf("restore previous code review summary: %w", err)
+							}
 						}
 					}
 				} else if !errors.Is(previousErr, pgx.ErrNoRows) {
@@ -155,8 +158,9 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 			status = lockedLatest.Status
 			if codeReviewMetadataTerminal(lockedLatest.Status) && lockedLatest.GitHubReviewID != nil {
 				reviewID = *lockedLatest.GitHubReviewID
-				if err := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, reviewID); err != nil {
-					return err
+				protected := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, reviewID)
+				if protected != nil && !errors.Is(protected, errUncapturedPublicationPending) {
+					return protected
 				}
 				if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
 					InstallationID:        repository.InstallationID,
@@ -166,7 +170,7 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 					OutputKey:             lockedLatest.ReviewOutputKey,
 					Body:                  body,
 					RemoveProgressComment: true,
-					PreserveReviewBody:    lockedLatest.Status == models.CodeReviewSessionStatusStale,
+					PreserveReviewBody:    lockedLatest.Status == models.CodeReviewSessionStatusStale || protected != nil,
 				}); err != nil {
 					return fmt.Errorf("finalize code review summary: %w", err)
 				}

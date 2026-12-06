@@ -294,6 +294,81 @@ func TestUncapturedPublicationSerializesPolicyRevocationPostgres(t *testing.T) {
 	require.False(t, current.Config.RiskPolicy.AllowSizeLimitOverride, "the organization revoked permission")
 }
 
+func TestExpiredSummaryIntentRoutesLaterPublicationToSeparateReviewPostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL to verify the separate publication target")
+	}
+	pool := fullRecoveryPostgresPool(t, context.Background())
+	f := seedUncapturedPublicationReview(t, pool, true, true)
+	ctx := f.ctx()
+	reviews := f.stores.CodeReviews
+	priorReviewID := int64(39)
+	oldRequest := uncapturedPublicationIntent{Request: codereviewsvc.SubmitReviewRequest{ExistingReviewID: priorReviewID, OutputKey: f.job.OutputKey, HeadSHA: f.job.HeadSHA}}
+	raw, err := json.Marshal(oldRequest)
+	require.NoError(t, err, "encode the provider target of the uncertain summary edit")
+	require.NoError(t, reviews.RecordUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID, raw), "leave the older summary edit unresolved")
+	_, err = reviews.MarkActiveReviewStale(ctx, f.job.OrgID, f.job.SessionID, "size limits restored")
+	require.NoError(t, err, "supersede the earlier attempt without clearing its receipt intent")
+
+	// A separate later full review targets the same PR and prior GitHub summary.
+	job := f.job
+	job.SessionID, job.MetadataID, job.OutputKey = uuid.New(), uuid.New(), "later-review"
+	job.RequestContext = nil
+	job.ExistingGitHubReviewID = &priorReviewID
+	job.PreviousReviewBody = new("Previous review findings.")
+	_, err = pool.Exec(ctx, `INSERT INTO sessions(id,org_id,repository_id,origin,status) VALUES($1,$2,$3,'code_review','running')`, job.SessionID, job.OrgID, job.RepositoryID)
+	require.NoError(t, err, "create a later review session")
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_session_metadata(id,org_id,session_id,repository_id,pull_request_id,policy_id,base_sha,head_sha,trigger_source,status,phase,review_output_key)
+ VALUES($1,$2,$3,$4,$5,$6,'base','head','slash_command','running','publishing',$7)`, job.MetadataID, job.OrgID, job.SessionID, job.RepositoryID, job.PullRequestID, job.PolicyID, job.OutputKey)
+	require.NoError(t, err, "admit a later, independent review of the same pull request")
+	metadata, err := reviews.GetBySessionID(ctx, job.OrgID, job.SessionID)
+	require.NoError(t, err, "load later review metadata")
+
+	publisher := &inlineRecoveryPublisher{submitErr: errors.New("new review response was lost")}
+	services := &Services{CodeReviews: publisher}
+	_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, job, metadata, nil, models.CodeReviewDecisionApproved, "New review findings.", nil)
+	require.ErrorIs(t, err, errUncapturedPublicationPending, "wait while the older summary can still resolve normally")
+	require.Empty(t, publisher.requests, "the newer review must not overwrite a live receipt marker")
+	_, err = pool.Exec(ctx, `UPDATE code_review_uncaptured_publications SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "expire automatic recovery without removing the original intent")
+
+	check := codereviewsvc.SubmitReviewRequest{ExistingReviewID: priorReviewID, OutputKey: "earlier-uncertain"}
+	err = reviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, lockDB db.DBTX) error {
+		return routeReviewSummaryPublication(lockCtx, db.NewCodeReviewStore(lockDB), reviews, job.OrgID, job.PullRequestID, job.SessionID, metadata.CreatedAt, true, false, &check)
+	})
+	require.ErrorIs(t, err, errUncapturedPublicationPending, "expiry cannot change the existing target of an already attempted edit")
+	require.Equal(t, priorReviewID, check.ExistingReviewID, "respect the uncertain attempt's exact original target")
+
+	_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, job, metadata, nil, models.CodeReviewDecisionApproved, "New review findings.", nil)
+	require.ErrorIs(t, err, publisher.submitErr, "the later authorized attempt creates its own formal review")
+	require.Len(t, publisher.requests, 1, "exactly one attempt reached GitHub")
+	require.Zero(t, publisher.requests[0].ExistingReviewID, "separate review must create instead of overwriting the protected summary")
+	require.True(t, publisher.requests[0].IncludePreviousReviewHistory, "detached review carries the previous review context")
+	foreignTarget, err := reviews.GetReviewSummaryPublicationTarget(ctx, uuid.New(), job.PullRequestID, job.SessionID, job.OutputKey, priorReviewID)
+	require.NoError(t, err, "read under a different organization")
+	require.Equal(t, db.CodeReviewPublicationTarget{}, foreignTarget, "another organization cannot observe the mapping or guarded intent")
+	_, err = reviews.GetUncapturedPublicationIntent(ctx, job.OrgID, job.SessionID)
+	require.ErrorIs(t, err, pgx.ErrNoRows, "ordinary review attempts keep the marker-based retry path")
+	require.ErrorIs(t, guardReviewSummaryEdit(ctx, reviews, job.OrgID, job.PullRequestID, uuid.Nil, priorReviewID), errUncapturedPublicationPending, "age never unprotects the earlier provider marker")
+
+	require.NoError(t, reviews.ClearUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID), "simulate late reconciliation clearing the older intent")
+	// Captured read-only reconciliation restores the same target held by the
+	// attempted request, independent of the previous summary's current state.
+	check.OutputKey = job.OutputKey
+	err = reviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, lockDB db.DBTX) error {
+		return routeReviewSummaryPublication(lockCtx, db.NewCodeReviewStore(lockDB), reviews, job.OrgID, job.PullRequestID, job.SessionID, metadata.CreatedAt, false, false, &check)
+	})
+	require.NoError(t, err, "load a detached target during read-only reconciliation")
+	require.Zero(t, check.ExistingReviewID, "read-only reconciliation must look for the detached review")
+	publisher.submitErr = nil
+	submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, job, metadata, nil, models.CodeReviewDecisionApproved, "New review findings.", nil)
+	require.NoError(t, err, "retry with the same marker-based provider request")
+	require.True(t, sent, "ordinary ambiguous publication continues through its provider marker path")
+	require.Equal(t, new(int64(77)), submission.GitHubReviewID, "the new receipt has its own provider review ID")
+	require.Equal(t, []codereviewsvc.SubmitReviewRequest{publisher.requests[0], publisher.requests[0]}, publisher.requests, "retry retains the separately routed request after the earlier intent resolves")
+}
+
 type uncapturedPublicationTestPublisher struct {
 	inlineRecoveryPublisher
 	submit  func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error)

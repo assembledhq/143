@@ -27,6 +27,9 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 	if err != nil || !found {
 		return result, found, err
 	}
+	if req.ExistingReviewID > 0 && result.ID != req.ExistingReviewID {
+		return result, false, nil
+	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		if req.ExistingReviewID == 0 {
 			if result.SubmittedCommitSHA != req.HeadSHA || result.ReviewState != "APPROVED" {
@@ -46,6 +49,5 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 			result.FormalApprovalURL = &approval.URL
 		}
 	}
-	result.Body = req.Body
 	return result, true, nil
 }

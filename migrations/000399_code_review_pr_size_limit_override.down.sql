@@ -1,2 +1,3 @@
+DROP TABLE code_review_separate_publications;
 DROP TABLE code_review_uncaptured_publications;
 DROP TABLE code_review_pr_size_limit_overrides;

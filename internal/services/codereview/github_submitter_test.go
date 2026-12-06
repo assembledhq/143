@@ -146,6 +146,50 @@ func TestGitHubSubmitter_UpsertReviewStatusCommentRecoversStaleIDFromAppAuthored
 	require.Equal(t, int64(8001), patchedCommentID, "marker recovery must ignore a marker authored by another GitHub app")
 }
 
+func TestGitHubSubmitter_SeparateReviewRetriesByMarker(t *testing.T) {
+	t.Parallel()
+	req := SubmitReviewRequest{
+		InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head",
+		OutputKey: "later-review", Decision: SubmitReviewDecisionApproved, Body: "New result",
+		IncludePreviousReviewHistory: true, PreviousDecision: SubmitReviewDecisionCommentOnly,
+		PreviousDecidedAt: time.Date(2026, time.December, 4, 13, 0, 0, 0, time.UTC),
+	}
+	posts := 0
+	var acceptedBody string
+	client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+		body := "[]"
+		switch r.Method {
+		case http.MethodPost:
+			posts++
+			var sent struct {
+				Body string `json:"body"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&sent), "read the detached GitHub review body")
+			acceptedBody = sent.Body
+			return nil, io.ErrUnexpectedEOF
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, "/reviews") && acceptedBody != "" {
+				raw, err := json.Marshal([]githubReviewListItem{{ID: 77, CommitID: req.HeadSHA, State: "APPROVED", Body: acceptedBody}})
+				require.NoError(t, err, "recreate the provider's accepted review")
+				body = string(raw)
+			}
+		default:
+			t.Fatalf("separate review must not rewrite an existing summary: %s", r.Method)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	submitter := NewGitHubSubmitter(&tokenStub{}, WithGitHubSubmitterHTTPClient(client))
+	_, err := submitter.SubmitReview(context.Background(), req)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the initial response is lost after the provider accepts the review")
+	confirmed, err := submitter.SubmitReview(context.Background(), req)
+	require.NoError(t, err, "ordinary retry reconciles the marker on the newly created review")
+	require.Equal(t, int64(77), confirmed.ID, "retain the accepted separate review ID")
+	require.Equal(t, 1, posts, "retry must not send another review")
+	history := withCodeReviewHistory(req.Body, req.PreviousBody, req.PreviousDecision, req.PreviousDecidedAt)
+	require.NotEqual(t, req.Body, history, "fixture exercises carry-forward history")
+	require.Equal(t, withCodeReviewOutputMarker(history, req.OutputKey), acceptedBody, "separate review preserves history and its own unique receipt marker")
+}
+
 func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 	t.Parallel()
 

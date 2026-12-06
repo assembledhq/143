@@ -247,15 +247,17 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	var preSubmit func(context.Context, db.DBTX, *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
 	var uncaptured *uncapturedPublicationAttempt
 	if assessment == nil {
-		uncaptured = &uncapturedPublicationAttempt{}
-		if len(completions) != 0 {
-			uncaptured.intent.Completion = &completions[0]
-		}
 		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, request *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
 			return uncaptured.prepare(lockCtx, stores.CodeReviews, lockDB, services, job, request)
 		}
-		onSubmitError = func(lockCtx context.Context, submitErr error) error {
-			return uncaptured.reject(lockCtx, stores.CodeReviews, job, submitErr)
+		if job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride {
+			uncaptured = &uncapturedPublicationAttempt{}
+			if len(completions) != 0 {
+				uncaptured.intent.Completion = &completions[0]
+			}
+			onSubmitError = func(lockCtx context.Context, submitErr error) error {
+				return uncaptured.reject(lockCtx, stores.CodeReviews, job, submitErr)
+			}
 		}
 	}
 	if assessment != nil {
@@ -282,6 +284,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				return codereviewsvc.SubmitReviewResult{}, false, db.ErrCodeReviewAssessmentState
 			}
 			if current.PublicationState == models.CodeReviewPublicationUncertain && metadata.GitHubReviewID != nil {
+				if err := routeReviewSummaryPublication(lockCtx, lockedReviews, stores.CodeReviews, job.OrgID, job.PullRequestID, job.SessionID, current.CreatedAt, false, false, request); err != nil {
+					return codereviewsvc.SubmitReviewResult{}, false, err
+				}
 				// Persist a bounded repair attempt before networking. The current job
 				// may retry transient failures, but the sweeper must not recreate it
 				// forever when the known legacy receipt cannot be verified.
@@ -314,6 +319,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 			if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
 				freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
 			}
+			if err := routeReviewSummaryPublication(lockCtx, lockedReviews, stores.CodeReviews, job.OrgID, job.PullRequestID, job.SessionID, current.CreatedAt, freshnessErr == nil, current.PublicationState != models.CodeReviewPublicationUncertain, request); err != nil {
+				return codereviewsvc.SubmitReviewResult{}, false, err
+			}
 			if err := freshnessErr; err != nil {
 				if !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
 					return codereviewsvc.SubmitReviewResult{}, false, err
@@ -338,9 +346,6 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 					return codereviewsvc.SubmitReviewResult{}, false, errors.New("full assessment publication uncertain: review marker not found; pending reconciliation")
 				}
 				return result, true, nil
-			}
-			if err := guardReviewSummaryEdit(lockCtx, lockedReviews, job.OrgID, job.PullRequestID, job.SessionID, request.ExistingReviewID); err != nil {
-				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
 			if current.PublicationState == models.CodeReviewPublicationNotStarted {
 				// Reserve only after the locked capture succeeds. A provider wait

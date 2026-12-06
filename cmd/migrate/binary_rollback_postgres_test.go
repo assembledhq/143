@@ -89,7 +89,9 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
  SELECT org_id,pull_request_id,true,1 FROM code_review_pr_state WHERE org_id=$1`, f.org)
 				batch.Queue(`INSERT INTO code_review_uncaptured_publications (org_id,session_id,request)
  VALUES ($1,$2,'{"Request":{"OutputKey":"synthetic-status-output","HeadSHA":"synthetic-head"}}')`, f.org, f.session)
-				require.NoError(t, conn.SendBatch(ctx, batch).Close(), "seed synthetic PR preference and GitHub publication intent separately from caller metadata")
+				batch.Queue(`INSERT INTO code_review_separate_publications (org_id,session_id,publication_key)
+ VALUES ($1,$2,'synthetic-status-output')`, f.org, f.session)
+				require.NoError(t, conn.SendBatch(ctx, batch).Close(), "seed synthetic PR preference, GitHub publication intent and separate publication target")
 			}
 			if tt.mutation != "" {
 				_, err := conn.Exec(ctx, tt.mutation)
@@ -102,7 +104,10 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 					query += ` || jsonb_build_object('credentials',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM package_registry_credentials x))`
 				}
 				if schema >= 399 {
-					query += ` || jsonb_build_object('overrides',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,pull_request_id) FROM code_review_pr_size_limit_overrides x),'publications',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,session_id) FROM code_review_uncaptured_publications x))`
+					query += ` || jsonb_build_object(
+ 'overrides',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,pull_request_id) FROM code_review_pr_size_limit_overrides x),
+ 'publications',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,session_id) FROM code_review_uncaptured_publications x),
+ 'separate_publications',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,session_id) FROM code_review_separate_publications x))`
 				}
 				err := conn.QueryRow(ctx, "SELECT ("+query+")::text").Scan(&value)
 				require.NoError(t, err, "capture exact ledger, control and business state")

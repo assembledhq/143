@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -24,24 +25,30 @@ func TestReconcileAssessmentPublication(t *testing.T) {
 		decision                    SubmitReviewDecision
 		approvalHead, approvalState string
 		includeApproval, expected   bool
+		summaryID                   int64
 	}{
-		{"both receipts", SubmitReviewDecisionApproved, "head", "APPROVED", true, true},
-		{"summary alone is not approval", SubmitReviewDecisionApproved, "head", "APPROVED", false, false},
-		{"approval for another commit", SubmitReviewDecisionApproved, "old-head", "APPROVED", true, false},
-		{"dismissed approval", SubmitReviewDecisionApproved, "head", "DISMISSED", true, false},
-		{"comment needs only summary", SubmitReviewDecisionCommentOnly, "", "", false, true},
+		{"both receipts", SubmitReviewDecisionApproved, "head", "APPROVED", true, true, 10},
+		{"summary alone is not approval", SubmitReviewDecisionApproved, "head", "APPROVED", false, false, 10},
+		{"approval for another commit", SubmitReviewDecisionApproved, "old-head", "APPROVED", true, false, 10},
+		{"dismissed approval", SubmitReviewDecisionApproved, "head", "DISMISSED", true, false, 10},
+		{"comment needs only summary", SubmitReviewDecisionCommentOnly, "", "", false, true, 10},
+		{"different summary ID cannot confirm the update", SubmitReviewDecisionCommentOnly, "", "", false, false, 19},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			key := "assessment-output"
+			const rawBody = "immutable assessment"
+			previousDecisionAt := time.Date(2026, time.December, 4, 13, 0, 0, 0, time.UTC)
+			publishedBody := withCodeReviewHistory(rawBody, "", SubmitReviewDecisionCommentOnly, previousDecisionAt)
+			require.NotEqual(t, rawBody, publishedBody, "fixture must include history added during the original send")
 			requests := 0
 			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
 				requests++
 				require.Equal(t, http.MethodGet, r.Method, "reconciliation must never replay an external mutation")
 				body := "[]"
 				if strings.HasSuffix(r.URL.Path, "/reviews") {
-					reviews := []githubReviewListItem{{ID: 10, HTMLURL: "https://github.test/summary", Body: withCodeReviewOutputMarker("summary", key)}}
+					reviews := []githubReviewListItem{{ID: tt.summaryID, HTMLURL: "https://github.test/summary", Body: withCodeReviewOutputMarker(publishedBody, key)}}
 					if tt.includeApproval {
 						reviews = append(reviews, githubReviewListItem{ID: 11, HTMLURL: "https://github.test/approval", Body: withCodeReviewOutputMarker("", key+":formal-approval"), CommitID: tt.approvalHead, State: tt.approvalState})
 					}
@@ -52,11 +59,12 @@ func TestReconcileAssessmentPublication(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
 			s := NewGitHubSubmitter(&tokenStub{token: "test"}, WithGitHubSubmitterHTTPClient(client))
-			result, found, err := s.ReconcileAssessmentPublication(context.Background(), SubmitReviewRequest{InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head", OutputKey: key, ExistingReviewID: 10, Decision: tt.decision, Body: "immutable assessment"})
+			result, found, err := s.ReconcileAssessmentPublication(context.Background(), SubmitReviewRequest{InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head", OutputKey: key, ExistingReviewID: 10, Decision: tt.decision, Body: rawBody})
 			require.NoError(t, err, "reconciliation should read both publication identities")
 			require.Equal(t, tt.expected, found, "approval must require the exact commit and confirmed formal marker")
 			if found {
 				require.Equal(t, int64(10), result.ID, "persistent summary ID should remain distinct from formal approval")
+				require.Equal(t, publishedBody, result.Body, "settlement must reuse the verified GitHub body with the previously rendered history")
 				if tt.decision == SubmitReviewDecisionApproved {
 					require.Equal(t, int64(11), *result.FormalApprovalID, "receipt must preserve separate formal approval ID")
 				}

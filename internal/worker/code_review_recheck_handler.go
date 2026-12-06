@@ -576,10 +576,10 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				return errCodeReviewUnsentInputsChanged
 			}
 		}
+		if err := routeReviewSummaryPublication(lockCtx, db.NewCodeReviewStore(tx), stores.CodeReviews, a.OrgID, a.PullRequestID, a.SessionID, current.CreatedAt, allowWrite, current.PublicationState == models.CodeReviewPublicationReserved, &request); err != nil {
+			return err
+		}
 		if allowWrite {
-			if err := guardReviewSummaryEdit(lockCtx, db.NewCodeReviewStore(tx), a.OrgID, a.PullRequestID, uuid.Nil, request.ExistingReviewID); err != nil {
-				return err
-			}
 			if current.PublicationState == models.CodeReviewPublicationReserved {
 				// Commit send intent outside this callback's transaction. A crash
 				// after GitHub accepts must never roll the intent back to unsent.

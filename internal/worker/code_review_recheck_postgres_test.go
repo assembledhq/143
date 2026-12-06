@@ -587,6 +587,9 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	uncertainCompletion := models.CodeReviewAssessmentCompletion{ResultOrigin: models.CodeReviewResultEvidenceOnly, CoverageComplete: true, Decision: models.CodeReviewDecisionNeedsHumanReview, Acceptable: false, StructuredOutcome: json.RawMessage(`{"synthesis":{}}`), RenderedBody: "staged review body"}
 	require.NoError(t, stores.CodeReviewAssessments.StageOutcome(ctx, org, uncertainAssessment, 9, manifest.InputDigest, uncertainCompletion), "stage immutable uncertain publication")
 	require.NoError(t, stores.CodeReviewAssessments.ReservePublication(ctx, org, uncertainAssessment, 9, manifest.InputDigest, "head"), "reserve uncertain publication")
+	_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET previous_published_assessment_id=$3 WHERE org_id=$1 AND id=$2`, org, uncertainAssessment, happyAssessment)
+	require.NoError(t, err, "link a known prior GitHub summary")
+	require.NoError(t, stores.CodeReviews.RecordSeparatePublicationTarget(ctx, org, session, "uncertain-publication"), "freeze an independent receipt target before sending")
 	require.NoError(t, stores.CodeReviewAssessments.MarkPublicationAttemptUncertain(ctx, org, uncertainAssessment, 9, manifest.InputDigest), "record durable send intent")
 	uncertainJobID, uncertainLease := uuid.New(), uuid.New()
 	_, err = pool.Exec(ctx, `INSERT INTO jobs(id,org_id,queue,job_type,payload,status,lock_token) VALUES($1,$2,'agent','run_code_review_recheck','{}','running',$3)`, uncertainJobID, org, uncertainLease)
@@ -607,6 +610,8 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	require.Equal(t, models.CodeReviewPublicationUncertain, uncertainOutcome.PublicationState, "uncertain receipt must remain unresolved")
 	require.Equal(t, "review marker not found after input change; pending reconciliation", *uncertainOutcome.FailureDetail, "persist actionable no-marker detail for operators")
 	require.Equal(t, 1, len(publisher.reconciliations), "changed input should only read the GitHub review marker")
+	require.Zero(t, publisher.reconciliations[0].ExistingReviewID, "read-only evidence reconciliation restores its detached provider target")
+	require.True(t, publisher.reconciliations[0].IncludePreviousReviewHistory, "the detached target retains history from the prior GitHub review")
 	require.Len(t, publisher.requests, sendsBeforeReconciliation, "changed input must not retry an uncertain write")
 	_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, org, uncertainAssessment)
 	require.NoError(t, err, "age unresolved send past bounded reconciliation window")
