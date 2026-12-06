@@ -11431,7 +11431,7 @@
     },
     {
       "id": "internal/worker/code_review_recheck_handler.go:newRunCodeReviewRecheckHandler",
-      "source_sha256": "3d8a5ecdc9db004848000a805d6a55c385bb485935e10648679740fe1b758f22",
+      "source_sha256": "99dd7538e80c34ee3b725fe74c486f5752221470da17f326e4b9df3ab11444a5",
       "operation": "newRunCodeReviewRecheckHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewRecheckHandler in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/worker/code_review_recheck_handler.go:failCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck; internal/worker/code_review_recheck_handler.go:registerCodeReviewRecheckDeadLetterReconciliation; internal/worker/code_review_recheck_handler.go:resumeCodeReviewRecheckPublication; internal/worker/code_review_recheck_handler.go:settleCodeReviewAssessment; stores.CodeReviewRechecks.FailTerminalJob; no independent authorization proof inferred.",
@@ -11456,7 +11456,7 @@
       "operation": "compose recheck assessment/request/scheduler/status-job settlement inside actual publication-lock owner",
       "owner": "publishCodeReviewRecheck callback; CodeReviewStore.RunWithGitHubPublicationLock owns the existing physical transaction",
       "predicate": "Preserves exact current assessment status/input/generation, saved outcome/publication receipt, worker job/token lock and bounded GitHub freshness/reconciliation protocol. Completion still updates assessment first, asserts callback DBTX is concrete pgx.Tx with the same unavailable-transaction error, then calls SettleAssessmentInTx on that exact tx and conditionally enqueues the existing status-comment job.",
-      "lock": "Existing bounded publication slot -> outer Begin/timeouts -> publication PR advisory -> actual job row lock -> receipt update when applicable/assessment completion -> same-tx PR scheduler advisory/ownership/row lock/shared terminal policy -> optional final status job -> outer Commit. Temporary scheduler store has nil streams; no nested settlement savepoint, replacement owner, pool fallback or new scheduling event.",
+      "lock": "Existing bounded publication slot -> outer Begin/timeouts -> publication PR advisory -> actual job row lock -> shared org policy advisory (only when an approval relies on a size limit waiver; held until commit so a policy save cannot overtake the send) -> receipt update when applicable/assessment completion -> same-tx PR scheduler advisory/ownership/row lock/shared terminal policy -> optional final status job -> outer Commit. Temporary scheduler store has nil streams; no nested settlement savepoint, replacement owner, pool fallback or new scheduling event.",
       "stale_result": "Existing completed replay remains no-op; wrong supervisor lease/current state/input or completion/settlement/final-job failure aborts the actual owner unit, including earlier staged receipt, assessment, request and scheduler writes. Owner commit errors propagate without a new retry or notification; unknown commit is not proof of rollback. Existing retry/error classification and optional-status-updater branch are retained.",
       "classification": "unfenced-needs-conversion",
       "migration": "0a actual callback composition only: the two-line change uses the publication owner's concrete tx rather than entering the top-level settlement wrapper. Pre-Begin StageOutcome/ReservePublication and independently committed send-intent/receipt reconciliation boundaries remain distinct; external GitHub publication is not made atomically transactional with PostgreSQL.",
@@ -11465,7 +11465,7 @@
       "fence_outcome": "This 0a same-owner composition adds no canonical stale-authority fence or permission to publish stale external results. Future AuthorizationRejected must abort shared projection; stale own-attempt handling skips current status/result/checkpoint/phase/ack/owner projection and publication. Exact domain receipt/current allocation/epochs and compatible locks/floor remain prerequisites.",
       "prerequisite_0a": "Compose ReviewAuthority with immutable allocation/current epochs/domain receipt and chosen compatible locks/floor before canonical shared projection. Preserve existing bounded external receipt protocol and pre-Begin boundaries, completion ordering, whole-owner error handling, optional status job and nil-streams temporary scheduler; do not infer external atomicity or rollback from uncertain commit.",
       "evidence": [
-        "internal/worker/code_review_recheck_handler.go:434",
+        "internal/worker/code_review_recheck_handler.go:448",
         "Discovered: boundary-caller",
         "internal/worker/code_review_recheck_settlement_wiring_test.go",
         "internal/worker/code_review_recheck_settlement_postgres_test.go",
@@ -11491,7 +11491,7 @@
     },
     {
       "id": "internal/worker/code_review_recheck_handler.go:resumeCodeReviewRecheckPublication",
-      "source_sha256": "b603b0914e4eee01b6eb033308b5d4f56f464e8e27f1ea2e8dc57a9fba6180a5",
+      "source_sha256": "c7c2a8149e2a5862c2ccc8e653ea4ea1a5cc2cc4b6aecd4e79f4034248753e05",
       "operation": "resumeCodeReviewRecheckPublication: indirect lifecycle caller (syntax observation only)",
       "owner": "resumeCodeReviewRecheckPublication in internal/worker",
       "predicate": "Syntactic boundary/callee candidates: internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck; no independent authorization proof inferred.",
@@ -11500,7 +11500,7 @@
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
-        "internal/worker/code_review_recheck_handler.go:594",
+        "internal/worker/code_review_recheck_handler.go:629",
         "Discovered: indirect-caller",
         "Boundary/call candidate: internal/worker/code_review_recheck_handler.go:publishCodeReviewRecheck"
       ]
