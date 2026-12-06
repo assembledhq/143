@@ -453,6 +453,12 @@ func (s *CodeReviewStore) SavePolicyExpectingVersion(ctx context.Context, orgID 
 	return s.savePolicy(ctx, orgID, config, createdByUserID, &expectedVersion, nil)
 }
 
+// codeReviewPolicyLockKey names the advisory lock that serializes policy saves
+// with publications that depend on the policy.
+func codeReviewPolicyLockKey(orgID uuid.UUID) string {
+	return "code_review_policy:" + orgID.String()
+}
+
 func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, config models.CodeReviewPolicyConfig, createdByUserID *uuid.UUID, expectedVersion *int, patch json.RawMessage) (models.CodeReviewPolicyRecord, error) {
 	if patch == nil {
 		if err := config.ValidatePromptFields(); err != nil {
@@ -471,7 +477,7 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 
 	if _, err := tx.Exec(ctx,
 		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		"code_review_policy:"+orgID.String(),
+		codeReviewPolicyLockKey(orgID),
 	); err != nil {
 		return models.CodeReviewPolicyRecord{}, fmt.Errorf("acquire code review policy lock: %w", err)
 	}

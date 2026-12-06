@@ -114,7 +114,7 @@ CREATE TRIGGER synthetic_recheck_publication_reject BEFORE INSERT ON jobs FOR EA
 			if tt.wrongLease {
 				callCtx = jobctx.WithLockToken(callCtx, uuid.New())
 			}
-			err = publishCodeReviewRecheck(callCtx, fixture.stores, services, assessment, pr, completion.Decision, completion.RenderedBody, completion)
+			err = publishCodeReviewRecheck(callCtx, fixture.stores, services, assessment, pr, completion.Decision, completion.RenderedBody, completion, false)
 			require.NoError(t, owner.observationErr, "all owner observations must use the preopened separate physical connection")
 			require.Equal(t, 1, owner.begins, "the actual publication-lock owner must acquire exactly one outer transaction")
 			require.Zero(t, owner.tx.nestedBegins, "the publication callback must never begin a settlement savepoint or replacement transaction")
@@ -161,7 +161,7 @@ CREATE TRIGGER synthetic_recheck_publication_reject BEFORE INSERT ON jobs FOR EA
 			require.Equal(t, baseline, unchangedBaseline, "evidence publication must preserve every immutable baseline field")
 			// Replaying the saved input takes the existing completed branch. It
 			// neither resettles the scheduler nor creates another status job.
-			require.NoError(t, publishCodeReviewRecheck(callCtx, fixture.stores, services, assessment, pr, completion.Decision, completion.RenderedBody, completion), "a committed publication replay must remain a no-op")
+			require.NoError(t, publishCodeReviewRecheck(callCtx, fixture.stores, services, assessment, pr, completion.Decision, completion.RenderedBody, completion, false), "a committed publication replay must remain a no-op")
 			replayed, err := recheckPublicationGraph(ctx, observer, assessment.OrgID)
 			require.NoError(t, err, "read the exact graph after replay")
 			require.Equal(t, after, replayed, "completed publication replay must preserve all durable rows and clocks exactly")

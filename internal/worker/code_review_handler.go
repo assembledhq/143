@@ -53,6 +53,9 @@ type runCodeReviewPayload struct {
 	TriggeringDisputeID     *uuid.UUID                          `json:"triggering_dispute_id,omitempty"`
 
 	RepositoryGuidance *models.CodeReviewRepositoryGuidance `json:"-"`
+	// SizeLimitOverride is loaded per attempt so a pull request's accepted
+	// override applies to every later review, not only its original commit.
+	SizeLimitOverride *models.CodeReviewSizeLimitOverride `json:"-"`
 }
 
 const codeReviewRawOutputInlineLimit = 32 * 1024
@@ -137,6 +140,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		}
 		if job.RequestContext != nil && job.RequestContext.OverrideSizeLimits && !codeReviewCanValidateOverrideScope(services) {
 			job.RequestContext.OverrideSizeLimits = false
+		}
+		if err := loadCodeReviewSizeLimitOverride(ctx, stores, services, &job); err != nil {
+			return err
 		}
 		reviewLog := codeReviewTimingLogger(ctx, logger, job)
 		defer func() {
@@ -1111,6 +1117,67 @@ func syncCodeReviewPullRequestState(ctx context.Context, services *Services, log
 		return err
 	}
 	return refreshCodeReviewPullRequestState(ctx, services, logger, job)
+}
+
+// loadCodeReviewSizeLimitOverride attaches the pull request's accepted size
+// limit override. Policy still decides whether it applies.
+func loadCodeReviewSizeLimitOverride(ctx context.Context, stores *Stores, services *Services, job *runCodeReviewPayload) error {
+	job.SizeLimitOverride = nil
+	if stores == nil || stores.CodeReviews == nil || job.PullRequestID == uuid.Nil || !codeReviewCanValidateOverrideScope(services) {
+		return nil
+	}
+	override, err := stores.CodeReviews.GetSizeLimitOverride(ctx, job.OrgID, job.PullRequestID)
+	if err != nil {
+		return fmt.Errorf("load size limit override: %w", err)
+	}
+	if override == nil {
+		return nil
+	}
+	// The waiver outlives the request that created it, so it follows the
+	// organization's current policy rather than the policy pinned when it was
+	// accepted. Turning overrides off withdraws every waiver.
+	allowed, err := codeReviewSizeLimitOverrideAllowedNow(ctx, stores, job.OrgID)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		job.SizeLimitOverride = override
+	}
+	return nil
+}
+
+var errCodeReviewSizeLimitOverrideWithdrawn = errors.New("size limit overrides were turned off before the approval was posted")
+
+func codeReviewSizeLimitOverrideAllowedNow(ctx context.Context, stores *Stores, orgID uuid.UUID) (bool, error) {
+	policy, err := stores.CodeReviews.ResolvePolicy(ctx, orgID)
+	if err != nil {
+		return false, fmt.Errorf("resolve code review policy for size limit override: %w", err)
+	}
+	return policy.Config.RiskPolicy.AllowSizeLimitOverride, nil
+}
+
+// codeReviewApprovalNeedsOverrideRecheck reports whether posting this review
+// depends on a pull request waiver that must still be allowed when it is sent.
+func codeReviewApprovalNeedsOverrideRecheck(decision models.CodeReviewDecision, job runCodeReviewPayload) bool {
+	return decision == models.CodeReviewDecisionApproved && job.SizeLimitOverride != nil
+}
+
+// confirmCodeReviewSizeLimitOverride fails closed when overrides were turned off
+// while a review that relies on a pull request waiver was running. It must run
+// on the publication transaction: the shared policy lock it takes holds off
+// policy saves until the send finishes.
+func confirmCodeReviewSizeLimitOverride(ctx context.Context, tx db.DBTX, orgID uuid.UUID, usesWaiver bool) error {
+	if !usesWaiver {
+		return nil
+	}
+	allowed, err := db.NewCodeReviewStore(tx).SizeLimitOverrideAllowedForPublication(ctx, orgID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errCodeReviewSizeLimitOverrideWithdrawn
+	}
+	return nil
 }
 
 func codeReviewCanValidateOverrideScope(services *Services) bool {
@@ -3926,6 +3993,7 @@ func codeReviewStableFailureReviewBody(services *Services, job runCodeReviewPayl
 		ReviewNowURL:         codeReviewAvailableReviewNowURL(services, job.SessionID),
 		SizeLimitOverrideURL: codeReviewSizeLimitOverrideURL(policy, codeReviewAvailableReviewNowURL(services, job.SessionID)),
 		OverriddenSizeLimits: decision.OverriddenSizeLimits,
+		SizeLimitOverride:    job.SizeLimitOverride,
 		ReviewProvenance:     codeReviewHistoryProvenance(liveCodeReviewOutcomeInput{Job: job}),
 		ChangeStatsAvailable: true,
 		FilesChanged:         len(changedFiles),
@@ -4116,6 +4184,7 @@ func evaluateLiveCodeReviewOutcome(input liveCodeReviewOutcomeInput) (models.Cod
 		ReviewNowURL:              input.ReviewNowURL,
 		SizeLimitOverrideURL:      codeReviewSizeLimitOverrideURL(policy, input.ReviewNowURL),
 		OverriddenSizeLimits:      decision.OverriddenSizeLimits,
+		SizeLimitOverride:         input.Job.SizeLimitOverride,
 		ReviewProvenance:          codeReviewHistoryProvenance(input),
 		DescriptionPassed:         descriptionPassed,
 		DescriptionIssues:         codeReviewFailedDescriptionRequirements(descriptionEvaluation.RequirementSummaries),
@@ -5282,6 +5351,13 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	var result codereviewsvc.SubmitReviewResult
 	var reconciled bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
+		// Assessment publications check the waiver themselves, before they
+		// commit send intent, so a denied first attempt stays unsent.
+		if preSubmit == nil {
+			if err := confirmCodeReviewSizeLimitOverride(lockCtx, tx, job.OrgID, codeReviewApprovalNeedsOverrideRecheck(decision, job)); err != nil {
+				return err
+			}
+		}
 		if preSubmit != nil {
 			var preSubmitErr error
 			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, submitRequest)

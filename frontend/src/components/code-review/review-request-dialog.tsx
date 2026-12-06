@@ -133,8 +133,8 @@ export function ReviewRequestDialog({ open, onClose, mode, target, loading, erro
               mutation.reset();
             }} />
             <div className="space-y-1">
-              <Label htmlFor="override-size-limits">Override size limits for this review</Label>
-              <p className="text-xs text-muted-foreground">The override applies only to the linked review&apos;s head and base. It waives the files, additions, and deletions limits. All other safeguards still apply.</p>
+              <Label htmlFor="override-size-limits">Override size limits for this pull request</Label>
+              <p className="text-xs text-muted-foreground">The override applies to this review and every later review of this pull request, including after new commits. It waives the files, additions, and deletions limits. All other safeguards still apply.</p>
             </div>
           </div> : null}
           {unavailable && !loading && !error ? <p role="status" className="text-sm text-muted-foreground">{unavailable}</p> : null}

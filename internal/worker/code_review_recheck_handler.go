@@ -282,6 +282,9 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 			return refreshUnsentCodeReviewEvidence(ctx, services, a, "inputs changed during evidence assessment")
 		}
 		payload := runCodeReviewPayload{OrgID: a.OrgID, SessionID: a.SessionID, RepositoryID: a.RepositoryID, PullRequestID: a.PullRequestID, PolicyID: a.PolicyID, HeadSHA: a.HeadSHA, OutputKey: a.PublicationKey, FromFork: fresh.Snapshot.FromFork, PullRequestAuthor: fresh.Snapshot.AuthorLogin, RequestContext: requestContext}
+		if err := loadCodeReviewSizeLimitOverride(ctx, stores, services, &payload); err != nil {
+			return err
+		}
 		health, err := loadStoredCodeReviewHealth(ctx, stores, payload, fresh.PullRequest)
 		if err != nil {
 			return err
@@ -324,7 +327,7 @@ func newRunCodeReviewRecheckHandler(stores *Stores, services *Services, logger z
 		if err != nil {
 			return err
 		}
-		if err = publishCodeReviewRecheck(ctx, stores, services, a, fresh.PullRequest, decision.Decision, body, models.CodeReviewAssessmentCompletion{ResultOrigin: models.CodeReviewResultEvidenceOnly, CoverageComplete: true, Decision: decision.Decision, Acceptable: decision.Acceptable, RiskReasonDetails: reasons, StructuredOutcome: outcome, RenderedBody: body}); err != nil {
+		if err = publishCodeReviewRecheck(ctx, stores, services, a, fresh.PullRequest, decision.Decision, body, models.CodeReviewAssessmentCompletion{ResultOrigin: models.CodeReviewResultEvidenceOnly, CoverageComplete: true, Decision: decision.Decision, Acceptable: decision.Acceptable, RiskReasonDetails: reasons, StructuredOutcome: outcome, RenderedBody: body}, codeReviewApprovalNeedsOverrideRecheck(decision.Decision, payload)); err != nil {
 			if errors.Is(err, errCodeReviewPublicationSuperseded) {
 				return nil
 			}
@@ -439,7 +442,10 @@ func settleCodeReviewAssessment(ctx context.Context, stores *Stores, a models.Co
 	return db.NewCodeReviewScheduleStore(stores.ThreadSendTx).SettleAssessment(ctx, a.OrgID, a.ID)
 }
 
-func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Services, a models.CodeReviewAssessment, pr models.PullRequest, decision models.CodeReviewDecision, body string, completion models.CodeReviewAssessmentCompletion) error {
+// usesWaiver reports that the decision relies on the pull request's size limit
+// waiver, so the send must hold the policy lock and fail closed if overrides
+// were turned off.
+func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Services, a models.CodeReviewAssessment, pr models.PullRequest, decision models.CodeReviewDecision, body string, completion models.CodeReviewAssessmentCompletion, usesWaiver bool) error {
 	if services.CodeReviews == nil {
 		return errors.New("code review publisher unavailable")
 	}
@@ -517,7 +523,19 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 		var result codereviewsvc.SubmitReviewResult
 		allowWrite := false
 		inputsChanged := false
-		{
+		waiverWithdrawn := false
+		if err := confirmCodeReviewSizeLimitOverride(lockCtx, tx, a.OrgID, usesWaiver); err != nil {
+			if !errors.Is(err, errCodeReviewSizeLimitOverrideWithdrawn) {
+				return err
+			}
+			if current.PublicationState == models.CodeReviewPublicationReserved {
+				return errCodeReviewUnsentInputsChanged
+			}
+			// A send may already have started: only reconcile its receipt.
+			waiverWithdrawn = true
+			inputsChanged = true
+		}
+		if !waiverWithdrawn {
 			var manifest codereviewsvc.ReviewInputManifest
 			if err = json.Unmarshal(current.InputManifest, &manifest); err != nil {
 				return err
@@ -617,7 +635,18 @@ func resumeCodeReviewRecheckPublication(ctx context.Context, stores *Stores, ser
 	if err != nil {
 		return err
 	}
-	if err := publishCodeReviewRecheck(ctx, stores, services, a, pr, *a.Decision, *a.RenderedBody, completion); err != nil {
+	// The staged outcome doesn't record whether it relied on the waiver, so an
+	// approval on a pull request with one is treated as relying on it. If the
+	// waiver was withdrawn, the evidence is refreshed and evaluated again.
+	usesWaiver := false
+	if *a.Decision == models.CodeReviewDecisionApproved {
+		override, err := stores.CodeReviews.GetSizeLimitOverride(ctx, a.OrgID, a.PullRequestID)
+		if err != nil {
+			return err
+		}
+		usesWaiver = override != nil
+	}
+	if err := publishCodeReviewRecheck(ctx, stores, services, a, pr, *a.Decision, *a.RenderedBody, completion, usesWaiver); err != nil {
 		if errors.Is(err, errCodeReviewPublicationSuperseded) {
 			return nil
 		}
