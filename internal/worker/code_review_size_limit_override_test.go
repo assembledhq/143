@@ -90,7 +90,7 @@ func TestCodeReviewStableFailureReviewBodyNamesPullRequestOverride(t *testing.T)
 	decision := models.EvaluateCodeReviewDecision(policy, risk)
 	body := codeReviewStableFailureReviewBody(&Services{FrontendURL: "https://143.test"}, job, policy, decision, changedFiles)
 
-	require.Contains(t, body, "**Size limits overridden for this review:** This change has 101 additions; the policy limit is 100. Overridden for this pull request by octocat at `1234567` on Dec 5, 2026.", "a later push should keep the override and name its origin")
+	require.Contains(t, body, "**Size limits overridden for this review:** This change has 101 additions; the policy limit is 100. Overridden for this pull request by `octocat` at `1234567` on Dec 5, 2026.", "a later push should keep the override and name its origin")
 	require.NotContains(t, body, "[Override size limits]", "a covered pull request should not ask for another override")
 }
 
@@ -116,4 +116,21 @@ func TestCodeReviewSizeLimitOverrideURL(t *testing.T) {
 			require.Equal(t, tt.expected, codeReviewSizeLimitOverrideURL(policy, tt.target), "the link should appear only when an override can take effect")
 		})
 	}
+}
+
+func TestCodeReviewApprovalNeedsOverrideRecheck(t *testing.T) {
+	t.Parallel()
+
+	waived := runCodeReviewPayload{SizeLimitOverride: &models.CodeReviewSizeLimitOverride{HeadSHA: "1234567890"}}
+	require.True(t, codeReviewApprovalNeedsOverrideRecheck(models.CodeReviewDecisionApproved, waived), "an approval under a pull request waiver must recheck the live policy")
+	require.False(t, codeReviewApprovalNeedsOverrideRecheck(models.CodeReviewDecisionNeedsHumanReview, waived), "only approvals depend on the waiver")
+	require.False(t, codeReviewApprovalNeedsOverrideRecheck(models.CodeReviewDecisionApproved, runCodeReviewPayload{}), "an approval without a waiver needs no recheck")
+}
+
+func TestCodeReviewSizeLimitOverrideOriginEscapesRequester(t *testing.T) {
+	t.Parallel()
+
+	override := &models.CodeReviewSizeLimitOverride{RequestedBy: "[evil](https://example.test) `@team`\n**bold**"}
+	require.Equal(t, "Overridden for this pull request by `[evil](https://example.test) @team **bold**`.", override.Origin(), "the requester should render as inert code")
+	require.Equal(t, "Overridden for this pull request.", (&models.CodeReviewSizeLimitOverride{RequestedBy: " `` "}).Origin(), "a name of only backticks should be dropped")
 }

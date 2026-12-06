@@ -500,6 +500,20 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			if err := scoped.validateSizeLimitOverrideSource(ctx, input, snapshot); err != nil {
 				return err
 			}
+			// Only a fresh member request with a validated comparison, accepted
+			// while the policy allows overrides, covers later reviews. Recording
+			// here also covers requests that join an active review below.
+			if requesterID != nil && input.RequestContext.OverrideSizeLimits {
+				policy, err := scoped.policies.ResolvePolicy(ctx, input.OrgID)
+				if err != nil {
+					return err
+				}
+				if policy.Config.RiskPolicy.AllowSizeLimitOverride {
+					if err := db.RecordCodeReviewSizeLimitOverride(ctx, tx, input.OrgID, input.PullRequestID, requesterID, snapshot.HeadSHA); err != nil {
+						return err
+					}
+				}
+			}
 			// The source is part of the request identity. Subsequent refreshes
 			// and retries use the comparison bound below.
 			request := *input.RequestContext
@@ -730,13 +744,6 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 		}
 		if requesterID != nil && !policy.Config.Enabled {
 			return ErrReviewIneligible
-		}
-		// An accepted override covers every later review of this pull request.
-		if input.ExplicitRequest && input.RequestContext != nil && input.RequestContext.OverrideSizeLimits &&
-			policy.Config.RiskPolicy.AllowSizeLimitOverride {
-			if err := db.RecordCodeReviewSizeLimitOverride(ctx, tx, input.OrgID, input.PullRequestID, requesterID, snapshot.HeadSHA); err != nil {
-				return err
-			}
 		}
 		approved, err := scoped.metadata.HasApprovedByPullRequest(ctx, input.OrgID, input.PullRequestID)
 		if err != nil {

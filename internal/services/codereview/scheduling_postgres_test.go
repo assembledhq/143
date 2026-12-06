@@ -1228,15 +1228,22 @@ func testSchedulingSizeLimitOverrideCoversPullRequest(t *testing.T, pool *pgxpoo
 	ctx := context.Background()
 	service, _, sessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
 	store := db.NewCodeReviewStore(pool)
+	userID := uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO users(id,org_id,email,name,github_login) VALUES($1,$2,$3,'Override reviewer','override-reviewer')`, userID, org, userID.String()+"@example.test")
+	require.NoError(t, err, "create the requesting member")
 	original, err := snapshot.GetCodeReviewPullRequestSnapshot(ctx, org, repo, 17)
 	require.NoError(t, err, "read the comparison before the override request")
+	requireNoOverride := func(message string) {
+		t.Helper()
+		override, err := store.GetSizeLimitOverride(ctx, org, pr)
+		require.NoError(t, err, "read the pull request override")
+		require.Nil(t, override, message)
+	}
 
-	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow, OverrideSizeLimits: true, OverrideReviewSessionID: &sessionID}
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), RequesterID: &userID, Mode: models.CodeReviewReviewNow, OverrideSizeLimits: true, OverrideReviewSessionID: &sessionID}
 	_, err = service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "an override request is accepted while the policy disallows it")
-	override, err := store.GetSizeLimitOverride(ctx, org, pr)
-	require.NoError(t, err, "read the override while the policy disallows it")
-	require.Nil(t, override, "a request the policy disallows must not cover later reviews")
+	requireNoOverride("a request the policy disallows must not cover later reviews")
 
 	policy, err := store.ResolvePolicy(ctx, org)
 	require.NoError(t, err, "read the scheduling policy")
@@ -1244,13 +1251,25 @@ func testSchedulingSizeLimitOverrideCoversPullRequest(t *testing.T, pool *pgxpoo
 	config.RiskPolicy.AllowSizeLimitOverride = true
 	_, err = store.SavePolicy(ctx, org, config, nil)
 	require.NoError(t, err, "allow size limit overrides")
+	_, err = service.QueueReviewChanged(ctx, ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr})
+	require.NoError(t, err, "a wake should restore the pending request")
+	requireNoOverride("a pending request accepted while overrides were off must not cover later reviews once they are on")
+
+	withoutRequester := request
+	withoutRequester.RequestID = uuid.New()
+	withoutRequester.RequesterID = nil
+	_, err = service.RequestScheduledReview(ctx, withoutRequester)
+	require.NoError(t, err, "a request without a member is still accepted")
+	requireNoOverride("only a member's request can cover later reviews")
+
 	request.RequestID = uuid.New()
 	_, err = service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "the allowed override request should be accepted")
-	override, err = store.GetSizeLimitOverride(ctx, org, pr)
+	override, err := store.GetSizeLimitOverride(ctx, org, pr)
 	require.NoError(t, err, "read the accepted override")
 	require.NotNil(t, override, "an accepted override should cover the pull request")
 	require.Equal(t, original.HeadSHA, override.HeadSHA, "the override should name the commit it was accepted on")
+	require.Equal(t, "override-reviewer", override.RequestedBy, "the override should name its requester")
 
 	snapshot.update(func(s *ghservice.CodeReviewPullRequestSnapshot) { s.HeadSHA = strings.Repeat("c", 40) })
 	_, err = service.QueueReviewChanged(ctx, ReviewChangedInput{OrgID: org, RepositoryID: repo, PullRequestID: pr})

@@ -1130,7 +1130,51 @@ func loadCodeReviewSizeLimitOverride(ctx context.Context, stores *Stores, servic
 	if err != nil {
 		return fmt.Errorf("load size limit override: %w", err)
 	}
-	job.SizeLimitOverride = override
+	if override == nil {
+		return nil
+	}
+	// The waiver outlives the request that created it, so it follows the
+	// organization's current policy rather than the policy pinned when it was
+	// accepted. Turning overrides off withdraws every waiver.
+	allowed, err := codeReviewSizeLimitOverrideAllowedNow(ctx, stores, job.OrgID)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		job.SizeLimitOverride = override
+	}
+	return nil
+}
+
+var errCodeReviewSizeLimitOverrideWithdrawn = errors.New("size limit overrides were turned off before the approval was posted")
+
+func codeReviewSizeLimitOverrideAllowedNow(ctx context.Context, stores *Stores, orgID uuid.UUID) (bool, error) {
+	policy, err := stores.CodeReviews.ResolvePolicy(ctx, orgID)
+	if err != nil {
+		return false, fmt.Errorf("resolve code review policy for size limit override: %w", err)
+	}
+	return policy.Config.RiskPolicy.AllowSizeLimitOverride, nil
+}
+
+// codeReviewApprovalNeedsOverrideRecheck reports whether posting this review
+// depends on a pull request waiver that must still be allowed when it is sent.
+func codeReviewApprovalNeedsOverrideRecheck(decision models.CodeReviewDecision, job runCodeReviewPayload) bool {
+	return decision == models.CodeReviewDecisionApproved && job.SizeLimitOverride != nil
+}
+
+// confirmCodeReviewSizeLimitOverride fails closed when overrides were turned off
+// while a review that relies on a pull request waiver was running.
+func confirmCodeReviewSizeLimitOverride(ctx context.Context, stores *Stores, decision models.CodeReviewDecision, job runCodeReviewPayload) error {
+	if !codeReviewApprovalNeedsOverrideRecheck(decision, job) {
+		return nil
+	}
+	allowed, err := codeReviewSizeLimitOverrideAllowedNow(ctx, stores, job.OrgID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errCodeReviewSizeLimitOverrideWithdrawn
+	}
 	return nil
 }
 
@@ -5314,6 +5358,9 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 			if reconciled {
 				return nil
 			}
+		}
+		if err := confirmCodeReviewSizeLimitOverride(lockCtx, stores, decision, job); err != nil {
+			return err
 		}
 		var submitErr error
 		result, submitErr = services.CodeReviews.SubmitReview(lockCtx, submitRequest)

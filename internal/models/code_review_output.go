@@ -729,8 +729,10 @@ func (o *CodeReviewSizeLimitOverride) Origin() string {
 		return ""
 	}
 	text := "Overridden for this pull request"
-	if requester := strings.TrimSpace(o.RequestedBy); requester != "" {
-		text += " by " + requester
+	// Display names are user-controlled. A code span keeps them from becoming
+	// links, mentions, or formatting in the GitHub review body.
+	if requester := strings.Join(strings.Fields(strings.ReplaceAll(o.RequestedBy, "`", "")), " "); requester != "" {
+		text += " by `" + requester + "`"
 	}
 	if revision := codeReviewShortSHA(o.HeadSHA); revision != "" {
 		text += " at `" + revision + "`"
