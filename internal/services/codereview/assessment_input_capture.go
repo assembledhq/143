@@ -324,6 +324,11 @@ func (s *AssessmentInputCaptureService) CaptureAssessmentInputs(ctx context.Cont
 		}
 		prSchedule = state
 	}
+	effectivePROverride := prSchedule.SizeLimitsOverridden && resolved.Config.RiskPolicy.AllowSizeLimitOverride
+	var prOverrideVersion int64
+	if effectivePROverride {
+		prOverrideVersion = prSchedule.SizeLimitOverrideVersion
+	}
 	config := resolved.Config
 	activeAuthorTeams := make([]string, 0, len(config.RiskPolicy.EligibleAuthorTeams))
 	owner, _, hasOwner := strings.Cut(strings.TrimSpace(repo.FullName), "/")
@@ -355,7 +360,7 @@ func (s *AssessmentInputCaptureService) CaptureAssessmentInputs(ctx context.Cont
 			Repository                   json.RawMessage
 			ExternalContextDigest        string
 		}{snapshot.HeadSHA, snapshot.BaseSHA, config.ReviewInstructions, config.AutomatedApprovalPolicy, repo.Settings, externalDigest}), ExternalInputsComplete: true},
-		Title: snapshot.Title, Description: snapshot.Body, Visual: visualInput, TextEvidence: ReviewTextInput{Items: textItems, UnclassifiedDigest: digestJSON(unclassified), Complete: true, SourceProvenanceComplete: true, FullDiscussionCaptured: true, ParseAmbiguous: parseAmbiguous}, Request: ReviewRequestInput{SubstantiveText: text, UseReviewHistory: useReviewHistory, PRSizeLimitOverride: prSchedule.SizeLimitsOverridden && config.RiskPolicy.AllowSizeLimitOverride, PRSizeLimitOverrideVersion: prSchedule.SizeLimitOverrideVersion},
+		Title: snapshot.Title, Description: snapshot.Body, Visual: visualInput, TextEvidence: ReviewTextInput{Items: textItems, UnclassifiedDigest: digestJSON(unclassified), Complete: true, SourceProvenanceComplete: true, FullDiscussionCaptured: true, ParseAmbiguous: parseAmbiguous}, Request: ReviewRequestInput{SubstantiveText: text, UseReviewHistory: useReviewHistory, PRSizeLimitOverride: effectivePROverride, PRSizeLimitOverrideVersion: prOverrideVersion},
 		Gates: ReviewGateInput{EligibilityDigest: digestJSON(struct {
 			MergeGuard        string
 			HasConflicts      bool

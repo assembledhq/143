@@ -1,3 +1,2 @@
-ALTER TABLE code_review_pr_state
-    DROP COLUMN size_limits_overridden,
-    DROP COLUMN size_limit_override_version;
+DROP TABLE code_review_uncaptured_publications;
+DROP TABLE code_review_pr_size_limit_overrides;

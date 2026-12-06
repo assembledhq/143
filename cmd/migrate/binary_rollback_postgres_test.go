@@ -50,14 +50,14 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 		tc.name = "source revert " + tc.name
 		tc.source = true
 		if tc.name == "source revert different schema" {
-			tc.mutation = "UPDATE schema_migrations SET version=399"
+			tc.mutation = "UPDATE schema_migrations SET version=400"
 		}
 		tc.refusal = strings.ReplaceAll(tc.refusal, "392", "393")
 		if strings.Contains(tc.name, "dirty ledger") {
 			tc.refusal = "dirty migration ledger"
 		}
 		if tc.name == "source revert different schema" {
-			tc.refusal = "schema through 398 only"
+			tc.refusal = "schema through 399 only"
 		}
 		tests = append(tests, tc)
 	}
@@ -81,6 +81,16 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 			if schema >= 393 {
 				seedInactiveRollbackCredential(t, ctx, conn, f.org)
 			}
+			if schema >= 399 {
+				batch := &pgx.Batch{}
+				batch.Queue(`INSERT INTO code_review_pr_state (org_id,repository_id,pull_request_id)
+ SELECT org_id,repository_id,pull_request_id FROM code_review_session_metadata WHERE org_id=$1 AND session_id=$2`, f.org, f.session)
+				batch.Queue(`INSERT INTO code_review_pr_size_limit_overrides (org_id,pull_request_id,size_limits_overridden,size_limit_override_version)
+ SELECT org_id,pull_request_id,true,1 FROM code_review_pr_state WHERE org_id=$1`, f.org)
+				batch.Queue(`INSERT INTO code_review_uncaptured_publications (org_id,session_id,request)
+ VALUES ($1,$2,'{"Request":{"OutputKey":"synthetic-status-output","HeadSHA":"synthetic-head"}}')`, f.org, f.session)
+				require.NoError(t, conn.SendBatch(ctx, batch).Close(), "seed synthetic PR preference and GitHub publication intent separately from caller metadata")
+			}
 			if tt.mutation != "" {
 				_, err := conn.Exec(ctx, tt.mutation)
 				require.NoError(t, err, "construct the isolated refusal state")
@@ -90,6 +100,9 @@ func TestInactiveBinaryRollbackPostgres(t *testing.T) {
 				query := `SELECT jsonb_build_object('ledger',(SELECT jsonb_agg(to_jsonb(x)) FROM schema_migrations x),'control',(SELECT jsonb_agg(to_jsonb(x)) FROM caller_send_intent_control x),'sessions',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sessions x),'metadata',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM code_review_session_metadata x))`
 				if schema >= 393 {
 					query += ` || jsonb_build_object('credentials',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM package_registry_credentials x))`
+				}
+				if schema >= 399 {
+					query += ` || jsonb_build_object('overrides',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,pull_request_id) FROM code_review_pr_size_limit_overrides x),'publications',(SELECT jsonb_agg(to_jsonb(x) ORDER BY org_id,session_id) FROM code_review_uncaptured_publications x))`
 				}
 				err := conn.QueryRow(ctx, "SELECT ("+query+")::text").Scan(&value)
 				require.NoError(t, err, "capture exact ledger, control and business state")
@@ -140,7 +153,7 @@ func seedInactiveRollbackCredential(t *testing.T, ctx context.Context, conn *pgx
 
 func TestInactiveBinaryRollbackRejectsUnreviewedSchema(t *testing.T) {
 	t.Parallel()
-	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398} {
+	for _, schema := range []uint{0, 391, 394, 395, 396, 397, 398, 399} {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			t.Parallel()
 			err := verifyInactiveBinaryRollback(context.Background(), "invalid://must-not-connect", schema)

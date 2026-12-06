@@ -2,12 +2,19 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/assembledhq/143/internal/db"
 	"github.com/assembledhq/143/internal/models"
 	codereviewsvc "github.com/assembledhq/143/internal/services/codereview"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,25 +32,23 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 		receipt      bool
 		replace      bool
 		publish      bool
+		ordinary     bool
 	}{
 		{name: "effective grant sends", policyAllows: true, publish: true},
 		{name: "restore blocks an already prepared result", policyAllows: true, restored: true},
 		{name: "current policy withdraws permission and queues a replacement", replace: true},
 		{name: "receipt survives restore", policyAllows: true, restored: true, receipt: true},
+		{name: "superseded ordinary review cannot send", restored: true, ordinary: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			f := seedStrandedReview(t, pool, "running")
+			f := seedUncapturedPublicationReview(t, pool, tt.policyAllows, !tt.restored)
 			f.stores.CodeReviews = reviews
 			ctx := f.ctx()
-			f.job.RequestContext = &codereviewsvc.ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true}
-			_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
-			require.NoError(t, err, "exercise full publication without assessment capture")
-			_, err = pool.Exec(ctx, `UPDATE code_review_policies SET risk_policy=jsonb_build_object('allow_size_limit_override',$2::boolean) WHERE org_id=$1`, f.job.OrgID, tt.policyAllows)
-			require.NoError(t, err, "apply the current organization override policy")
-			_, err = pool.Exec(ctx, `UPDATE code_review_pr_state SET size_limits_overridden=$3 WHERE org_id=$1 AND pull_request_id=$2`, f.job.OrgID, f.job.PullRequestID, !tt.restored)
-			require.NoError(t, err, "establish the current PR grant")
+			if tt.ordinary {
+				f.job.RequestContext = nil
+			}
 			queued, err := reviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "keep the worker snapshot from before the restore")
 			if tt.restored {
@@ -81,6 +86,205 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+func seedUncapturedPublicationReview(t *testing.T, pool *pgxpool.Pool, policyAllows, granted bool) strandedReviewFixture {
+	t.Helper()
+	f := seedStrandedReview(t, pool, "running")
+	f.job.RequestContext = &codereviewsvc.ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true}
+	ctx := f.ctx()
+	_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
+	require.NoError(t, err, "exercise full publication without assessment capture")
+	_, err = pool.Exec(ctx, `UPDATE code_review_policies SET risk_policy=jsonb_build_object('allow_size_limit_override',$2::boolean) WHERE org_id=$1`, f.job.OrgID, policyAllows)
+	require.NoError(t, err, "apply the current organization override policy")
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_pr_size_limit_overrides(org_id,pull_request_id,size_limits_overridden,size_limit_override_version) VALUES($1,$2,$3,1)`, f.job.OrgID, f.job.PullRequestID, granted)
+	require.NoError(t, err, "establish the current PR grant")
+	return f
+}
+
+func TestUncapturedPublicationRestoreReconcilesLostResponsePostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL to verify uncaptured publication recovery")
+	}
+	pool := fullRecoveryPostgresPool(t, context.Background())
+	f := seedUncapturedPublicationReview(t, pool, true, true)
+	ctx := f.ctx()
+	reviews := f.stores.CodeReviews
+	metadata, err := reviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "load the active uncaptured review")
+	publisher := &uncapturedPublicationTestPublisher{}
+	services := &Services{CodeReviews: publisher}
+	responseLost := errors.New("provider accepted the review and the response was lost")
+	publisher.submit = func(sendCtx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+		saved, err := loadUncapturedPublicationIntent(sendCtx, reviews, f.job)
+		require.NoError(t, err, "publication intent must be committed before invoking the provider")
+		require.NotNil(t, saved, "persist a publication intent before sending")
+		require.Equal(t, request, saved.Request, "persist the exact output, decision and marker")
+		return codereviewsvc.SubmitReviewResult{}, responseLost
+	}
+	completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, SizeLimitOverrideApplied: true}
+	_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, models.CodeReviewDecisionApproved, "original review", nil, completion)
+	require.ErrorIs(t, err, responseLost, "retain the unresolved intent when the response is lost")
+	err = db.NewCodeReviewScheduleStore(pool).WithLockedPRPublication(ctx, f.job.OrgID, f.job.RepositoryID, f.job.PullRequestID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+		state.SizeLimitsOverridden = false
+		state.Generation++
+		state.SizeLimitOverrideVersion++
+		return db.RevokeScheduledCodeReviews(ctx, tx, f.job.OrgID, f.job.PullRequestID, "", nil, state)
+	})
+	require.NoError(t, err, "restore the size guard and supersede the uncaptured review")
+	payload, err := json.Marshal(f.job)
+	require.NoError(t, err, "encode the original controller payload")
+	root := newRunCodeReviewHandler(f.stores, services, zerolog.Nop())
+	require.ErrorIs(t, root(ctx, "", payload), errUncapturedPublicationPending, "a temporarily invisible receipt keeps read-only recovery pending")
+	require.Len(t, publisher.requests, 1, "revocation forbids all further sends")
+	require.Equal(t, publisher.requests, publisher.lookups, "reconcile the original immutable request")
+
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='dead_letter',updated_at=now()-interval '2 minutes' WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.jobID)
+	require.NoError(t, err, "exhaust the original controller before the provider receipt is visible")
+	scheduler := db.NewCodeReviewScheduleStore(pool)
+	require.NoError(t, scheduler.RepairMissingWakes(ctx), "restore receipt reconciliation after job exhaustion")
+	require.NoError(t, scheduler.RepairMissingWakes(ctx), "deduplicate repaired controllers")
+	err = pool.QueryRow(ctx, `SELECT payload FROM jobs WHERE org_id=$1 AND job_type='run_code_review' AND status='pending'`, f.job.OrgID).Scan(&payload)
+	require.NoError(t, err, "load the recovered controller's exact publication identity")
+
+	publisher.receipt = codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", Body: "original review", SubmittedCommitSHA: f.job.HeadSHA, ReviewState: "APPROVED", FormalApprovalID: new(int64(77))}
+	require.NoError(t, root(ctx, "", payload), "reconcile before acknowledging the stale job")
+	current, err := reviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "load the recovered receipt")
+	require.Equal(t, models.CodeReviewSessionStatusStale, current.Status, "receipt recovery preserves revocation")
+	require.Equal(t, new(int64(77)), current.GitHubReviewID, "persist the accepted provider receipt")
+	_, err = reviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
+	require.ErrorIs(t, err, pgx.ErrNoRows, "clear the pending intent atomically with its receipt")
+	require.Len(t, publisher.requests, 1, "recovered publication does not resend")
+}
+
+func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL to verify receipt and outcome recovery")
+	}
+	pool := fullRecoveryPostgresPool(t, context.Background())
+	tests := []struct {
+		name     string
+		rejected bool
+	}{
+		{name: "ambiguous send recovers original completion"},
+		{name: "definitive first rejection releases intent", rejected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := seedUncapturedPublicationReview(t, pool, true, true)
+			ctx := f.ctx()
+			f.job.ExistingGitHubReviewID = new(int64(39))
+			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "load the uncaptured review")
+			submitErr := errors.New("response lost")
+			if tt.rejected {
+				submitErr = codereviewsvc.ErrReviewPublicationRejected
+			}
+			publisher := &uncapturedPublicationTestPublisher{submit: func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+				return codereviewsvc.SubmitReviewResult{}, submitErr
+			}}
+			services := &Services{CodeReviews: publisher}
+			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, SizeLimitOverrideApplied: true}
+			_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "original approved body", nil, completion)
+			require.ErrorIs(t, err, submitErr, "preserve the provider error")
+			err = guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39)
+			if tt.rejected {
+				require.NoError(t, err, "a definitive initial rejection leaves the summary available")
+				_, err = f.stores.CodeReviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
+				require.ErrorIs(t, err, pgx.ErrNoRows, "release only the definitively rejected intent")
+				return
+			}
+			require.ErrorIs(t, err, errUncapturedPublicationPending, "prevent a different review from erasing the unresolved provider marker")
+			publisher.receipt = codereviewsvc.SubmitReviewResult{ID: 39, URL: "https://example.invalid/review/39", FormalApprovalID: new(int64(40))}
+			completion.Decision, completion.Acceptable, completion.SizeLimitOverrideApplied = models.CodeReviewDecisionBlocked, false, false
+			submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "recomputed blocked body", nil, completion)
+			require.NoError(t, err, "complete from the original accepted provider outcome")
+			require.False(t, sent, "reconcile without issuing a second send")
+			require.True(t, submission.Completed, "commit the original completion with its receipt")
+			updated, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+			require.NoError(t, err, "read the exact original completion")
+			require.Equal(t, models.CodeReviewSessionStatusCompleted, updated.Status, "finalize the active review")
+			require.Equal(t, new(models.CodeReviewDecisionApproved), updated.Decision, "retain the sent decision")
+			require.Equal(t, new(true), updated.Acceptable, "retain the sent acceptability")
+			var applied bool
+			err = pool.QueryRow(ctx, `SELECT size_limit_override_applied FROM code_review_session_metadata WHERE org_id=$1 AND session_id=$2`, f.job.OrgID, f.job.SessionID).Scan(&applied)
+			require.NoError(t, err, "read the original evaluation's override telemetry")
+			require.True(t, applied, "retain the applied override")
+			require.Equal(t, new("original approved body"), updated.FinalReviewBody, "retain the sent body")
+		})
+	}
+}
+
+func TestUncapturedPublicationSerializesPolicyRevocationPostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL to verify policy and publication locking")
+	}
+	pool := fullRecoveryPostgresPool(t, context.Background())
+	f := seedUncapturedPublicationReview(t, pool, true, true)
+	ctx, cancel := context.WithTimeout(f.ctx(), 10*time.Second)
+	defer cancel()
+	metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "load the active uncaptured review")
+	sending, release := make(chan struct{}), make(chan struct{})
+	publisher := &uncapturedPublicationTestPublisher{submit: func(ctx context.Context, _ codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+		close(sending)
+		select {
+		case <-release:
+			return codereviewsvc.SubmitReviewResult{ID: 88, URL: "https://example.invalid/review/88"}, nil
+		case <-ctx.Done():
+			return codereviewsvc.SubmitReviewResult{}, ctx.Err()
+		}
+	}}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: publisher}, f.job, metadata, nil, models.CodeReviewDecisionApproved, "policy allows this review", nil)
+		done <- err
+	}()
+	select {
+	case <-sending:
+	case err := <-done:
+		t.Fatalf("publisher did not reach the provider: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("wait for publication: %v", ctx.Err())
+	}
+	var acquired bool
+	err = pool.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, "code_review_policy:"+f.job.OrgID.String()).Scan(&acquired)
+	require.NoError(t, err, "probe the exclusive policy writer lock during the provider call")
+	require.False(t, acquired, "policy revocation cannot commit while the authorized send is in flight")
+	config := models.DefaultCodeReviewPolicyConfig()
+	policyDone := make(chan error, 1)
+	go func() {
+		_, err := f.stores.CodeReviews.SavePolicy(ctx, f.job.OrgID, config, nil)
+		policyDone <- err
+	}()
+	close(release)
+	require.NoError(t, <-done, "finish the send that preceded policy revocation")
+	require.NoError(t, <-policyDone, "the policy writer proceeds when publication finishes")
+	current, err := f.stores.CodeReviews.ResolvePolicy(ctx, f.job.OrgID)
+	require.NoError(t, err, "load the new policy")
+	require.False(t, current.Config.RiskPolicy.AllowSizeLimitOverride, "the organization revoked permission")
+}
+
+type uncapturedPublicationTestPublisher struct {
+	inlineRecoveryPublisher
+	submit  func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error)
+	lookups []codereviewsvc.SubmitReviewRequest
+	receipt codereviewsvc.SubmitReviewResult
+}
+
+func (p *uncapturedPublicationTestPublisher) SubmitReview(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+	p.requests = append(p.requests, request)
+	return p.submit(ctx, request)
+}
+
+func (p *uncapturedPublicationTestPublisher) ReconcileAssessmentPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+	p.lookups = append(p.lookups, request)
+	return p.receipt, p.receipt.ID != 0, nil
 }
 
 type uncapturedPROverrideReplacement struct {

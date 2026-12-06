@@ -241,8 +241,16 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 				mock.ExpectQuery("(?s)FROM code_review_session_metadata.*status = 'completed'.*decision IS NOT NULL").
 					WithArgs(pgx.NamedArgs{"org_id": orgID, "pull_request_id": pullRequestID}).
 					WillReturnRows(previousRows)
+				if tt.previousFinalBody != nil && tt.previousPublishedReview {
+					mock.ExpectQuery("(?s)SELECT EXISTS.*code_review_uncaptured_publications").
+						WithArgs(orgID, pullRequestID, uuid.Nil, int64(123)).
+						WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
+				}
 			}
 			if codeReviewMetadataTerminal(tt.lockedStatus) && tt.lockedReviewID != nil {
+				mock.ExpectQuery("(?s)SELECT EXISTS.*code_review_uncaptured_publications").
+					WithArgs(orgID, pullRequestID, uuid.Nil, *tt.lockedReviewID).
+					WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 				if tt.finalizeErr == nil {
 					clear := mock.ExpectExec("(?s)UPDATE pull_requests.*code_review_status_comment_id = NULL.*org_id = @org_id.*id = @id").
 						WithArgs(pgx.NamedArgs{"org_id": orgID, "id": pullRequestID})

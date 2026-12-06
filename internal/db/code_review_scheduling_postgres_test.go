@@ -41,7 +41,7 @@ func newSchedulingPostgres(t *testing.T) (*pgxpool.Pool, uuid.UUID, uuid.UUID, u
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	require.NoError(t, err, "create concurrent pool")
 	t.Cleanup(pool.Close)
-	_, err = pool.Exec(ctx, `CREATE TABLE organizations(id uuid PRIMARY KEY);CREATE TABLE repositories(id uuid PRIMARY KEY,org_id uuid,full_name text);CREATE TABLE pull_requests(id uuid PRIMARY KEY,org_id uuid,github_repo text,title text,github_pr_url text,github_pr_number integer);CREATE TABLE users(id uuid PRIMARY KEY);CREATE TABLE sessions(id uuid PRIMARY KEY,org_id uuid,code_review_owner_pr_id uuid,status text,origin text,container_id text,turn_holding_container boolean);CREATE TABLE code_review_policies(id uuid PRIMARY KEY);
+	_, err = pool.Exec(ctx, `CREATE TABLE organizations(id uuid PRIMARY KEY);CREATE TABLE repositories(id uuid PRIMARY KEY,org_id uuid,full_name text);CREATE TABLE pull_requests(id uuid PRIMARY KEY,org_id uuid,github_repo text,title text,github_pr_url text,github_pr_number integer);CREATE TABLE users(id uuid PRIMARY KEY);CREATE TABLE sessions(id uuid PRIMARY KEY,org_id uuid,code_review_owner_pr_id uuid,status text,origin text,container_id text,turn_holding_container boolean,UNIQUE(org_id,id));CREATE TABLE code_review_policies(id uuid PRIMARY KEY);
  CREATE TABLE code_review_session_metadata(org_id uuid,session_id uuid,pull_request_id uuid,status text,created_at timestamptz DEFAULT now(),review_output_key text,github_review_id bigint,id uuid DEFAULT gen_random_uuid());
  CREATE TABLE session_threads(org_id uuid,session_id uuid,status text,id uuid DEFAULT gen_random_uuid(),cancel_requested_at timestamptz,completed_at timestamptz,last_activity_at timestamptz,failure_category text,failure_explanation text,current_turn integer);
  CREATE TABLE code_review_revision_assessments(id uuid PRIMARY KEY,org_id uuid,repository_id uuid,pull_request_id uuid,session_id uuid,review_scope text,status text,head_sha text DEFAULT '',base_sha text DEFAULT '',base_ref text DEFAULT '',generation bigint DEFAULT 1,superseded_by_assessment_id uuid,failure_detail text,created_at timestamptz DEFAULT now(),publication_state text DEFAULT 'not_started',result_origin text,publication_key text DEFAULT '',metadata_id uuid,publication_receipt jsonb,github_review_id bigint,completed_at timestamptz,superseded_at timestamptz);
@@ -403,11 +403,16 @@ func TestCodeReviewSchedulingPostgres(t *testing.T) {
 			require.ErrorIs(t, err, pgx.ErrNoRows, "failed ownership check leaves no state")
 		}},
 		{"migration down and up", func(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID) {
-			for _, direction := range []string{"down", "up"} {
-				sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", "000289_code_review_scheduling."+direction+".sql"))
-				require.NoError(t, err, "read migration direction")
+			for _, migration := range []string{
+				"000399_code_review_pr_size_limit_override.down.sql",
+				"000289_code_review_scheduling.down.sql",
+				"000289_code_review_scheduling.up.sql",
+				"000399_code_review_pr_size_limit_override.up.sql",
+			} {
+				sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", migration))
+				require.NoError(t, err, "read migration %s", migration)
 				_, err = pool.Exec(context.Background(), string(sql))
-				require.NoError(t, err, "migration can roll back and reapply on disposable data")
+				require.NoError(t, err, "migration %s can run in dependency order", migration)
 			}
 		}},
 	}
@@ -486,4 +491,104 @@ func TestRevokeUnsentScheduledEvidencePostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+// This is the strict destination used by the scheduler before migration 399.
+type legacyCodeReviewPRState struct {
+	ID                   uuid.UUID                      `db:"id"`
+	OrgID                uuid.UUID                      `db:"org_id"`
+	RepositoryID         uuid.UUID                      `db:"repository_id"`
+	PullRequestID        uuid.UUID                      `db:"pull_request_id"`
+	Generation           int64                          `db:"generation"`
+	AutomaticPaused      bool                           `db:"automatic_paused"`
+	HeadSHA              string                         `db:"head_sha"`
+	BaseSHA              string                         `db:"base_sha"`
+	BaseRef              string                         `db:"base_ref"`
+	IsDraft              bool                           `db:"is_draft"`
+	SnapshotObservedAt   *time.Time                     `db:"snapshot_observed_at"`
+	LastMaterialChangeAt *time.Time                     `db:"last_material_change_at"`
+	FirstPendingAt       *time.Time                     `db:"first_pending_at"`
+	LastAgentStartAt     *time.Time                     `db:"last_agent_start_at"`
+	EligibleAt           *time.Time                     `db:"eligible_at"`
+	RetryAt              *time.Time                     `db:"retry_at"`
+	ActiveSessionID      *uuid.UUID                     `db:"active_session_id"`
+	ActiveAssessmentID   *uuid.UUID                     `db:"active_assessment_id"`
+	CurrentAssessmentID  *uuid.UUID                     `db:"current_assessment_id"`
+	PendingRequestID     *uuid.UUID                     `db:"pending_request_id"`
+	PendingInput         json.RawMessage                `db:"pending_input"`
+	State                models.CodeReviewScheduleState `db:"state"`
+	WaitReason           models.CodeReviewWaitReason    `db:"wait_reason"`
+	CreatedAt            time.Time                      `db:"created_at"`
+	UpdatedAt            time.Time                      `db:"updated_at"`
+}
+
+func TestCodeReviewScheduleOverrideMigrationCompatibilityPostgres(t *testing.T) {
+	t.Parallel()
+	pool, orgID, repoID, prID := newSchedulingPostgres(t)
+	ctx := t.Context()
+	store := NewCodeReviewScheduleStore(pool)
+	_, err := pool.Exec(ctx, `INSERT INTO code_review_pr_state(org_id,repository_id,pull_request_id,pending_input) VALUES($1,$2,$3,'{}')`, orgID, repoID, prID)
+	require.NoError(t, err, "seed a schedule that has never had an override")
+	state, err := store.Get(ctx, orgID, prID)
+	require.NoError(t, err, "read schedule with no companion preference")
+	require.Equal(t, models.CodeReviewPRState{ID: state.ID, OrgID: orgID, RepositoryID: repoID, PullRequestID: prID,
+		PendingInput: json.RawMessage("{}"), State: models.CodeReviewScheduleIdle, CreatedAt: state.CreatedAt, UpdatedAt: state.UpdatedAt},
+		state, "an absent companion row defaults to enforcing limits at version zero")
+
+	require.NoError(t, store.WithLockedPR(ctx, orgID, repoID, prID, func(_ pgx.Tx, locked *models.CodeReviewPRState) error {
+		locked.SizeLimitsOverridden = true
+		locked.SizeLimitOverrideVersion++
+		return nil
+	}), "persist the grant with the locked schedule")
+	state, err = store.Get(ctx, orgID, prID)
+	require.NoError(t, err, "reload the grant from the companion table")
+	require.True(t, state.SizeLimitsOverridden, "the saved grant is visible to a new reader")
+	require.Equal(t, int64(1), state.SizeLimitOverrideVersion, "grant advances the input identity")
+	pending, err := store.ListPending(ctx, orgID, nil, nil, 10)
+	require.NoError(t, err, "read the tenant's pending schedules")
+	require.Len(t, pending, 1, "the pending schedule stays visible")
+	require.True(t, pending[0].Schedule.SizeLimitsOverridden, "pending schedule JSON includes the saved grant")
+
+	// Exercise both the original strict scanner and the original writer against
+	// the migrated database while the new companion row exists.
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err, "open a legacy scheduler transaction")
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT * FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2 FOR UPDATE`, orgID, prID)
+	require.NoError(t, err, "issue the legacy locking read")
+	legacy, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[legacyCodeReviewPRState])
+	require.NoError(t, err, "strict legacy scanner accepts the migrated schema")
+	require.Equal(t, state.ID, legacy.ID, "legacy worker reads the original scheduling row")
+	_, err = tx.Exec(ctx, `UPDATE code_review_pr_state SET generation=7 WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID)
+	require.NoError(t, err, "legacy worker can still persist a schedule update")
+	require.NoError(t, tx.Commit(ctx), "settle the legacy update")
+
+	require.Error(t, store.WithLockedPR(ctx, orgID, repoID, prID, func(_ pgx.Tx, locked *models.CodeReviewPRState) error {
+		locked.Generation = 8
+		locked.SizeLimitOverrideVersion = 0 // Rejected by the companion table after the schedule update.
+		return nil
+	}), "a companion write failure rejects the transaction")
+	state, err = store.Get(ctx, orgID, prID)
+	require.NoError(t, err, "read the schedule after the companion write fails")
+	require.Equal(t, int64(7), state.Generation, "the schedule update rolls back with the preference")
+	require.True(t, state.SizeLimitsOverridden, "the prior preference survives both legacy writes and rollback")
+	require.Equal(t, int64(1), state.SizeLimitOverrideVersion, "the prior version survives a failed write")
+
+	require.NoError(t, store.WithLockedPR(ctx, orgID, repoID, prID, func(_ pgx.Tx, locked *models.CodeReviewPRState) error {
+		locked.SizeLimitsOverridden = false
+		locked.SizeLimitOverrideVersion++
+		return nil
+	}), "restoring limits persists the new version")
+	restored, err := store.Get(ctx, orgID, prID)
+	require.NoError(t, err, "reload the restored preference")
+	require.False(t, restored.SizeLimitsOverridden, "restored schedules enforce limits")
+	require.Equal(t, int64(2), restored.SizeLimitOverrideVersion, "restoring limits preserves a distinct input identity")
+
+	foreignOrg := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO organizations (id) VALUES ($1)`, foreignOrg)
+	require.NoError(t, err, "seed a second tenant")
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_pr_size_limit_overrides VALUES ($1,$2,true,1)`, foreignOrg, prID)
+	require.Error(t, err, "a companion preference must reference a schedule in the same tenant")
+	_, err = store.Get(ctx, foreignOrg, prID)
+	require.ErrorIs(t, err, pgx.ErrNoRows, "the tenant lookup cannot read another tenant's schedule or preference")
 }

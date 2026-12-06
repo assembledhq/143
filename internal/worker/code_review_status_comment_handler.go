@@ -124,6 +124,9 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 				if previousErr == nil {
 					previousCompleted = &previous
 					if previous.GitHubReviewID != nil && strings.TrimSpace(stringPtrValue(previous.GitHubReviewURL)) != "" {
+						if err := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, *previous.GitHubReviewID); err != nil {
+							return err
+						}
 						// Older publishers shortened this body or hid it entirely.
 						// Restore it before replacing the old issue-comment summary.
 						previousBody := codeReviewStatusCommentBody(previous, nil, codeReviewSessionURL(services.FrontendURL, previous.SessionID), "")
@@ -152,6 +155,9 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 			status = lockedLatest.Status
 			if codeReviewMetadataTerminal(lockedLatest.Status) && lockedLatest.GitHubReviewID != nil {
 				reviewID = *lockedLatest.GitHubReviewID
+				if err := guardReviewSummaryEdit(lockCtx, lockedCodeReviews, job.OrgID, metadata.PullRequestID, uuid.Nil, reviewID); err != nil {
+					return err
+				}
 				if err := updater.SyncReviewSummary(lockCtx, codereviewsvc.SyncReviewSummaryRequest{
 					InstallationID:        repository.InstallationID,
 					Repository:            repositoryName,

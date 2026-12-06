@@ -553,6 +553,11 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 			if err = json.Unmarshal(current.InputManifest, &manifest); err != nil {
 				return err
 			}
+			if manifest.Request.PRSizeLimitOverride {
+				if err := db.NewCodeReviewStore(tx).LockPolicyForPublication(lockCtx, a.OrgID); err != nil {
+					return err
+				}
+			}
 			// The PR publication lock serializes this check with our other
 			// publishers. Re-read after acquiring it: waiting for another
 			// publisher must not preserve permission to send stale inputs.
@@ -573,6 +578,9 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 			}
 		}
 		if allowWrite {
+			if err := guardReviewSummaryEdit(lockCtx, db.NewCodeReviewStore(tx), a.OrgID, a.PullRequestID, uuid.Nil, request.ExistingReviewID); err != nil {
+				return err
+			}
 			if current.PublicationState == models.CodeReviewPublicationReserved {
 				// Commit send intent outside this callback's transaction. A crash
 				// after GitHub accepts must never roll the intent back to unsent.

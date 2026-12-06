@@ -1239,31 +1239,13 @@ func (s *Service) RestoreSizeLimits(ctx context.Context, orgID, prID uuid.UUID) 
 		changed = true
 		current.SizeLimitsOverridden = false
 		current.SizeLimitOverrideVersion++
-		current.Generation++
-		now := s.scheduling.now()
+		if current.State == models.CodeReviewScheduleClosed {
+			return nil
+		}
 		if err := db.SettleCompletedFullReviewJoins(ctx, tx, orgID, prID); err != nil {
 			return err
 		}
-		if err := db.RevokeUnsentScheduledEvidence(ctx, tx, orgID, current); err != nil {
-			return err
-		}
-		if err := db.RevokeScheduledCodeReviews(ctx, tx, orgID, prID, "", nil, current); err != nil {
-			return err
-		}
-		if current.PendingInput != nil {
-			if _, err := tx.Exec(ctx, `UPDATE code_review_requests SET target_generation=$3 WHERE org_id=$1 AND pull_request_id=$2 AND status='pending'`, orgID, prID, current.Generation); err != nil {
-				return err
-			}
-			return db.UpsertCodeReviewWake(ctx, tx, orgID, prID, now)
-		}
-		if current.ActiveAssessmentID == nil && current.State != models.CodeReviewScheduleClosed {
-			current.ActiveSessionID = nil
-			current.State = models.CodeReviewScheduleIdle
-			current.WaitReason = models.CodeReviewWaitNone
-			current.EligibleAt = nil
-			current.RetryAt = nil
-		}
-		return nil
+		return s.replaceScheduledPROverride(ctx, tx, current)
 	})
 	if err != nil {
 		return models.CodeReviewPRState{}, false, err
@@ -1275,6 +1257,98 @@ func (s *Service) RestoreSizeLimits(ctx context.Context, orgID, prID uuid.UUID) 
 	}
 	state, err = s.scheduling.store.Get(ctx, orgID, prID)
 	return state, changed, err
+}
+
+// replaceScheduledPROverride preserves compatible work and replaces only the
+// active attempt that relied on the revoked PR grant. Uncertain publication
+// remains owned by its original controller until its receipt is reconciled.
+func (s *Service) replaceScheduledPROverride(ctx context.Context, tx pgx.Tx, state *models.CodeReviewPRState) error {
+	if state.ActiveSessionID == nil {
+		return nil
+	}
+	orgID, prID, sessionID := state.OrgID, state.PullRequestID, *state.ActiveSessionID
+	store := db.NewCodeReviewStore(tx)
+	metadata, err := store.GetBySessionID(ctx, orgID, sessionID)
+	if err != nil {
+		return err
+	}
+	session, err := db.NewSessionStore(tx).GetByID(ctx, orgID, sessionID)
+	if err != nil {
+		return err
+	}
+	request := codeReviewRevisionRequestContext(session.RevisionContext)
+	usesGrant := request != nil && request.PRSizeLimitOverride
+	evidence := false
+	if state.ActiveAssessmentID != nil {
+		assessment, err := db.NewCodeReviewAssessmentStore(tx).GetByID(ctx, orgID, *state.ActiveAssessmentID)
+		if err != nil {
+			return err
+		}
+		evidence = assessment.ReviewScope == models.CodeReviewScopeEvidenceOnly
+		if evidence && assessment.Status != models.CodeReviewAssessmentReserved && assessment.Status != models.CodeReviewAssessmentRunning && assessment.Status != models.CodeReviewAssessmentPublishing {
+			return nil
+		}
+		if evidence {
+			manifest, err := decodeAssessmentManifest(assessment.InputManifest)
+			if err != nil {
+				return err
+			}
+			usesGrant = manifest.Request.PRSizeLimitOverride
+			request = &ReviewRequestContext{Body: manifest.Request.SubstantiveText, UseReviewHistory: manifest.Request.UseReviewHistory}
+		}
+	}
+	activeFull := metadata.Status == models.CodeReviewSessionStatusQueued || metadata.Status == models.CodeReviewSessionStatusRunning
+	if !usesGrant || (!evidence && !activeFull) {
+		return nil
+	}
+	state.Generation++
+	now := s.scheduling.now()
+	if state.PendingInput == nil {
+		request = resolvePRSizeLimitOverride(request, false,
+			ghservice.CodeReviewPullRequestSnapshot{HeadSHA: state.HeadSHA, BaseSHA: state.BaseSHA, BaseRef: state.BaseRef})
+		var disputeID *uuid.UUID
+		if recorded := codeReviewRevisionContextString(session.RevisionContext, "triggering_dispute_id"); recorded != "" {
+			parsed, err := uuid.Parse(recorded)
+			if err != nil {
+				return fmt.Errorf("read restored review dispute identity: %w", err)
+			}
+			disputeID = &parsed
+		}
+		input := ReviewChangedInput{
+			OrgID: orgID, RepositoryID: state.RepositoryID, PullRequestID: prID,
+			ExplicitRequest: true, TriggerSource: metadata.TriggerSource, TriggeringDisputeID: disputeID,
+			RequestContext: request, ChangeReason: "schedule.restore_size_limits",
+			RequestedReviewerLogin: codeReviewRevisionContextString(session.RevisionContext, "requested_reviewer_login"),
+			RequestedTeamSlug:      codeReviewRevisionContextString(session.RevisionContext, "requested_team_slug"),
+		}
+		state.PendingInput, err = db.EncodeCodeReviewScheduleInput(scheduledReviewIntent{
+			Input: input, Mode: models.CodeReviewReviewNow, Force: true, NeedsSnapshot: true,
+		})
+		if err != nil {
+			return err
+		}
+		state.FirstPendingAt = &now
+		state.State = models.CodeReviewScheduleWaiting
+		state.WaitReason = models.CodeReviewWaitContext
+		state.EligibleAt = nil
+		state.RetryAt = &now
+	}
+	// Detach joined deliveries before settling the retired assessment. The
+	// replacement wake must fulfill the same intent even for pre-capture joins.
+	if _, err := tx.Exec(ctx, `UPDATE code_review_requests SET status='pending',session_id=NULL,assessment_id=NULL,target_generation=$3
+ WHERE org_id=$1 AND pull_request_id=$2 AND (status='pending' OR
+ (status='joined' AND session_id=$4 AND (assessment_id=$5 OR (assessment_id IS NULL AND NOT $6))))`,
+		orgID, prID, state.Generation, sessionID, state.ActiveAssessmentID, evidence); err != nil {
+		return err
+	}
+	if evidence {
+		if err := db.RevokeUnsentScheduledEvidence(ctx, tx, orgID, state); err != nil {
+			return err
+		}
+	} else if err := db.RevokeScheduledCodeReviews(ctx, tx, orgID, prID, "", &sessionID, state); err != nil && !errors.Is(err, db.ErrCodeReviewPublicationPending) {
+		return err
+	}
+	return db.UpsertCodeReviewWake(ctx, tx, orgID, prID, now)
 }
 
 func (s *Service) ListPendingSchedules(ctx context.Context, orgID uuid.UUID, repoID, after *uuid.UUID, limit int) ([]models.CodeReviewScheduledTarget, error) {

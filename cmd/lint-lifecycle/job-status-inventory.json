@@ -638,6 +638,17 @@
       ]
     },
     {
+      "id": "internal/db/code_review_uncaptured_publication.go:CodeReviewScheduleStore.repairUncapturedPublicationJobs:sql:1",
+      "source_sha256": "19c74e8d29132d5c63130e5c94b93974d9fcd4b8a805cac4013043a5cf681cc7",
+      "classification": "unrelated-domain",
+      "action_0a": "Keep the pending/running exclusion for the latest exact run_code_review controller. Match the controller to the retained tenant, session and review output key. Restore only its original payload for bounded receipt reconciliation.",
+      "reason": "The predicate checks whether the exact publication controller is active. This controller does not park as a session input, and reissuing it does not admit child work or authorize another GitHub send.",
+      "evidence": [
+        "internal/db/code_review_uncaptured_publication.go:81",
+        "j . status"
+      ]
+    },
+    {
       "id": "internal/db/code_review_workspace.go:CodeReviewWorkspaceStore.PublishPrepared:sql:1",
       "source_sha256": "21d2b16c97ab2aab723d477a8cf59c2d0562784836f50f5756f44bfb7159252b",
       "classification": "lease-owned",

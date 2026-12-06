@@ -471,7 +471,7 @@ func (s *CodeReviewStore) savePolicy(ctx context.Context, orgID uuid.UUID, confi
 
 	if _, err := tx.Exec(ctx,
 		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		"code_review_policy:"+orgID.String(),
+		codeReviewPolicyLockKey(orgID),
 	); err != nil {
 		return models.CodeReviewPolicyRecord{}, fmt.Errorf("acquire code review policy lock: %w", err)
 	}

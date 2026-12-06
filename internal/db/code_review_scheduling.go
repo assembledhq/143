@@ -46,8 +46,19 @@ func NewCodeReviewScheduleStore(conn TxStarter) *CodeReviewScheduleStore {
 	return &CodeReviewScheduleStore{db: conn, publication: NewCodeReviewStore(conn)}
 }
 
+const selectCodeReviewPRState = `SELECT st.id, st.org_id, st.repository_id, st.pull_request_id,
+    st.generation, st.automatic_paused, st.head_sha, st.base_sha, st.base_ref, st.is_draft,
+    st.snapshot_observed_at, st.last_material_change_at, st.first_pending_at, st.last_agent_start_at,
+    st.eligible_at, st.retry_at, st.active_session_id, st.active_assessment_id, st.current_assessment_id,
+    st.pending_request_id, st.pending_input, st.state, st.wait_reason, st.created_at, st.updated_at,
+    COALESCE(o.size_limits_overridden, false) AS size_limits_overridden,
+    COALESCE(o.size_limit_override_version, 0) AS size_limit_override_version
+    FROM code_review_pr_state st
+    LEFT JOIN code_review_pr_size_limit_overrides o USING (org_id, pull_request_id)
+    WHERE st.org_id=$1 AND st.pull_request_id=$2`
+
 func (s *CodeReviewScheduleStore) Get(ctx context.Context, orgID, prID uuid.UUID) (models.CodeReviewPRState, error) {
-	rows, err := s.db.Query(ctx, `SELECT * FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID)
+	rows, err := s.db.Query(ctx, selectCodeReviewPRState, orgID, prID)
 	if err != nil {
 		return models.CodeReviewPRState{}, err
 	}
@@ -166,7 +177,9 @@ func (s *CodeReviewScheduleStore) withLockedPRInTx(ctx context.Context, tx pgx.T
 	if _, err := tx.Exec(ctx, `INSERT INTO code_review_pr_state(org_id,repository_id,pull_request_id) VALUES($1,$2,$3) ON CONFLICT(org_id,pull_request_id) DO NOTHING`, orgID, repoID, prID); err != nil {
 		return models.CodeReviewPRState{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT * FROM code_review_pr_state WHERE org_id=$1 AND pull_request_id=$2 FOR UPDATE`, orgID, prID)
+	// The existing PR lock serializes preference reads and writes, including
+	// the first grant when no companion row exists.
+	rows, err := tx.Query(ctx, selectCodeReviewPRState+` FOR UPDATE OF st`, orgID, prID)
 	if err != nil {
 		return models.CodeReviewPRState{}, err
 	}
@@ -174,6 +187,7 @@ func (s *CodeReviewScheduleStore) withLockedPRInTx(ctx context.Context, tx pgx.T
 	if err != nil {
 		return models.CodeReviewPRState{}, err
 	}
+	overridden, overrideVersion := state.SizeLimitsOverridden, state.SizeLimitOverrideVersion
 	if err = fn(tx, &state); err != nil {
 		return models.CodeReviewPRState{}, err
 	}
@@ -183,9 +197,21 @@ func (s *CodeReviewScheduleStore) withLockedPRInTx(ctx context.Context, tx pgx.T
 	if err = state.WaitReason.Validate(); err != nil {
 		return models.CodeReviewPRState{}, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,size_limits_overridden=$22,size_limit_override_version=$23,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID, state.Generation, state.AutomaticPaused, state.HeadSHA, state.BaseSHA, state.BaseRef, state.IsDraft, state.SnapshotObservedAt, state.LastMaterialChangeAt, state.FirstPendingAt, state.LastAgentStartAt, state.EligibleAt, state.RetryAt, state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID, state.SizeLimitsOverridden, state.SizeLimitOverrideVersion)
+	_, err = tx.Exec(ctx, `UPDATE code_review_pr_state SET generation=$3,automatic_paused=$4,head_sha=$5,base_sha=$6,base_ref=$7,is_draft=$8,snapshot_observed_at=$9,last_material_change_at=$10,first_pending_at=$11,last_agent_start_at=$12,eligible_at=$13,retry_at=$14,active_session_id=$15,pending_request_id=$16,pending_input=$17,state=$18,wait_reason=$19,active_assessment_id=$20,current_assessment_id=$21,updated_at=now() WHERE org_id=$1 AND pull_request_id=$2`, orgID, prID, state.Generation, state.AutomaticPaused, state.HeadSHA, state.BaseSHA, state.BaseRef, state.IsDraft, state.SnapshotObservedAt, state.LastMaterialChangeAt, state.FirstPendingAt, state.LastAgentStartAt, state.EligibleAt, state.RetryAt, state.ActiveSessionID, state.PendingRequestID, state.PendingInput, state.State, state.WaitReason, state.ActiveAssessmentID, state.CurrentAssessmentID)
 	if err != nil {
 		return models.CodeReviewPRState{}, err
+	}
+	if state.SizeLimitsOverridden != overridden || state.SizeLimitOverrideVersion != overrideVersion {
+		_, err = tx.Exec(ctx, `INSERT INTO code_review_pr_size_limit_overrides
+            (org_id, pull_request_id, size_limits_overridden, size_limit_override_version)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (org_id, pull_request_id) DO UPDATE SET
+                size_limits_overridden=EXCLUDED.size_limits_overridden,
+                size_limit_override_version=EXCLUDED.size_limit_override_version`,
+			orgID, prID, state.SizeLimitsOverridden, state.SizeLimitOverrideVersion)
+		if err != nil {
+			return models.CodeReviewPRState{}, err
+		}
 	}
 	return state, nil
 }
@@ -250,7 +276,13 @@ func (s *CodeReviewScheduleStore) ListPending(ctx context.Context, orgID uuid.UU
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.db.Query(ctx, `SELECT row_to_json(st) AS schedule,p.title,p.github_pr_url,p.github_pr_number,p.github_repo FROM code_review_pr_state st JOIN pull_requests p ON p.org_id=st.org_id AND p.id=st.pull_request_id WHERE st.org_id=$1 AND st.pending_input IS NOT NULL AND ($2::uuid IS NULL OR st.repository_id=$2) AND ($3::uuid IS NULL OR st.id>$3) ORDER BY st.id LIMIT $4`, orgID, repoID, after, limit)
+	rows, err := s.db.Query(ctx, `SELECT to_jsonb(st) || jsonb_build_object('size_limits_overridden', COALESCE(o.size_limits_overridden, false)) AS schedule,
+    p.title,p.github_pr_url,p.github_pr_number,p.github_repo
+    FROM code_review_pr_state st
+    JOIN pull_requests p ON p.org_id=st.org_id AND p.id=st.pull_request_id
+    LEFT JOIN code_review_pr_size_limit_overrides o ON o.org_id=st.org_id AND o.pull_request_id=st.pull_request_id
+    WHERE st.org_id=$1 AND st.pending_input IS NOT NULL AND ($2::uuid IS NULL OR st.repository_id=$2) AND ($3::uuid IS NULL OR st.id>$3)
+    ORDER BY st.id LIMIT $4`, orgID, repoID, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +300,9 @@ func (s *CodeReviewScheduleStore) SetStreams(streams *cache.CodeReviewStreams, l
 // starter jobs. It changes no PR state; each wake rechecks ownership and state.
 // lint:allow-no-orgid reason="system scheduler repairs missing wake jobs across tenants in bounded batches"
 func (s *CodeReviewScheduleStore) RepairMissingWakes(ctx context.Context) error {
+	if err := s.repairUncapturedPublicationJobs(ctx); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(ctx, `INSERT INTO jobs(org_id,queue,job_type,payload,priority,dedupe_key,run_at,max_attempts)
  SELECT st.org_id,'agent','reconcile_code_review_schedule',jsonb_build_object('org_id',st.org_id,'pull_request_id',st.pull_request_id),5,'code_review_schedule:'||st.pull_request_id::text,GREATEST(now(),COALESCE(st.retry_at,st.eligible_at,now())),8
  FROM code_review_pr_state st WHERE (st.pending_input IS NOT NULL OR EXISTS(

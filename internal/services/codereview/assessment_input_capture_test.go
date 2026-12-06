@@ -258,7 +258,7 @@ func TestAssessmentInputCaptureBracketsMutableSources(t *testing.T) {
 			schedule = models.CodeReviewPRState{SizeLimitOverrideVersion: 2}
 			restoredLimits, err := s.CaptureAssessmentInputs(ctx, in)
 			require.NoError(t, err, "capture should fingerprint restored limits")
-			require.Equal(t, ReviewRequestInput{PRSizeLimitOverrideVersion: 2}, restoredLimits.Manifest.Request, "the historical request context must not override restored limits")
+			require.Equal(t, ReviewRequestInput{}, restoredLimits.Manifest.Request, "the historical request context must not override restored limits")
 			schedule = models.CodeReviewPRState{SizeLimitsOverridden: true, SizeLimitOverrideVersion: 3}
 			secondGrant, err := s.CaptureAssessmentInputs(ctx, in)
 			require.NoError(t, err, "capture should accept a later grant")
@@ -266,7 +266,7 @@ func TestAssessmentInputCaptureBracketsMutableSources(t *testing.T) {
 			policies.resolved.Config.RiskPolicy.AllowSizeLimitOverride = false
 			policyDisabled, err := s.CaptureAssessmentInputs(ctx, in)
 			require.NoError(t, err, "capture should still work after disabling overrides in the org policy")
-			require.Equal(t, ReviewRequestInput{PRSizeLimitOverrideVersion: 3}, policyDisabled.Manifest.Request, "an active saved setting must require current policy permission")
+			require.Equal(t, ReviewRequestInput{}, policyDisabled.Manifest.Request, "an active saved setting must require current policy permission")
 			s.SetPRSizeLimitOverrideReader(nil)
 			in.RequestContext = nil
 			snapshots.guidance = &models.CodeReviewRepositoryGuidance{Branch: "master", Present: true, BlobSHA: strings.Repeat("d", 40), Content: "Updated default branch guidance"}

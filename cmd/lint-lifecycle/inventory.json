@@ -2083,11 +2083,11 @@
     },
     {
       "id": "internal/db/code_review_scheduling.go:CodeReviewScheduleStore.withLockedPRInTx",
-      "source_sha256": "eec73ae1c084e9e555815ff002eefc0b298532d6dd42bf51a83db06b7ea46b80",
+      "source_sha256": "6fdf8f7a027f1ea5c242fa1ee38c7b48b383b36400989276ad6ae2bea352eae8",
       "operation": "caller-owned PR lock/callback/scheduling-state persistence",
       "owner": "private CodeReviewScheduleStore persistence protocol; caller owns physical transaction",
-      "predicate": "Rejects nil/typed-nil concrete pgx.Tx; validates org/PR/repository ownership even for an existing scheduling row. Callback runs on that exact transaction/state; state and wait-reason enums are validated before final UPDATE. Persists size_limits_overridden and size_limit_override_version with the same locked PR state; ordinary updates preserve both values.",
-      "lock": "Exact retained order on supplied transaction: PR advisory lock, repository/org ownership read, FK-backed INSERT ON CONFLICT, scheduling SELECT FOR UPDATE, callback/shared terminal policy, enum validation, final UPDATE. Protocol itself has no Begin/savepoint, settlement, retry, publisher or pool fallback; callback must retain supplied transaction ownership.",
+      "predicate": "Rejects nil/typed-nil concrete pgx.Tx and validates org/PR/repository ownership even for an existing scheduling row. The callback runs on that exact transaction and receives scheduling state joined to the tenant-scoped preference. The write validates the state and wait-reason enums and upserts changed preferences in the same transaction as scheduling state.",
+      "lock": "The supplied transaction takes the PR advisory lock, checks repository/org ownership, inserts missing scheduling state, reads scheduling state and preferences with FOR UPDATE OF the scheduling row, runs the callback, validates enums, and writes scheduling state and any changed preference. Protocol itself has no Begin/savepoint, settlement, retry, publisher or pool fallback. The callback must retain supplied transaction ownership.",
       "stale_result": "Ownership miss returns pgx.ErrNoRows; raw query/callback/validation/write failures return zero state. Earlier row insertion or callback writes may remain staged, so the caller must roll back its complete unit; returned state is neither commit proof nor execution authority.",
       "migration": "0a explicit persistence protocol shared by WithLockedPR and SettleAssessmentInTx. Scheduling serialization itself is not a newly authorized lifecycle writer and does not select a compatible canonical lock protocol.",
       "prerequisite_0a": "Compose future ReviewAuthority before any shared projection, with immutable current allocation, admission/end epochs, receipt and chosen compatible locks/floor. Preserve exact callback policy, zero error result and whole-owner rollback.",
@@ -11018,12 +11018,12 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure",
-      "source_sha256": "ceb662a0009ec25c0d4f6366d19e53c774bc8576f9dfd8be106a092cb43c06d7",
+      "source_sha256": "5a673fa81004371858ad513cf4de823be3cd48f253ca39f26bb24e4075818ddc",
       "operation": "completeCodeReviewAfterStableDeterministicFailure: indirect lifecycle caller",
       "owner": "completeCodeReviewAfterStableDeterministicFailure in internal/worker",
-      "predicate": "Syntactic boundary/callee candidates: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment; completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body) -> internal/worker/code_review_assessment.go:completeFullAssessment; reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; reconcileCodeReviewSessionSuccess(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; no independent authorization proof inferred.",
-      "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment; completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body) -> internal/worker/code_review_assessment.go:completeFullAssessment; reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; reconcileCodeReviewSessionSuccess(ctx, stores, logger, job) -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess",
-      "stale_result": "No separately proven stale-result contract for this wrapper/candidate; inspect its listed callees. Status/resource identity alone must not be treated as authority.",
+      "predicate": "Stages the deterministic outcome before publication. Captured reviews delegate settlement to completeFullAssessment. Uncaptured publications persist the original completion with the send intent and use it to settle the matching receipt. The wrapper skips a second metadata completion when publication already settled it.",
+      "lock": "Delegates publication checks and receipt settlement to submitFullReviewWithAssessment under the PR publication lock. Uncaptured receipt settlement locks the exact tenant/session metadata row before deciding whether completion is still eligible.",
+      "stale_result": "The publication path refuses a fresh send after the saved grant is restored and retains an existing uncertain send for read-only reconciliation. A late receipt for terminal metadata records provider evidence without changing the terminal status.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -11031,7 +11031,9 @@
         "Discovered: indirect-caller",
         "Boundary/call candidate: completeFullAssessment -> internal/worker/code_review_assessment.go:completeFullAssessment",
         "Boundary/call candidate: reconcileCodeReviewSessionSuccess -> internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess",
-        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
+        "Boundary/call candidate: internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
+        "internal/worker/code_review_pr_override_publication.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
       ]
     },
     {
@@ -11130,12 +11132,12 @@
     },
     {
       "id": "internal/worker/code_review_handler.go:newRunCodeReviewHandler",
-      "source_sha256": "46177235dd438384e0f7c74f477d5d2eaccc01f3f96aebb0a791a43bdcc87754",
+      "source_sha256": "aae9b2688a54c53777b80613ae57d390d4c8e7288e918308b07b540029ed19c9",
       "operation": "newRunCodeReviewHandler: indirect lifecycle caller",
       "owner": "newRunCodeReviewHandler in internal/worker",
-      "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred.",
+      "predicate": "Syntactic boundary/callee candidates: internal/db/code_review_terminal_recovery.go:CodeReviewScheduleStore.ReconcileTerminalReviews; internal/worker/code_review_assessment.go:completeFullAssessment; internal/worker/code_review_assessment.go:reconcileCompletedFullAssessment; internal/worker/code_review_assessment.go:resumeStagedFullAssessment; internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; internal/worker/code_review_handler.go:ensureCodeReviewOrchestratorThread; internal/worker/code_review_handler.go:ensureCodeReviewReviewerThreads; internal/worker/code_review_handler.go:failCodeReviewWithoutReviewerOutput; internal/worker/code_review_handler.go:harvestCodeReviewOrchestratorResult; internal/worker/code_review_handler.go:harvestCodeReviewReviewerResults; internal/worker/code_review_handler.go:reconcileCodeReviewSessionFailure; internal/worker/code_review_handler.go:reconcileCodeReviewSessionStale; internal/worker/code_review_handler.go:reconcileCodeReviewSessionSuccess; internal/worker/code_review_handler.go:registerCodeReviewDeadLetterReconciliation; internal/worker/code_review_handler.go:supersedeCodeReviewForCapturedIdentity; internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead; internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment; internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent; no independent authorization proof inferred. A retained uncaptured send runs read-only receipt reconciliation before normal execution. An original stored outcome settles with a matching receipt only while metadata is running.",
       "lock": "No local transaction/SQL lock syntax; delegated candidate boundaries: cancelActiveCodeReviewThreads -> internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; cancelActiveCodeReviewThreads(ctx, stores, services, logger, job) -> internal/worker/code_review_handler.go:cancelActiveCodeReviewThreads; completeCodeReviewAfterStableDeterministicFailure -> internal/worker/code_review_handler.go:completeCodeReviewAfterStableDeterministicFailure; completeCodeReviewAfterStableDeterministicFailure(ctx, stores, services, logger, job, metadata, policy.Config(), pr, changedFiles, stableRisk, assessment) -> internal/worker/code_review_handler.go:completeCodeReview [excerpt; see symbol source]",
-      "stale_result": "Observed guard/error branches: !hasJob || !hasLease; errors.Is(err, pgx.ErrNoRows); existing.Status != models.CodeReviewSessionStatusCompleted && stores.CodeReviewAssessments != nil; getErr == nil && codeReviewMetadataTerminal(existing.Status); lockToken := (jobctx.LockTokenFromContext(ctx)). These are syntax observations, not a proven stale-result contract.",
+      "stale_result": "Observed guard/error branches: !hasJob || !hasLease; errors.Is(err, pgx.ErrNoRows); existing.Status != models.CodeReviewSessionStatusCompleted && stores.CodeReviewAssessments != nil; getErr == nil && codeReviewMetadataTerminal(existing.Status); lockToken := (jobctx.LockTokenFromContext(ctx)). An unresolved uncaptured receipt defers normal execution and a resolved terminal receipt preserves terminal status. These guards do not establish shared lifecycle authority.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 syntax-observation row, not reviewed mutation authority. Trace the listed boundary/callee contract before converting this adapter; preserve existing caller transaction/effects and operation-specific policy. This classification is not proof that the symbol needs an independent lifecycle writer.",
       "evidence": [
@@ -11160,7 +11162,9 @@
         "Boundary/call candidate: internal/worker/code_review_handler.go:supersedeCodeReviewForChangedHead",
         "Boundary/call candidate: internal/worker/code_review_publication_recovery.go:recoverStagedFullAssessment",
         "Boundary/call candidate: internal/worker/code_review_workspace.go:recoverEndedCodeReviewParent",
-        "PR size override review: persistent preference and version are resolved per attempt; restore serializes with publication and retains receipt reconciliation."
+        "Boundary/call candidate: internal/worker/code_review_assessment.go:submitFullReviewWithAssessment",
+        "internal/worker/code_review_pr_override_publication.go",
+        "internal/worker/code_review_pr_override_publication_postgres_test.go"
       ]
     },
     {

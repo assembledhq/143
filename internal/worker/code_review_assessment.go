@@ -220,7 +220,7 @@ func verifyFullAssessmentApproval(ctx context.Context, reviews *db.CodeReviewSto
 	return nil
 }
 
-func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, assessment *models.CodeReviewAssessment, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile) (codeReviewSubmission, bool, error) {
+func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, assessment *models.CodeReviewAssessment, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, completions ...db.CompleteCodeReviewParams) (codeReviewSubmission, bool, error) {
 	if assessment != nil {
 		job.OutputKey = assessment.PublicationKey
 	}
@@ -244,17 +244,25 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 	}
 	attemptStartedReserved := false
 	var onSubmitError func(context.Context, error) error
-	var preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
-	if assessment == nil && job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride {
-		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, _ codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
-			return validateUncapturedPROverridePublication(lockCtx, lockDB, job)
+	var preSubmit func(context.Context, db.DBTX, *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error)
+	var uncaptured *uncapturedPublicationAttempt
+	if assessment == nil {
+		uncaptured = &uncapturedPublicationAttempt{}
+		if len(completions) != 0 {
+			uncaptured.intent.Completion = &completions[0]
+		}
+		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, request *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+			return uncaptured.prepare(lockCtx, stores.CodeReviews, lockDB, services, job, request)
+		}
+		onSubmitError = func(lockCtx context.Context, submitErr error) error {
+			return uncaptured.reject(lockCtx, stores.CodeReviews, job, submitErr)
 		}
 	}
 	if assessment != nil {
 		onSubmitError = func(lockCtx context.Context, submitErr error) error {
 			return reconcileRejectedCodeReviewPublication(lockCtx, stores, *assessment, attemptStartedReserved, submitErr)
 		}
-		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
+		preSubmit = func(lockCtx context.Context, lockDB db.DBTX, request *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
 			jobID, hasJob := jobctx.JobIDFromContext(ctx)
 			token, hasToken := jobctx.LockTokenFromContext(ctx)
 			if !hasJob || !hasToken {
@@ -286,7 +294,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				if !ok {
 					return codereviewsvc.SubmitReviewResult{}, false, errCodeReviewPublicationPaused
 				}
-				result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, request)
+				result, found, err := reconciler.ReconcileAssessmentPublication(lockCtx, *request)
 				if err != nil {
 					return codereviewsvc.SubmitReviewResult{}, false, err
 				}
@@ -296,6 +304,11 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 					return codereviewsvc.SubmitReviewResult{}, false, errCodeReviewPublicationPaused
 				}
 				return result, true, nil
+			}
+			if job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride {
+				if err := lockedReviews.LockPolicyForPublication(lockCtx, job.OrgID); err != nil {
+					return codereviewsvc.SubmitReviewResult{}, false, err
+				}
 			}
 			fresh, freshnessErr := captureFreshFullAssessment(lockCtx, services, job, current)
 			if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
@@ -314,7 +327,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				if !ok {
 					return codereviewsvc.SubmitReviewResult{}, false, errors.New("uncertain full assessment requires read-only publication reconciliation")
 				}
-				result, found, reconcileErr := reconciler.ReconcileAssessmentPublication(lockCtx, request)
+				result, found, reconcileErr := reconciler.ReconcileAssessmentPublication(lockCtx, *request)
 				if reconcileErr != nil {
 					return codereviewsvc.SubmitReviewResult{}, false, reconcileErr
 				}
@@ -325,6 +338,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 					return codereviewsvc.SubmitReviewResult{}, false, errors.New("full assessment publication uncertain: review marker not found; pending reconciliation")
 				}
 				return result, true, nil
+			}
+			if err := guardReviewSummaryEdit(lockCtx, lockedReviews, job.OrgID, job.PullRequestID, job.SessionID, request.ExistingReviewID); err != nil {
+				return codereviewsvc.SubmitReviewResult{}, false, err
 			}
 			if current.PublicationState == models.CodeReviewPublicationNotStarted {
 				// Reserve only after the locked capture succeeds. A provider wait
@@ -353,7 +369,7 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 		// Receipt lookup does not need to reconstruct comments or fetch a diff.
 		changedFiles = []codereviewsvc.PullRequestFile{}
 	}
-	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, preSubmit, onSubmitError, assessment != nil)
+	submission, submitted, err := submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, preSubmit, onSubmitError, assessment != nil, uncaptured)
 	if err != nil {
 		if errors.Is(err, errUncapturedPROverridePublicationChanged) {
 			return submission, submitted, replaceUncapturedPROverrideReview(ctx, stores, services, job, metadata)
@@ -750,6 +766,17 @@ func prepareFullAssessment(ctx context.Context, stores *Stores, services *Servic
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, err
+	}
+	if metadata.GitHubReviewID != nil {
+		return nil, nil, nil
+	}
+	if _, ok := services.CodeReviews.(uncapturedPublicationReconciler); ok {
+		intent, err := loadUncapturedPublicationIntent(ctx, stores.CodeReviews, job)
+		if err != nil || intent != nil {
+			// An existing uncaptured send stays on that receipt protocol even
+			// if reusable assessment capture becomes available on retry.
+			return nil, nil, err
+		}
 	}
 	// Once non-reusable reviewers have started, a later successful capture
 	// cannot retroactively describe their inputs (including REVIEW.md).

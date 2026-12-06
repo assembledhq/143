@@ -179,6 +179,13 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		}()
 		registerCodeReviewDeadLetterReconciliation(ctx, stores, services, logger, job)
 		registerCodeReviewRetryScheduledWait(ctx, stores.CodeReviews, logger, job)
+		if completed, err := recoverUncapturedPublication(ctx, stores, services, job); completed || err != nil {
+			if err == nil {
+				reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
+				enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
+			}
+			return err
+		}
 		if recovered, err := recoverStagedFullAssessment(reviewLog.WithContext(ctx), stores, services, job); recovered || err != nil {
 			if errors.Is(err, errCodeReviewPublicationSuperseded) || errors.Is(err, errCodeReviewPublicationPaused) || errors.Is(err, errCodeReviewParentCancelled) {
 				return nil
@@ -600,8 +607,15 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if _, err := stores.CodeReviews.SetOperationalPhase(ctx, job.OrgID, job.SessionID, models.CodeReviewPhasePublishing); err != nil {
 			return fmt.Errorf("set code review publishing phase: %w", err)
 		}
+		var additions, deletions *int
+		if changedFilesAvailable {
+			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
+			additions = &additionCount
+			deletions = &deletionCount
+		}
+		completion := codeReviewPublicationCompletion(job, decision, body, additions, deletions)
 		publicationStage := observability.BeginStage(true, reviewLog, "github_publication")
-		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+		submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, completion)
 		publicationStage.End(codeReviewStageOutcome(ctx, err))
 		if err != nil {
 			if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -613,30 +627,13 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if strings.TrimSpace(submission.FinalReviewBody) != "" {
 			finalReviewBody = submission.FinalReviewBody
 		}
-		var additions, deletions *int
-		if changedFilesAvailable {
-			additionCount, deletionCount := codeReviewLineChanges(changedFiles)
-			additions = &additionCount
-			deletions = &deletionCount
-		}
 		removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-		completion := db.CompleteCodeReviewParams{
-			SessionID:                job.SessionID,
-			Decision:                 decision.Decision,
-			Acceptable:               decision.Acceptable,
-			GitHubReviewID:           submission.GitHubReviewID,
-			GitHubReviewURL:          submission.GitHubReviewURL,
-			FinalReviewBody:          finalReviewBody,
-			Additions:                additions,
-			Deletions:                deletions,
-			RiskReasonDetails:        decision.RiskReasonDetails,
-			SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-		}
+		completion.GitHubReviewID, completion.GitHubReviewURL, completion.FinalReviewBody = submission.GitHubReviewID, submission.GitHubReviewURL, finalReviewBody
 		completionStage := observability.BeginStage(true, reviewLog, "review_completion_persist")
 		var completionErr error
 		if assessment != nil {
 			completionErr = completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, assessmentCoverage, body)
-		} else {
+		} else if !submission.Completed {
 			_, completionErr = stores.CodeReviews.CompleteReview(ctx, job.OrgID, completion)
 		}
 		completionStage.End(codeReviewStageOutcome(ctx, completionErr))
@@ -3842,6 +3839,15 @@ type codeReviewSubmission struct {
 	FormalApprovalID  *int64
 	FormalApprovalURL *string
 	FinalReviewBody   string
+	Completed         bool
+}
+
+func codeReviewPublicationCompletion(job runCodeReviewPayload, decision models.CodeReviewDecisionEvaluation, body string, additions, deletions *int) db.CompleteCodeReviewParams {
+	return db.CompleteCodeReviewParams{
+		SessionID: job.SessionID, Decision: decision.Decision, Acceptable: decision.Acceptable,
+		FinalReviewBody: body, Additions: additions, Deletions: deletions,
+		RiskReasonDetails: decision.RiskReasonDetails, SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
+	}
 }
 
 type codeReviewRequestedReviewerRemover interface {
@@ -3984,8 +3990,10 @@ func completeCodeReviewAfterStableDeterministicFailure(
 			return fmt.Errorf("refresh early-stop assessment before publication: %w", err)
 		}
 	}
+	additions, deletions := codeReviewLineChanges(changedFiles)
+	completion := codeReviewPublicationCompletion(job, decision, body, &additions, &deletions)
 	publicationStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "github_publication")
-	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles)
+	submission, submitted, err := submitFullReviewWithAssessment(ctx, stores, services, job, metadata, assessment, decision.Decision, body, changedFiles, completion)
 	publicationStage.End(codeReviewStageOutcome(ctx, err))
 	if err != nil {
 		if errors.Is(err, errCodeReviewPublicationSuperseded) {
@@ -3997,25 +4005,13 @@ func completeCodeReviewAfterStableDeterministicFailure(
 	if strings.TrimSpace(submission.FinalReviewBody) != "" {
 		finalReviewBody = submission.FinalReviewBody
 	}
-	additions, deletions := codeReviewLineChanges(changedFiles)
 	removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)
-	completion := db.CompleteCodeReviewParams{
-		SessionID:                job.SessionID,
-		Decision:                 decision.Decision,
-		Acceptable:               decision.Acceptable,
-		GitHubReviewID:           submission.GitHubReviewID,
-		GitHubReviewURL:          submission.GitHubReviewURL,
-		FinalReviewBody:          finalReviewBody,
-		Additions:                &additions,
-		Deletions:                &deletions,
-		RiskReasonDetails:        decision.RiskReasonDetails,
-		SizeLimitOverrideApplied: len(decision.OverriddenSizeLimits) > 0,
-	}
+	completion.GitHubReviewID, completion.GitHubReviewURL, completion.FinalReviewBody = submission.GitHubReviewID, submission.GitHubReviewURL, finalReviewBody
 	completionStage := observability.BeginStage(true, codeReviewTimingLogger(ctx, logger, job), "review_completion_persist")
 	var completionErr error
 	if assessment != nil {
 		completionErr = completeFullAssessment(ctx, stores.ThreadSendTx, *assessment, completion, assessmentOutcome, false, body)
-	} else {
+	} else if !submission.Completed {
 		_, completionErr = stores.CodeReviews.CompleteReview(ctx, job.OrgID, completion)
 	}
 	completionStage.End(codeReviewStageOutcome(ctx, completionErr))
@@ -5215,10 +5211,10 @@ func codeReviewRecommendedHumanReviewers(reasons []models.CodeReviewRiskReason) 
 }
 
 func submitCodeReviewToGitHub(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile) (codeReviewSubmission, bool, error) {
-	return submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, nil, nil, false)
+	return submitCodeReviewToGitHubWithOptions(ctx, stores, services, job, metadata, decision, body, changedFiles, nil, nil, false, nil)
 }
 
-func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, preSubmit func(context.Context, db.DBTX, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), onSubmitError func(context.Context, error) error, requirePublicationReceipt bool) (codeReviewSubmission, bool, error) {
+func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, services *Services, job runCodeReviewPayload, metadata models.CodeReviewSessionMetadata, decision models.CodeReviewDecision, body string, changedFiles []codereviewsvc.PullRequestFile, preSubmit func(context.Context, db.DBTX, *codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error), onSubmitError func(context.Context, error) error, requirePublicationReceipt bool, uncaptured *uncapturedPublicationAttempt) (codeReviewSubmission, bool, error) {
 	if services == nil || services.CodeReviews == nil {
 		return codeReviewSubmission{}, false, nil
 	}
@@ -5284,7 +5280,7 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
 		if preSubmit != nil {
 			var preSubmitErr error
-			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, submitRequest)
+			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, &submitRequest)
 			if preSubmitErr != nil {
 				return preSubmitErr
 			}
@@ -5297,17 +5293,28 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 		if submitErr != nil && onSubmitError != nil {
 			return onSubmitError(lockCtx, submitErr)
 		}
+		if submitErr == nil && uncaptured != nil {
+			return uncaptured.recordReceipt(lockCtx, db.NewCodeReviewStore(tx), job, result)
+		}
 		return submitErr
 	})
 	if err != nil {
 		return codeReviewSubmission{}, false, classifyGitHubJobError(fmt.Errorf("submit code review to GitHub: %w", err), job.SessionID.String())
 	}
+	if uncaptured != nil && uncaptured.terminal {
+		return codeReviewSubmission{}, false, errCodeReviewPublicationSuperseded
+	}
+	if uncaptured != nil && uncaptured.completed != nil {
+		stores.CodeReviews.PublishUncapturedCompletion(ctx, uncaptured.completed)
+	}
 	finalReviewBody := strings.TrimSpace(result.Body)
 	if finalReviewBody == "" {
-		finalReviewBody = body
+		finalReviewBody = submitRequest.Body
 	}
-	if _, err := stores.CodeReviews.RecordGitHubReview(ctx, job.OrgID, job.SessionID, result.ID, result.URL, finalReviewBody); err != nil {
-		return codeReviewSubmission{}, true, fmt.Errorf("record submitted code review: %w", err)
+	if uncaptured == nil {
+		if _, err := stores.CodeReviews.RecordGitHubReview(ctx, job.OrgID, job.SessionID, result.ID, result.URL, finalReviewBody); err != nil {
+			return codeReviewSubmission{}, true, fmt.Errorf("record submitted code review: %w", err)
+		}
 	}
 	markPostedCodeReviewFindings(ctx, stores.CodeReviews, job.OrgID, findings, changedFiles, result.Comments)
 	return codeReviewSubmission{
@@ -5316,6 +5323,7 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 		FormalApprovalID:  result.FormalApprovalID,
 		FormalApprovalURL: result.FormalApprovalURL,
 		FinalReviewBody:   finalReviewBody,
+		Completed:         uncaptured != nil && uncaptured.completed != nil,
 	}, !reconciled, nil
 }
 

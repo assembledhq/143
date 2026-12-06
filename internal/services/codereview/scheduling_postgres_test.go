@@ -371,6 +371,9 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 			testSchedulingSizeLimitOverrideBinding(t, p, org, repo, pr, snapshot, func(s *ghservice.CodeReviewPullRequestSnapshot) { s.BaseRef = "release" })
 		}},
 		{"durable PR size limit override survives retarget and restore fences reuse", testSchedulingDurableSizeLimitOverride},
+		{"restore size limit override preserves compatible active review", testRestoreSizeLimitsPreservesOrdinaryActiveReview},
+		{"restore size limit override preserves pending review without active work", testRestoreSizeLimitsPreservesPendingReview},
+		{"restore size limit override preserves legacy authorization and retargets joined requests", testRestoreSizeLimitsPreservesLegacyAuthorization},
 		{"size limit override expires when a retry changes the base ref", testSchedulingSizeLimitOverrideRetry},
 		{"size limit override rejects an older link with no base ref", testSchedulingSizeLimitOverrideMissingBaseRef},
 		{"snapshot preparation outage preserves pending intent", testSchedulingPreparationRecovery},
@@ -1228,6 +1231,139 @@ func testSchedulingDurableSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, or
 	require.NoError(t, err, "load the newly dispatched ordinary review")
 	require.NotEqual(t, regularReview.SessionID, latest.SessionID, "the preserved request should dispatch on its new generation")
 	requireScheduledSizeLimitOverrideContext(t, pool, org, latest.SessionID, nil)
+}
+
+func testRestoreSizeLimitsPreservesPendingReview(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	service, claim, initialSessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	resolved, err := store.ResolvePolicy(ctx, org)
+	require.NoError(t, err, "load organization review policy")
+	resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
+	_, err = store.SavePolicy(ctx, org, resolved.Config, nil)
+	require.NoError(t, err, "permit size limit overrides")
+	_, err = pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='completed' WHERE org_id=$1 AND session_id=$2`, org, initialSessionID)
+	require.NoError(t, err, "complete the review before scheduling its replacement")
+	err = service.scheduling.store.WithLockedPR(ctx, org, repo, pr, func(_ pgx.Tx, state *models.CodeReviewPRState) error {
+		state.ActiveSessionID = nil
+		state.State = models.CodeReviewScheduleCovered
+		return nil
+	})
+	require.NoError(t, err, "settle scheduler ownership of the completed review")
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type=$2`, org, models.JobTypeRunCodeReview)
+	require.NoError(t, err, "finish the original review job")
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow, OverridePRSizeLimits: true, OverrideReviewSessionID: &initialSessionID}
+	queued, err := service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "queue a review with a newly persisted grant")
+	require.Nil(t, queued.Schedule.ActiveSessionID, "the test must have pending intent without any active session")
+	require.NotNil(t, queued.Schedule.PendingRequestID, "the original request must have a pending receipt")
+	restored, changed, err := service.RestoreSizeLimits(ctx, org, pr)
+	require.NoError(t, err, "restore limits before queued work starts")
+	require.True(t, changed, "the stored grant must be cleared")
+	require.False(t, restored.SizeLimitsOverridden, "the updated schedule must expose the cleared grant")
+	require.Equal(t, queued.Schedule.Generation, restored.Generation, "pending-only intent retains its generation")
+	require.Equal(t, queued.Schedule.PendingRequestID, restored.PendingRequestID, "pending-only intent retains its delivery")
+	require.Equal(t, queued.Schedule.PendingInput, restored.PendingInput, "the existing wake keeps the original intent")
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}), "the existing wake dispatches under restored limits")
+	review, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "load the dispatched replacement")
+	require.NotEqual(t, initialSessionID, review.SessionID, "the pending request must produce a replacement")
+	requireScheduledSizeLimitOverrideContext(t, pool, org, review.SessionID, nil)
+}
+
+func testRestoreSizeLimitsPreservesOrdinaryActiveReview(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	service, _, sessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	err := service.scheduling.store.WithLockedPR(ctx, org, repo, pr, func(_ pgx.Tx, state *models.CodeReviewPRState) error {
+		state.SizeLimitsOverridden = true
+		state.SizeLimitOverrideVersion = 1
+		return nil
+	})
+	require.NoError(t, err, "seed a saved preference while effective policy disallows any bypass")
+	before, err := service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read current state of the standard review")
+	after, changed, err := service.RestoreSizeLimits(ctx, org, pr)
+	require.NoError(t, err, "clear saved preference while ordinary work is active")
+	require.True(t, changed, "restore should update the saved preference")
+	require.False(t, after.SizeLimitsOverridden, "default limits should now be stored")
+	require.Equal(t, before.Generation, after.Generation, "compatible review must retain its generation")
+	require.Equal(t, &sessionID, after.ActiveSessionID, "restore must retain the compatible controller")
+	require.Equal(t, before.State, after.State, "restore must retain the current schedule state")
+	require.Nil(t, after.PendingInput, "compatible work must not get a redundant replacement")
+	allowed, err := service.ValidateScheduledExecution(ctx, org, pr, sessionID)
+	require.NoError(t, err, "validate the existing standard review after restore")
+	require.True(t, allowed, "ordinary work remains eligible to complete")
+}
+
+func testRestoreSizeLimitsPreservesLegacyAuthorization(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	service, claim, sessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	resolved, err := store.ResolvePolicy(ctx, org)
+	require.NoError(t, err, "load current org policy")
+	resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
+	_, err = store.SavePolicy(ctx, org, resolved.Config, nil)
+	require.NoError(t, err, "permit organization size-limit overrides")
+	err = service.scheduling.store.WithLockedPR(ctx, org, repo, pr, func(_ pgx.Tx, state *models.CodeReviewPRState) error {
+		state.SizeLimitsOverridden = true
+		state.SizeLimitOverrideVersion = 1
+		return nil
+	})
+	require.NoError(t, err, "seed a durable authorization")
+	request := ScheduleRequestInput{OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow, OverrideSizeLimits: true, OverrideReviewSessionID: &sessionID}
+	_, err = service.RequestScheduledReview(ctx, request)
+	require.NoError(t, err, "schedule a separately authorized one-time override")
+
+	finishJobs := func() {
+		t.Helper()
+		_, err := pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type=$2`, org, models.JobTypeRunCodeReview)
+		require.NoError(t, err, "drain old review work")
+	}
+	finishJobs()
+	wake := models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}
+	require.NoError(t, service.ReconcileSchedule(claim(), wake), "dispatch the independently authorized override")
+	attempt, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the attempt using both authorizations")
+	comparison, err := snapshot.GetCodeReviewPullRequestSnapshot(ctx, org, repo, 17)
+	require.NoError(t, err, "read the original comparison")
+	boundLegacy := &ReviewRequestContext{Source: "ui", OverrideSizeLimits: true, OverrideSizeLimitsHeadSHA: comparison.HeadSHA, OverrideSizeLimitsBaseSHA: comparison.BaseSHA, OverrideSizeLimitsBaseRef: comparison.BaseRef}
+	both := *boundLegacy
+	both.OneTimeSizeLimitOverride = true
+	both.PRSizeLimitOverride = true
+	requireScheduledSizeLimitOverrideContext(t, pool, org, attempt.SessionID, &both)
+
+	joined := request
+	joined.RequestID = uuid.New()
+	_, err = service.RequestScheduledReview(ctx, joined)
+	require.NoError(t, err, "an identical request may join this attempt")
+	var status string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND source_identity=$2`, org, joined.RequestID.String()).Scan(&status), "read the receipt of the second request")
+	require.Equal(t, "joined", status, "prove the second request joined before assessment capture")
+	restored, changed, err := service.RestoreSizeLimits(ctx, org, pr)
+	require.NoError(t, err, "clear only the durable authorization")
+	require.True(t, changed, "the saved preference must change")
+	require.NotNil(t, restored.PendingInput, "restore should durably replace an attempt using the revoked grant")
+	var replacement *uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, `SELECT status,session_id FROM code_review_requests WHERE org_id=$1 AND source_identity=$2`, org, joined.RequestID.String()).Scan(&status, &replacement), "read retargeted receipt")
+	require.Equal(t, "pending", status, "a pre-capture join should follow the replacement")
+	require.Nil(t, replacement, "the obsolete attempt should be detached from the join")
+
+	finishJobs()
+	require.NoError(t, service.ReconcileSchedule(claim(), wake), "dispatch the restored replacement")
+	attempt, err = store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the replacement")
+	requireScheduledSizeLimitOverrideContext(t, pool, org, attempt.SessionID, boundLegacy)
+	require.NoError(t, pool.QueryRow(ctx, `SELECT status,session_id FROM code_review_requests WHERE org_id=$1 AND source_identity=$2`, org, joined.RequestID.String()).Scan(&status, &replacement), "read final receipt")
+	require.Equal(t, "satisfied", status, "the replacement resolves the joined request")
+	require.Equal(t, &attempt.SessionID, replacement, "the replay receipt should link to the replacement")
+
+	_, err = pool.Exec(ctx, `UPDATE code_review_session_metadata SET status='failed',retryable_failure=true WHERE org_id=$1 AND session_id=$2`, org, attempt.SessionID)
+	require.NoError(t, err, "mark the independent one-time review retryable")
+	finishJobs()
+	service.SetRetryDependencies(db.NewPullRequestStore(pool), &pullRequestSyncerStub{})
+	retried, err := service.RetryReview(ctx, RetryReviewInput{OrgID: org, SessionID: attempt.SessionID})
+	require.NoError(t, err, "retry the individually authorized attempt after durable restore")
+	requireScheduledSizeLimitOverrideContext(t, pool, org, retried.SessionID, boundLegacy)
 }
 
 func testSchedulingSizeLimitOverrideBinding(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture, retarget func(*ghservice.CodeReviewPullRequestSnapshot)) {

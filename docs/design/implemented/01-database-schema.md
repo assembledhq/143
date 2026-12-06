@@ -704,11 +704,22 @@ snapshot/change/wait/start/eligibility/retry timestamps, nullable session/reques
 FKs, private pending-input JSONB, checked state/reason strings, and creation/update
 timestamps. A partial due index covers rows with pending input. State and exact
 column contracts are defined in migration 000289 and `models.CodeReviewPRState`.
-Migration 000399 adds `size_limits_overridden boolean NOT NULL DEFAULT false`
-and `size_limit_override_version bigint NOT NULL DEFAULT 0`. The preference is
-scoped to the same organization and PR and survives retargeting and reopening.
-Its version advances when the setting changes so old review inputs cannot
-regain publication authority after a restore and re-enable cycle.
+Migration 000399 adds the companion `code_review_pr_size_limit_overrides` table,
+leaving the schedule row shape compatible with older workers during rollout.
+Its primary key is `(org_id, pull_request_id)`, with organization and composite
+schedule FKs. It stores `size_limits_overridden boolean NOT NULL` and
+`size_limit_override_version bigint NOT NULL CHECK (size_limit_override_version > 0)`.
+An absent row means false/version zero. The preference survives retargeting and
+reopening. Its version advances when the setting changes so old review inputs
+cannot regain publication authority after a restore and re-enable cycle.
+Schedule and preference updates share a transaction and the PR scheduling lock.
+
+The same migration adds `code_review_uncaptured_publications` for full reviews
+without a captured assessment. Its primary key is `(org_id, session_id)`, with
+organization and composite session FKs, `request jsonb NOT NULL`, and
+`created_at timestamptz NOT NULL DEFAULT now()`. The exact send intent is stored
+before contacting GitHub. After revocation, recovery may reconcile an accepted
+review and retain its receipt, but cannot send that intent again.
 
 `code_review_requests` retains org/repository/PR FKs, source kind/identity,
 checked mode, nullable requester FK, immutable input hash, target generation,

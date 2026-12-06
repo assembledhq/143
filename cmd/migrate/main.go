@@ -27,7 +27,7 @@ const (
 	codeReviewDisputesDirtyMigrationVersion = 281
 	// Bump only after reviewing compatibility with the inactive runtime.
 	// TestRuntimeRevertSchemaPinMatchesMigrations catches a newer source schema.
-	inactiveRuntimeSchemaVersion = 398
+	inactiveRuntimeSchemaVersion = 399
 )
 
 type dirtyMigrationRepairer interface {
@@ -184,6 +184,8 @@ func verifyInactiveBinaryRollback(ctx context.Context, rawURL string, schema uin
 // inactiveRuntimeSchemaVersion. The package-credential table, review phase
 // constraint, size-limit override flag, automation review actions, and
 // review-history receipt roles leave the inspected caller and lifecycle state intact.
+// Schema 399 also keeps PR override preferences and GitHub review publication
+// intents in separate tables without changing caller or lifecycle state.
 func verifyInactiveRuntimeSchema(ctx context.Context, rawURL string, expectedSchema uint) (result error) {
 	// Worker DATABASE_URL values include pool options. Parse them as a pool
 	// configuration so they are not sent to PostgreSQL as runtime parameters;
