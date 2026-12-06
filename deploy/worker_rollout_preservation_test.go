@@ -664,7 +664,7 @@ false
 	}
 }
 
-func TestRoutineWorkerPrunePreservesStoppedGenerationContainers(t *testing.T) {
+func TestRoutineWorkerPruneAvoidsGenericContainerAndImagePrune(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, role, mode   string
@@ -688,7 +688,7 @@ prune_unused_docker_resources `+tt.role)
 			if tt.wantContainerPrune {
 				require.Contains(t, output, "docker container prune", "explicit maintenance and app pruning retain their existing policy")
 			} else {
-				require.NotContains(t, output, "docker container prune", "routine deployment must preserve stopped worker logs and exact generation evidence")
+				require.NotContains(t, output, "docker container prune", "routine worker deploys remove stopped generations only by exact ID through the collector")
 			}
 			if tt.role == "worker" {
 				require.NotContains(t, output, "docker image prune", "worker rollback and retained executor images must survive container collection")

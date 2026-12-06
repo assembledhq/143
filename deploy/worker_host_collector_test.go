@@ -275,6 +275,19 @@ func TestWorkerCollectorStoppedGenerationRetention(t *testing.T) {
 			removed:    []int{2},
 		},
 		{
+			name: "deadline keeps the generations it has not reached",
+			containers: []fakeHostContainer{
+				workerGeneration(1, "exited", stoppedAgo(10*day)),
+				workerGeneration(2, "exited", stoppedAgo(20*day)),
+				workerGeneration(3, "exited", stoppedAgo(30*day)),
+				workerGeneration(4, "exited", stoppedAgo(40*day)),
+				workerGeneration(5, "exited", stoppedAgo(50*day)),
+			},
+			// Each removal advances bash's clock past the collector deadline.
+			settings: "timeout(){ shift 2; if [ \"$1 $2 $3\" = \"docker container rm\" ]; then SECONDS=$((SECONDS + 1000)); fi; \"$@\"; }\n",
+			removed:  []int{4},
+		},
+		{
 			name:       "invalid settings keep everything",
 			containers: []fakeHostContainer{workerGeneration(1, "exited", stoppedAgo(30*day)), workerGeneration(2, "exited", stoppedAgo(40*day)), workerGeneration(3, "exited", stoppedAgo(50*day)), workerGeneration(4, "exited", stoppedAgo(60*day))},
 			settings:   "WORKER_COLLECTOR_KEEP_GENERATIONS=0\n",

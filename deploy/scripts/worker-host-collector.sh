@@ -28,18 +28,20 @@ worker_host_collector_definitions() {
 
 # worker_collect_stopped_generations keeps the newest N stopped worker
 # generations plus any that stopped within the maximum age, and removes the
-# rest. The durable rollout receipt is the completion record under
-# .worker-rollout-receipts/<attempt> and worker_deploy_events in the database;
-# container logs are already shipped to the log store. Containers whose stop
-# time cannot be read are always kept.
+# rest. A stopped generation is not the rollout record: each completed
+# attempt's receipt stays under .worker-rollout-receipts/<attempt>,
+# worker_deploy_events records each generation's drain with its build SHA, and
+# Vector ships container logs as they are written. Containers whose stop time
+# cannot be read are always kept.
 worker_collect_stopped_generations() {
   local keep="${WORKER_COLLECTOR_KEEP_GENERATIONS:-3}" max_age_hours="${WORKER_COLLECTOR_GENERATION_MAX_AGE_HOURS:-168}"
-  local ids now inspected victims cid removed=0 failed=0
-  WORKER_COLLECTOR_REMOVED_GENERATIONS=0
-  if ! worker_collector_positive_int "$keep" || ! worker_collector_positive_int "$max_age_hours"; then
+  local deadline_seconds="${WORKER_COLLECTOR_DEADLINE_SECONDS:-900}" deadline ids now inspected victims cid removed=0 failed=0
+  if ! worker_collector_positive_int "$keep" || ! worker_collector_positive_int "$max_age_hours" ||
+     ! worker_collector_positive_int "$deadline_seconds"; then
     echo "WARNING: invalid stopped worker generation retention settings; keeping every stopped generation." >&2
     return 1
   fi
+  deadline=$((SECONDS + deadline_seconds))
   if ! ids="$(timeout --foreground 60s docker ps -aq --no-trunc --filter label=com.docker.compose.service=worker --filter status=exited </dev/null)"; then
     echo "WARNING: could not list stopped worker generations; keeping every stopped generation." >&2
     return 1
@@ -73,13 +75,16 @@ worker_collect_stopped_generations() {
     return 1
   fi
   for cid in $victims; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "WARNING: collector deadline reached; remaining stopped generations were kept." >&2
+      break
+    fi
     if timeout --foreground 120s docker container rm "$cid" </dev/null >/dev/null; then
       removed=$((removed + 1))
     else
       failed=$((failed + 1))
     fi
   done
-  WORKER_COLLECTOR_REMOVED_GENERATIONS="$removed"
   echo "Stopped worker generations: removed $removed older than ${max_age_hours}h beyond the newest $keep; $failed could not be removed." >&2
   [ "$failed" -eq 0 ]
 }
@@ -164,8 +169,6 @@ worker_collector_receipt_shas() {
 worker_collect_images() {
   local root="${1:-/opt/143}" deadline_seconds="${WORKER_COLLECTOR_DEADLINE_SECONDS:-900}"
   local retained worker_refs receipt_shas protected ids inspected candidates id size refs deadline removed=0 kept=0 bytes=0
-  WORKER_COLLECTOR_REMOVED_IMAGES=0
-  WORKER_COLLECTOR_REMOVED_IMAGE_BYTES=0
   if ! worker_collector_positive_int "$deadline_seconds"; then
     echo "WARNING: invalid collector deadline; no images were removed." >&2
     return 1
@@ -236,8 +239,6 @@ worker_collect_images() {
       kept=$((kept + 1))
     fi
   done <<< "$candidates"
-  WORKER_COLLECTOR_REMOVED_IMAGES="$removed"
-  WORKER_COLLECTOR_REMOVED_IMAGE_BYTES="$bytes"
   echo "Worker images: removed $removed (about $((bytes / 1048576)) MiB before shared layers); Docker kept $kept still in use." >&2
 }
 

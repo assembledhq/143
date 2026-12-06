@@ -2672,10 +2672,10 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     # generic container prune would strand the volumes without that metadata.
     if [ "$role" = worker ] && [ "${DEPLOY_MODE:-routine}" = routine ]; then
       # Routine deploys keep recent stopped generations and remove only old
-      # ones by exact ID. The durable rollout receipt is the completion record
-      # under .worker-rollout-receipts plus worker_deploy_events; container
-      # logs are already shipped. Collection is best effort: it never fails a
-      # healthy rollout.
+      # ones by exact ID. The rollout record lives elsewhere: completion
+      # receipts under .worker-rollout-receipts, drain events in
+      # worker_deploy_events, and container logs shipped by Vector.
+      # Collection is best effort: it never fails a healthy rollout.
       worker_collect_stopped_generations || echo "WARNING: stopped worker generation collection was incomplete; continuing."
     elif [ "$preserve_worker_images" = 1 ] && [ "$role" = app ]; then
       echo "Preserving stopped worker containers on a shared worker Docker host."
