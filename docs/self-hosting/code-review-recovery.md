@@ -162,6 +162,17 @@ preview resources, images, or unidentified volumes.
 | `SESSION_EXECUTOR_GC_TIMEOUT` | `30s` | Deadline for inspecting, verifying, and removing candidates in a pass |
 | `SESSION_EXECUTOR_GC_LIST_TIMEOUT` | `2m` | Separate deadline for listing the host's stopped executor containers, so a large backlog cannot stop collection |
 
+Each pass logs one summary, `executor container retention pass completed` or
+`executor container retention pass failed; later passes will retry`, with the
+worker node ID and its `exited_executors`, `examined`, `candidates` and
+`removed` counts. `WorkerExecutorGCStalled` fires when most passes on a worker
+host fail for 30 minutes. Workers also log `platform health: worker disk
+headroom sample` every minute with the free bytes on Docker's data root.
+`WorkerDockerDiskHeadroomLow` and `WorkerDockerDiskHeadroomCritical` fire 10 GiB
+and 4 GiB above the deploy disk reserve plus pull allowance. Their thresholds
+in `deploy/vmalert/rules/production-alerts.yml` follow the CI deploy settings;
+update them when those settings change.
+
 Preserve required incident evidence before its retention window expires, or
 disable this collector through the ordinary worker configuration process. A
 missing or inconsistent database record is retained for operator review rather

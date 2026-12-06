@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -321,14 +322,55 @@ type hostCPUSample struct {
 	total uint64
 }
 
-// RunHostResourceSampler emits worker host CPU/RAM utilization for capacity
-// planning. It reads Linux /proc files, which are available on production
-// worker hosts and inside the worker container.
-func RunHostResourceSampler(ctx context.Context, logger zerolog.Logger, workerNodeID string, interval time.Duration) {
-	runHostResourceSampler(ctx, procHostResourceReader{}, logger, workerNodeID, interval)
+// Production alerts match this message and its docker_root_available_bytes
+// field to warn before worker deploy admission rejects the host for low disk.
+const workerDiskHeadroomSampleMsg = "platform health: worker disk headroom sample"
+
+// dockerRootDiskProbePath is statted to observe the Docker data root from
+// inside the worker container. Docker bind-mounts /etc/hostname from
+// <DockerRootDir>/containers/<id>/ under both overlay2 and the containerd image
+// store, so it sits on the filesystem deploy admission measures with df. The
+// container root does not: with the containerd store it lives under
+// containerd's own root.
+const dockerRootDiskProbePath = "/etc/hostname"
+
+// errDockerRootDiskUnsupported marks platforms that have no worker Docker data
+// root to observe; the sampler skips the disk line there instead of warning.
+var errDockerRootDiskUnsupported = errors.New("docker data root disk sampling is only supported on Linux")
+
+type dockerRootDiskReader interface {
+	ReadDockerRootDisk(ctx context.Context) (dockerRootDiskSample, error)
 }
 
-func runHostResourceSampler(ctx context.Context, reader hostResourceReader, logger zerolog.Logger, workerNodeID string, interval time.Duration) {
+// dockerRootDiskSample mirrors df -P: available bytes exclude the root-reserved
+// blocks, matching the "Available" column the admission gate compares.
+type dockerRootDiskSample struct {
+	availableBytes uint64
+	totalBytes     uint64
+	freeInodes     uint64
+}
+
+type statfsDockerRootDiskReader struct {
+	path string
+}
+
+func (r statfsDockerRootDiskReader) ReadDockerRootDisk(ctx context.Context) (dockerRootDiskSample, error) {
+	if err := ctx.Err(); err != nil {
+		return dockerRootDiskSample{}, err
+	}
+	return statfsDiskSample(r.path)
+}
+
+// RunHostResourceSampler emits worker host CPU/RAM utilization for capacity
+// planning, plus free space on the Docker data root so disk exhaustion is
+// visible before it blocks deploys. It reads Linux /proc files and statfs,
+// which are available on production worker hosts and inside the worker
+// container.
+func RunHostResourceSampler(ctx context.Context, logger zerolog.Logger, workerNodeID string, interval time.Duration) {
+	runHostResourceSampler(ctx, procHostResourceReader{}, statfsDockerRootDiskReader{path: dockerRootDiskProbePath}, logger, workerNodeID, interval)
+}
+
+func runHostResourceSampler(ctx context.Context, reader hostResourceReader, disk dockerRootDiskReader, logger zerolog.Logger, workerNodeID string, interval time.Duration) {
 	if reader == nil || interval <= 0 {
 		return
 	}
@@ -337,14 +379,38 @@ func runHostResourceSampler(ctx context.Context, reader hostResourceReader, logg
 
 	var previous *hostCPUSample
 	emitHostResourceSample(ctx, reader, logger, workerNodeID, &previous)
+	emitDockerRootDiskSample(ctx, disk, logger, workerNodeID)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			emitHostResourceSample(ctx, reader, logger, workerNodeID, &previous)
+			emitDockerRootDiskSample(ctx, disk, logger, workerNodeID)
 		}
 	}
+}
+
+// emitDockerRootDiskSample is independent of the CPU/RAM sample so a failure
+// in one never suppresses the other.
+func emitDockerRootDiskSample(ctx context.Context, reader dockerRootDiskReader, logger zerolog.Logger, workerNodeID string) {
+	if reader == nil {
+		return
+	}
+	sample, err := reader.ReadDockerRootDisk(ctx)
+	if errors.Is(err, errDockerRootDiskUnsupported) {
+		return
+	}
+	if err != nil {
+		logger.Warn().Err(err).Str("worker_node_id", workerNodeID).Msg("platform health: failed to sample worker disk headroom")
+		return
+	}
+	logger.Info().
+		Str("worker_node_id", workerNodeID).
+		Uint64("docker_root_available_bytes", sample.availableBytes).
+		Uint64("docker_root_total_bytes", sample.totalBytes).
+		Uint64("docker_root_free_inodes", sample.freeInodes).
+		Msg(workerDiskHeadroomSampleMsg)
 }
 
 func emitHostResourceSample(ctx context.Context, reader hostResourceReader, logger zerolog.Logger, workerNodeID string, previous **hostCPUSample) {

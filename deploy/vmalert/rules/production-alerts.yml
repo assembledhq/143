@@ -153,6 +153,60 @@ groups:
           description: '{{ $value }} draining executor(s) released ownership after committing a human-input checkpoint.'
           runbook: 'Use this as a positive deploy-drain signal; spikes are expected only during long routine worker rollouts.'
 
+  # Routine worker deploys refuse a host whose Docker data root has less free
+  # space than WORKER_BLUE_GREEN_MIN_FREE_DISK_MB + WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB
+  # (10240 + 16384 MiB = 26 GiB with the CI deploy settings), failing with
+  # exit 44 worker_admission_blocked. These rules fire before that happens.
+  # Update the byte thresholds if either setting changes.
+  - name: worker-host-capacity
+    type: vlogs
+    interval: 1m
+    rules:
+      # Each worker generation logs one summary per collector pass (every 5m
+      # by default), and blue/green generations overlap on a host for hours.
+      # Comparing failed passes with all passes per host keeps the threshold
+      # independent of how many generations are running.
+      - alert: WorkerExecutorGCStalled
+        expr: '_time:30m service:worker AND (_msg:"executor container retention pass failed; later passes will retry" OR _msg:"executor container retention pass completed") | stats by (worker_node_id) count() if (_msg:"executor container retention pass failed; later passes will retry") as failed_passes, count() as passes | math (failed_passes / passes) as failed_share | filter passes:>3 AND failed_share:>0.5 | fields worker_node_id, failed_passes'
+        for: 10m
+        labels:
+          service: worker
+          severity: warning
+          team: platform
+          signal: logs
+        annotations:
+          summary: 'Executor container GC is failing on {{ $labels.worker_node_id }}'
+          description: 'Most executor container retention passes on {{ $labels.worker_node_id }} failed in the last 30 minutes ({{ $value }} failed). Stopped executor containers accumulate until the host runs out of disk.'
+          runbook: 'Filter VictoriaLogs for service=worker worker_node_id=<node> _msg="executor container retention pass failed; later passes will retry"; the error names the failing step. If listing exceeds its deadline, raise SESSION_EXECUTOR_GC_LIST_TIMEOUT and restart the worker. Track exited_executors and removed on "executor container retention pass completed" to confirm the backlog shrinks, and watch WorkerDockerDiskHeadroomLow.'
+      # max() over the window means free space stayed below the threshold for
+      # the whole window, so short dips while a deploy pulls images do not page.
+      - alert: WorkerDockerDiskHeadroomLow
+        # 38654705664 bytes = 36 GiB = 26 GiB admission bar + 10 GiB margin.
+        expr: '_time:30m service:worker AND _msg:"platform health: worker disk headroom sample" | stats by (worker_node_id) max(docker_root_available_bytes) as available_bytes | filter available_bytes:<38654705664 | fields worker_node_id, available_bytes'
+        for: 1m
+        labels:
+          service: worker
+          severity: warning
+          team: platform
+          signal: logs
+        annotations:
+          summary: 'Worker {{ $labels.worker_node_id }} Docker disk headroom is low'
+          description: 'The Docker data root on {{ $labels.worker_node_id }} has stayed under 36 GiB free for 30 minutes (now {{ $value }} bytes). Routine deploys are refused below 26 GiB.'
+          runbook: 'Check WorkerExecutorGCStalled and exited_executors on "executor container retention pass completed" for the node first. Reclaim space from stopped executor containers and unused images; never remove volumes, which can hold workspace or preview state. Deploys fail with exit 44 worker_admission_blocked once free space drops below WORKER_BLUE_GREEN_MIN_FREE_DISK_MB + WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB.'
+      - alert: WorkerDockerDiskHeadroomCritical
+        # 32212254720 bytes = 30 GiB = 26 GiB admission bar + 4 GiB margin.
+        expr: '_time:15m service:worker AND _msg:"platform health: worker disk headroom sample" | stats by (worker_node_id) max(docker_root_available_bytes) as available_bytes | filter available_bytes:<32212254720 | fields worker_node_id, available_bytes'
+        for: 1m
+        labels:
+          service: worker
+          severity: critical
+          team: platform
+          signal: logs
+        annotations:
+          summary: 'Worker {{ $labels.worker_node_id }} is close to blocking deploys on disk'
+          description: 'The Docker data root on {{ $labels.worker_node_id }} has stayed under 30 GiB free for 15 minutes (now {{ $value }} bytes). Routine deploys are refused below 26 GiB.'
+          runbook: 'Free space on the node now: confirm executor container GC is removing containers, then remove unused images; never remove volumes. Below 26 GiB, routine deploys fail with exit 44 worker_admission_blocked until space is reclaimed.'
+
   - name: pr-pipeline-errors
     type: vlogs
     interval: 1m
