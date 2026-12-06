@@ -134,7 +134,7 @@ func executorGCFixture(now time.Time, digit string) (container.Summary, containe
 
 func newExecutorGCTest(t *testing.T, client *fakeExecutorGCClient, store *fakeExecutorRetentionStore, batchSize int) *ExecutorContainerGC {
 	t.Helper()
-	g, err := NewExecutorContainerGC(client, store, ExecutorContainerGCConfig{Interval: time.Minute, Retention: 24 * time.Hour, BatchSize: batchSize, Timeout: time.Second}, zerolog.Nop())
+	g, err := NewExecutorContainerGC(client, store, ExecutorContainerGCConfig{Interval: time.Minute, Retention: 24 * time.Hour, BatchSize: batchSize, Timeout: time.Second, ListTimeout: time.Second}, zerolog.Nop())
 	require.NoError(t, err, "valid bounded executor retention configuration should construct")
 	return g
 }
@@ -452,13 +452,38 @@ func TestExecutorContainerGC_OverlappingPasses(t *testing.T) {
 	require.NoError(t, <-done, "the owning pass should complete normally")
 }
 
-func TestExecutorContainerGC_PassDeadline(t *testing.T) {
+func TestExecutorContainerGC_ListDeadline(t *testing.T) {
 	t.Parallel()
 	client := &fakeExecutorGCClient{listHook: func(ctx context.Context) { <-ctx.Done() }}
 	g := newExecutorGCTest(t, client, &fakeExecutorRetentionStore{}, 100)
-	g.cfg.Timeout = 10 * time.Millisecond
-	require.ErrorIs(t, g.Reap(context.Background(), time.Now()), context.DeadlineExceeded, "Docker inventory must respect the per-pass deadline")
-	require.Empty(t, client.removals, "timed-out inspection cannot authorize removal")
+	g.cfg.ListTimeout = 10 * time.Millisecond
+	require.ErrorIs(t, g.Reap(context.Background(), time.Now()), context.DeadlineExceeded, "Docker inventory listing must respect its own deadline")
+	require.Empty(t, client.removals, "a timed-out listing cannot authorize removal")
+}
+
+// A listing slower than the pass deadline must still leave the whole pass
+// budget for inspection and removal; otherwise a large stopped-container
+// backlog makes every pass fail and the backlog only grows.
+func TestExecutorContainerGC_SlowListingKeepsPassBudget(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	first, firstInspect, firstRow := executorGCFixture(now, "a")
+	client := &fakeExecutorGCClient{
+		listed:      []container.Summary{first},
+		inspections: map[string][]container.InspectResponse{first.ID: {firstInspect}},
+		listHook: func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(150 * time.Millisecond):
+			}
+		},
+	}
+	store := &fakeExecutorRetentionStore{rows: []models.SessionExecutorContainerRetention{firstRow}}
+	g := newExecutorGCTest(t, client, store, 100)
+	g.cfg.Timeout = 50 * time.Millisecond
+	g.cfg.ListTimeout = 5 * time.Second
+	require.NoError(t, g.Reap(context.Background(), now), "a listing slower than the pass deadline but within its own must not fail the pass")
+	require.Equal(t, []executorGCRemoval{{id: first.ID}}, client.removals, "verified candidates must still be removed after a slow listing")
 }
 
 func TestExecutorContainerGC_SlowInventoryStillRemovesVerifiedCandidates(t *testing.T) {

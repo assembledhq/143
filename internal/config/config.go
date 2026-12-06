@@ -99,6 +99,11 @@ type Config struct {
 	SessionExecutorRetention   time.Duration `env:"SESSION_EXECUTOR_RETENTION" envDefault:"24h"`
 	SessionExecutorGCBatchSize int           `env:"SESSION_EXECUTOR_GC_BATCH_SIZE" envDefault:"100"`
 	SessionExecutorGCTimeout   time.Duration `env:"SESSION_EXECUTOR_GC_TIMEOUT" envDefault:"30s"`
+	// SessionExecutorGCListTimeout bounds the Docker inventory listing that
+	// precedes each pass. It is separate from SessionExecutorGCTimeout because
+	// listing cost grows with the stopped-container backlog the collector exists
+	// to drain; sharing one deadline let a large backlog stop collection entirely.
+	SessionExecutorGCListTimeout time.Duration `env:"SESSION_EXECUTOR_GC_LIST_TIMEOUT" envDefault:"2m"`
 	// WorkerDrainTimeout is how long graceful shutdown waits for in-flight
 	// worker jobs to finish before cancelling the worker context. Coding
 	// turns routinely run 5–15 minutes (per-org cap is even higher), so a

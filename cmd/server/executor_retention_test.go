@@ -29,11 +29,12 @@ func TestConfigureExecutorContainerGC(t *testing.T) {
 		{name: "zero retention rejected", change: func(c *config.Config) { c.SessionExecutorRetention = 0 }, wantErr: true},
 		{name: "unbounded batch rejected", change: func(c *config.Config) { c.SessionExecutorGCBatchSize = 1001 }, wantErr: true},
 		{name: "zero deadline rejected", change: func(c *config.Config) { c.SessionExecutorGCTimeout = 0 }, wantErr: true},
+		{name: "zero listing deadline rejected", change: func(c *config.Config) { c.SessionExecutorGCListTimeout = 0 }, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := &config.Config{SessionExecutorGCInterval: 5 * time.Minute, SessionExecutorRetention: 24 * time.Hour, SessionExecutorGCBatchSize: 100, SessionExecutorGCTimeout: 30 * time.Second}
+			cfg := &config.Config{SessionExecutorGCInterval: 5 * time.Minute, SessionExecutorRetention: 24 * time.Hour, SessionExecutorGCBatchSize: 100, SessionExecutorGCTimeout: 30 * time.Second, SessionExecutorGCListTimeout: 2 * time.Minute}
 			if tt.change != nil {
 				tt.change(cfg)
 			}

@@ -159,7 +159,8 @@ preview resources, images, or unidentified volumes.
 | `SESSION_EXECUTOR_GC_INTERVAL` | `5m` | Interval between host-local collection passes; `0` disables collection |
 | `SESSION_EXECUTOR_RETENTION` | `24h` | Minimum age of both terminal database completion and Docker finish time |
 | `SESSION_EXECUTOR_GC_BATCH_SIZE` | `100` | Maximum candidates inspected per pass, from a rotating local inventory cursor |
-| `SESSION_EXECUTOR_GC_TIMEOUT` | `30s` | Deadline for a collection pass |
+| `SESSION_EXECUTOR_GC_TIMEOUT` | `30s` | Deadline for inspecting, verifying, and removing candidates in a pass |
+| `SESSION_EXECUTOR_GC_LIST_TIMEOUT` | `2m` | Separate deadline for listing the host's stopped executor containers, so a large backlog cannot stop collection |
 
 Preserve required incident evidence before its retention window expires, or
 disable this collector through the ordinary worker configuration process. A
