@@ -419,6 +419,8 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 		AppReviewerLogins: cfg.CodeReviewAppReviewerLogins,
 		AliasLogins:       cfg.CodeReviewAliasLogins,
 		TeamSlugs:         cfg.CodeReviewTeamSlugs,
+
+		PRSizeLimitOverridesEnabled: cfg.CodeReviewPRSizeLimitOverridesEnabled,
 	})
 	codeReviewSvc.SetReviewStatusCommentJobs(jobStore)
 	codeReviewSvc.SetGitHubTriggerStore(codeReviewStore)
@@ -1108,7 +1110,9 @@ func NewRouter(cfg *config.Config, pool *pgxpool.Pool, logger zerolog.Logger, se
 			codereviewsvc.WithGitHubSubmitterHTTPClient(githubtelemetry.NewControlledHTTPClient(15*time.Second, logger, githubRateLimitController, "code_review")),
 		)
 		inputCapture := codereviewsvc.NewAssessmentInputCaptureService(codeReviewStore, pullRequestStore, repoStore, orgStore, prService, visualEvidence, codeReviewSubmitter)
-		inputCapture.SetPRSizeLimitOverrideReader(codeReviewScheduleStore)
+		if cfg.CodeReviewPRSizeLimitOverridesEnabled {
+			inputCapture.SetPRSizeLimitOverrideReader(codeReviewScheduleStore)
+		}
 		inputCapture.SetExternalContextResolver(agent.CodeReviewExternalContextResolver{Credentials: credentialStore, Orgs: orgStore, GitHubTools: true, SessionTools: cfg.BaseURL != "" && cfg.SessionSecret != ""})
 		if checker, ok := automationActionTokens.(interface {
 			IsActiveTeamMember(context.Context, int64, string, string, string) (bool, error)

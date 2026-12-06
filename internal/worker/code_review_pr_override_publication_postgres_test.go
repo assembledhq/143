@@ -33,12 +33,16 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 		replace      bool
 		publish      bool
 		ordinary     bool
+		disabled     bool
+		commentOnly  bool
 	}{
 		{name: "effective grant sends", policyAllows: true, publish: true},
+		{name: "saved-grant comment publishes independently of earlier summary", policyAllows: true, publish: true, commentOnly: true},
 		{name: "restore blocks an already prepared result", policyAllows: true, restored: true},
 		{name: "current policy withdraws permission and queues a replacement", replace: true},
 		{name: "receipt survives restore", policyAllows: true, restored: true, receipt: true},
 		{name: "superseded ordinary review cannot send", restored: true, ordinary: true},
+		{name: "disabled rollout never sends a queued saved grant", policyAllows: true, disabled: true, replace: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -46,6 +50,7 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 			f := seedUncapturedPublicationReview(t, pool, tt.policyAllows, !tt.restored)
 			f.stores.CodeReviews = reviews
 			ctx := f.ctx()
+			f.job.ExistingGitHubReviewID = new(int64(39))
 			if tt.ordinary {
 				f.job.RequestContext = nil
 			}
@@ -61,8 +66,12 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 			}
 			publisher := &inlineRecoveryPublisher{}
 			lifecycle := &uncapturedPROverrideReplacement{}
-			services := &Services{CodeReviews: publisher, CodeReviewLifecycle: lifecycle}
-			submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, queued, nil, models.CodeReviewDecisionApproved, "computed under the PR override", nil)
+			services := &Services{CodeReviews: publisher, CodeReviewLifecycle: lifecycle, CodeReviewPRSizeLimitOverridesEnabled: !tt.disabled}
+			decision := models.CodeReviewDecisionApproved
+			if tt.commentOnly {
+				decision = models.CodeReviewDecisionCommentOnly
+			}
+			submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, queued, nil, decision, "computed under the PR override", nil)
 			if tt.publish || tt.receipt {
 				require.NoError(t, err, "allow a current grant or return an already-recorded receipt")
 			} else {
@@ -78,6 +87,7 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 			}
 			if tt.publish {
 				require.Len(t, publisher.requests, 1, "send the permitted outcome once")
+				require.Zero(t, publisher.requests[0].ExistingReviewID, "saved grant never edits the earlier known summary")
 			} else {
 				require.Empty(t, publisher.requests, "never resend a restored, forbidden, or confirmed outcome")
 			}
@@ -111,16 +121,28 @@ func TestUncapturedPublicationRestoreReconcilesLostResponsePostgres(t *testing.T
 	f := seedUncapturedPublicationReview(t, pool, true, true)
 	ctx := f.ctx()
 	reviews := f.stores.CodeReviews
+	priorSession := uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO sessions(id,org_id,repository_id,origin,status) VALUES($1,$2,$3,'code_review','completed')`, priorSession, f.job.OrgID, f.job.RepositoryID)
+	require.NoError(t, err, "seed the earlier published review session")
+	_, err = pool.Exec(ctx, `INSERT INTO code_review_session_metadata(org_id,session_id,repository_id,pull_request_id,policy_id,base_sha,head_sha,trigger_source,status,review_output_key,github_review_id,github_review_url,final_review_body,created_at,completed_at)
+ VALUES($1,$2,$3,$4,$5,'base','head','slash_command','completed','prior-output',39,'https://example.invalid/review/39','earlier review body',now()-interval '1 day',now()-interval '1 day')`,
+		f.job.OrgID, priorSession, f.job.RepositoryID, f.job.PullRequestID, f.job.PolicyID)
+	require.NoError(t, err, "record the earlier GitHub summary as an ordinary legacy edit target")
+	f.job.ExistingGitHubReviewID = new(int64(39))
+	f.job.PreviousReviewBody = new("earlier review body")
 	metadata, err := reviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 	require.NoError(t, err, "load the active uncaptured review")
 	publisher := &uncapturedPublicationTestPublisher{}
-	services := &Services{CodeReviews: publisher}
+	services := &Services{CodeReviews: publisher, CodeReviewPRSizeLimitOverridesEnabled: true}
 	responseLost := errors.New("provider accepted the review and the response was lost")
 	publisher.submit = func(sendCtx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
 		saved, err := loadUncapturedPublicationIntent(sendCtx, reviews, f.job)
 		require.NoError(t, err, "publication intent must be committed before invoking the provider")
 		require.NotNil(t, saved, "persist a publication intent before sending")
 		require.Equal(t, request, saved.Request, "persist the exact output, decision and marker")
+		require.Zero(t, request.ExistingReviewID, "the saved grant cannot edit the prior review before posting its approval")
+		require.True(t, request.IncludePreviousReviewHistory, "standalone approval retains prior history")
+		require.Equal(t, codereviewsvc.SubmitReviewDecisionApproved, request.Decision, "the formal approval and its body use the same request")
 		return codereviewsvc.SubmitReviewResult{}, responseLost
 	}
 	completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, SizeLimitOverrideApplied: true}
@@ -133,6 +155,11 @@ func TestUncapturedPublicationRestoreReconcilesLostResponsePostgres(t *testing.T
 		return db.RevokeScheduledCodeReviews(ctx, tx, f.job.OrgID, f.job.PullRequestID, "", nil, state)
 	})
 	require.NoError(t, err, "restore the size guard and supersede the uncaptured review")
+	services.CodeReviewPRSizeLimitOverridesEnabled = false
+	legacyTarget, err := reviews.GetLatestSubmittedByPullRequest(ctx, f.job.OrgID, f.job.PullRequestID)
+	require.NoError(t, err, "read the target an older worker would use while receipt recovery is pending")
+	require.Equal(t, new(int64(39)), legacyTarget.GitHubReviewID, "legacy status still references only the unrelated earlier provider review")
+	require.Equal(t, new("earlier review body"), legacyTarget.FinalReviewBody, "independent publication never rewrites the old summary")
 	payload, err := json.Marshal(f.job)
 	require.NoError(t, err, "encode the original controller payload")
 	root := newRunCodeReviewHandler(f.stores, services, zerolog.Nop())
@@ -184,6 +211,19 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 			f.job.ExistingGitHubReviewID = new(int64(39))
 			metadata, err := f.stores.CodeReviews.GetBySessionID(ctx, f.job.OrgID, f.job.SessionID)
 			require.NoError(t, err, "load the uncaptured review")
+			if tt.legacyReceipt {
+				legacyRequest := uncapturedPublicationIntent{Request: codereviewsvc.SubmitReviewRequest{ExistingReviewID: 39, OutputKey: f.job.OutputKey, HeadSHA: f.job.HeadSHA}}
+				encoded, err := json.Marshal(legacyRequest)
+				require.NoError(t, err, "encode an already pending intent from an earlier binary")
+				require.NoError(t, f.stores.CodeReviews.RecordUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID, encoded), "retain the old provider edit")
+				require.ErrorIs(t, guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39), errUncapturedPublicationPending, "conservatively protect older uncertain edits")
+				_, err = f.stores.CodeReviews.RecordGitHubReview(ctx, f.job.OrgID, f.job.SessionID, 39, "https://example.invalid/review/39", "original approved body")
+				require.NoError(t, err, "simulate a worker that stores the receipt without removing the intent")
+				require.NoError(t, guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39), "the durable receipt releases the guard despite the legacy intent row")
+				_, err = f.stores.CodeReviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "the guard does not mutate the pending intent row")
+				return
+			}
 			submitErr := errors.New("response lost")
 			if tt.rejected {
 				submitErr = codereviewsvc.ErrReviewPublicationRejected
@@ -194,7 +234,7 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 			publisher := &uncapturedPublicationTestPublisher{submit: func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
 				return codereviewsvc.SubmitReviewResult{}, submitErr
 			}}
-			services := &Services{CodeReviews: publisher}
+			services := &Services{CodeReviews: publisher, CodeReviewPRSizeLimitOverridesEnabled: true}
 			completion := db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionApproved, Acceptable: true, SizeLimitOverrideApplied: true}
 			_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "original approved body", nil, completion)
 			require.ErrorIs(t, err, submitErr, "preserve the provider error")
@@ -214,16 +254,8 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 				}
 				return
 			}
-			require.ErrorIs(t, err, errUncapturedPublicationPending, "prevent a different review from erasing the unresolved provider marker")
-			if tt.legacyReceipt {
-				_, err := f.stores.CodeReviews.RecordGitHubReview(ctx, f.job.OrgID, f.job.SessionID, 39, "https://example.invalid/review/39", "original approved body")
-				require.NoError(t, err, "simulate a worker that stores the receipt without removing the intent")
-				require.NoError(t, guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39), "the durable receipt releases the guard despite the legacy intent row")
-				_, err = f.stores.CodeReviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
-				require.NoError(t, err, "the guard does not mutate the pending intent row")
-				return
-			}
-			publisher.receipt = codereviewsvc.SubmitReviewResult{ID: 39, URL: "https://example.invalid/review/39", FormalApprovalID: new(int64(40))}
+			require.NoError(t, err, "the unrelated earlier provider summary remains available")
+			publisher.receipt = codereviewsvc.SubmitReviewResult{ID: 77, URL: "https://example.invalid/review/77", SubmittedCommitSHA: f.job.HeadSHA, ReviewState: "APPROVED", FormalApprovalID: new(int64(77))}
 			completion.Decision, completion.Acceptable, completion.SizeLimitOverrideApplied = models.CodeReviewDecisionBlocked, false, false
 			submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "recomputed blocked body", nil, completion)
 			require.NoError(t, err, "complete from the original accepted provider outcome")
@@ -266,7 +298,7 @@ func TestUncapturedPublicationSerializesPolicyRevocationPostgres(t *testing.T) {
 	}}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: publisher}, f.job, metadata, nil, models.CodeReviewDecisionApproved, "policy allows this review", nil)
+		_, _, err := submitFullReviewWithAssessment(ctx, f.stores, &Services{CodeReviews: publisher, CodeReviewPRSizeLimitOverridesEnabled: true}, f.job, metadata, nil, models.CodeReviewDecisionApproved, "policy allows this review", nil)
 		done <- err
 	}()
 	select {
@@ -292,6 +324,45 @@ func TestUncapturedPublicationSerializesPolicyRevocationPostgres(t *testing.T) {
 	current, err := f.stores.CodeReviews.ResolvePolicy(ctx, f.job.OrgID)
 	require.NoError(t, err, "load the new policy")
 	require.False(t, current.Config.RiskPolicy.AllowSizeLimitOverride, "the organization revoked permission")
+}
+
+func TestRecoveredActiveUncapturedPublicationFinishesBookkeepingPostgres(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("set TEST_DATABASE_URL to verify completion bookkeeping")
+	}
+	pool := fullRecoveryPostgresPool(t, context.Background())
+	f := seedUncapturedPublicationReview(t, pool, true, true)
+	f.job.RequestedReviewerLogin = "review-bot"
+	ctx := f.ctx()
+	findingID := uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO code_review_findings(id,org_id,session_id,dedupe_key,severity,confidence,path,start_line,end_line,summary,body,selected_for_inline)
+ VALUES($1,$2,$3,'finding-key','high','high','file.go',1,1,'Example blocker','Check the boundary',true)`, findingID, f.job.OrgID, f.job.SessionID)
+	require.NoError(t, err, "seed original selected inline finding")
+	intent := uncapturedPublicationIntent{
+		Request: codereviewsvc.SubmitReviewRequest{
+			HeadSHA: f.job.HeadSHA, OutputKey: f.job.OutputKey, Decision: codereviewsvc.SubmitReviewDecisionNeedsHumanReview, Body: "accepted review",
+			Comments: []codereviewsvc.SubmitReviewComment{{DedupeKey: "finding-key", Body: "Check the boundary", Path: "file.go", Line: 1}},
+		},
+		Completion: &db.CompleteCodeReviewParams{SessionID: f.job.SessionID, Decision: models.CodeReviewDecisionNeedsHumanReview},
+	}
+	raw, err := json.Marshal(intent)
+	require.NoError(t, err, "encode original provider attempt")
+	require.NoError(t, f.stores.CodeReviews.RecordUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID, raw), "stage receipt recovery before rerunning worker")
+	publisher := &uncapturedPublicationTestPublisher{receipt: codereviewsvc.SubmitReviewResult{
+		ID: 77, URL: "https://example.invalid/review/77", SubmittedCommitSHA: f.job.HeadSHA, ReviewState: "COMMENTED", Body: "accepted review",
+		Comments: []codereviewsvc.SubmitReviewPostedComment{{ID: 155, DedupeKey: "finding-key", Path: "file.go", Line: 1}},
+	}}
+	payload, err := json.Marshal(f.job)
+	require.NoError(t, err, "encode old controller lease payload")
+	services := &Services{CodeReviews: publisher}
+	require.NoError(t, newRunCodeReviewHandler(f.stores, services, zerolog.Nop())(ctx, "", payload), "recover the completed review even with saved grants disabled")
+	require.Empty(t, publisher.requests, "run no second provider submission")
+	require.Equal(t, []codereviewsvc.RequestedReviewersRequest{{InstallationID: 1, Repository: "test/saved-review", PullNumber: 9, Reviewers: []string{"review-bot"}}}, publisher.removals, "run ordinary requested-reviewer cleanup once")
+	findings, err := f.stores.CodeReviews.ListFindings(ctx, f.job.OrgID, f.job.SessionID, true)
+	require.NoError(t, err, "read original selected findings")
+	require.Len(t, findings, 1, "preserve the original finding")
+	require.Equal(t, new(int64(155)), findings[0].GitHubCommentID, "atomically save the recovered inline comment ID")
 }
 
 func TestExpiredSummaryIntentRoutesLaterPublicationToSeparateReviewPostgres(t *testing.T) {
@@ -371,9 +442,10 @@ func TestExpiredSummaryIntentRoutesLaterPublicationToSeparateReviewPostgres(t *t
 
 type uncapturedPublicationTestPublisher struct {
 	inlineRecoveryPublisher
-	submit  func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error)
-	lookups []codereviewsvc.SubmitReviewRequest
-	receipt codereviewsvc.SubmitReviewResult
+	submit   func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error)
+	lookups  []codereviewsvc.SubmitReviewRequest
+	receipt  codereviewsvc.SubmitReviewResult
+	removals []codereviewsvc.RequestedReviewersRequest
 }
 
 func (p *uncapturedPublicationTestPublisher) SubmitReview(ctx context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
@@ -384,6 +456,11 @@ func (p *uncapturedPublicationTestPublisher) SubmitReview(ctx context.Context, r
 func (p *uncapturedPublicationTestPublisher) ReconcileAssessmentPublication(_ context.Context, request codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, bool, error) {
 	p.lookups = append(p.lookups, request)
 	return p.receipt, p.receipt.ID != 0, nil
+}
+
+func (p *uncapturedPublicationTestPublisher) RemoveRequestedReviewers(_ context.Context, request codereviewsvc.RequestedReviewersRequest) error {
+	p.removals = append(p.removals, request)
+	return nil
 }
 
 type uncapturedPROverrideReplacement struct {

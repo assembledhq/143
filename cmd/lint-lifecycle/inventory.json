@@ -13209,10 +13209,10 @@
     },
     {
       "id": "internal/db/code_review_schedule_assessment.go:RevokeUnsentScheduledEvidence",
-      "source_sha256": "40d69c211f9a6fb05a8f36be6e41cba792a0eded9ffcca9cec563c6c7df2bbf4",
-      "operation": "revoke and settle unsent evidence assessment after PR size setting changes",
+      "source_sha256": "e87250e263ace070f44c180ac21231e44b7834e7b5607ffbce51588fc62ebf9e",
+      "operation": "revoke unsent evidence after PR size setting changes and carry joined requests to an existing replacement",
       "owner": "RevokeUnsentScheduledEvidence in internal/db/code_review_schedule_assessment.go",
-      "predicate": "Tenant/PR/active assessment identity and evidence_only scope; only reserved/running not_started or publishing reserved, with no publication receipt or GitHub review ID.",
+      "predicate": "Tenant/PR/active assessment identity and evidence_only scope; only reserved/running not_started or publishing reserved, with no publication receipt or GitHub review ID. Joined deliveries detach to the current generation only when replacement input is already pending.",
       "lock": "Caller-supplied pgx.Tx under PR publication lock followed by PR scheduling lock; conditional UPDATE and settleAssessmentLockedPR share that transaction.",
       "stale_result": "No matching unsent assessment is a no-op; uncertain/confirmed receipts remain available for reconciliation. SQL and settlement errors roll back the caller transaction.",
       "classification": "unfenced-needs-conversion",

@@ -148,7 +148,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			expectErr:                 true,
 		},
 		{
-			name:                      "replaces a stale recommendation with the failure before removing progress",
+			name:                      "preserves the accepted review body when local completion failed",
 			initialStatus:             models.CodeReviewSessionStatusRunning,
 			lockedStatus:              models.CodeReviewSessionStatusFailed,
 			lockedFinalBody:           statusCommentStringPtr("Stale visible recommendation."),
@@ -157,6 +157,15 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			expectedExistingCommentID: statusCommentInt64Ptr(7331),
 			expectedBody:              "143 Code Reviewer could not complete this review.",
 			expectedCalls:             []string{"finalize"},
+		},
+		{
+			name:            "preserves the accepted review body despite cancellation",
+			initialStatus:   models.CodeReviewSessionStatusRunning,
+			lockedStatus:    models.CodeReviewSessionStatusCancelled,
+			lockedFinalBody: statusCommentStringPtr("Accepted original review."),
+			lockedReviewID:  statusCommentInt64Ptr(143),
+			expectedBody:    "cancelled",
+			expectedCalls:   []string{"finalize"},
 		},
 		{
 			name:            "keeps the result visible when no formal review was published",
@@ -333,7 +342,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 					InstallationID: 99, Repository: "acme/repo", PullNumber: 42,
 					ReviewID: *tt.lockedReviewID, OutputKey: "output-key", Body: publishedBody,
 					RemoveProgressComment: true,
-					PreserveReviewBody:    tt.lockedStatus == models.CodeReviewSessionStatusStale || tt.protectedReviewSummary,
+					PreserveReviewBody:    tt.lockedStatus != models.CodeReviewSessionStatusCompleted || tt.protectedReviewSummary,
 				}, submitter.finalRequest, "terminal result should finalize the existing formal review")
 				require.Equal(t, codereviewsvc.UpsertReviewStatusCommentRequest{}, submitter.request, "published terminal result must not create or refresh a duplicate issue comment")
 			} else {

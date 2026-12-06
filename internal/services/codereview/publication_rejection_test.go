@@ -2,13 +2,16 @@ package codereview
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	ghservice "github.com/assembledhq/143/internal/services/github"
+	"github.com/assembledhq/143/internal/services/github/ratelimit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +83,84 @@ func TestSubmitReviewPublicationRejection(t *testing.T) {
 				require.ErrorAs(t, err, &apiErr, "the original GitHub error must remain available to retry classification")
 				require.Equal(t, tt.status, apiErr.StatusCode, "preserve the provider rejection status")
 			}
+		})
+	}
+}
+
+func TestSubmitReviewLocalMutationDeferral(t *testing.T) {
+	t.Parallel()
+
+	const (
+		reviewPost = "POST /repos/acme/repo/pulls/2/reviews"
+		inlinePost = "POST /repos/acme/repo/pulls/2/comments"
+		inlineEdit = "PATCH /repos/acme/repo/pulls/comments/21"
+		summaryPut = "PUT /repos/acme/repo/pulls/2/reviews/10"
+	)
+	tests := []struct {
+		name         string
+		existing     bool
+		inline       bool
+		stagedInline bool
+		outbound429  bool
+		attempts     []string
+		outbound     []string
+		notStarted   bool
+	}{
+		{name: "new formal review deferred after marker preflight", attempts: []string{reviewPost}, notStarted: true},
+		{name: "first inline create deferred", existing: true, inline: true, attempts: []string{inlinePost}, notStarted: true},
+		{name: "first inline edit deferred", inline: true, stagedInline: true, attempts: []string{inlineEdit}, notStarted: true},
+		{name: "new review deferred after inline edit", inline: true, stagedInline: true, attempts: []string{inlineEdit, reviewPost}, outbound: []string{inlineEdit}},
+		{name: "first summary update deferred", existing: true, attempts: []string{summaryPut}, notStarted: true},
+		{name: "summary deferred after inline create", existing: true, inline: true, attempts: []string{inlinePost, summaryPut}, outbound: []string{inlinePost}},
+		{name: "formal approval deferred after summary update", existing: true, attempts: []string{summaryPut, reviewPost}, outbound: []string{summaryPut}},
+		{name: "controller metadata on an outbound throttle remains uncertain", outbound429: true, attempts: []string{reviewPost}, outbound: []string{reviewPost}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			request := SubmitReviewRequest{InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head", OutputKey: "output", Decision: SubmitReviewDecisionApproved, Body: "summary", RequirePublicationReceipt: true}
+			if tt.existing {
+				request.ExistingReviewID = 10
+			}
+			if tt.inline {
+				request.Comments = []SubmitReviewComment{{Path: "file.go", Line: 1, Body: "updated finding", DedupeKey: "finding"}}
+			}
+			retryAt := time.Date(2026, time.December, 5, 13, 0, 0, 0, time.UTC)
+			deferral := &ratelimit.Deferral{InstallationID: 1, RetryAt: retryAt}
+			var attempts, outbound []string
+			client := &http.Client{Transport: assessmentPublicationTransport(func(r *http.Request) (*http.Response, error) {
+				body := "[]"
+				if r.Method == http.MethodGet && tt.stagedInline && strings.HasSuffix(r.URL.Path, "/comments") {
+					existing := []githubReviewCommentItem{{ID: 21, Path: "file.go", Line: 1, Body: withCodeReviewFindingMarker("prior finding", codeReviewFindingMarkerKey(request.OutputKey, "finding"))}}
+					raw, err := json.Marshal(existing)
+					require.NoError(t, err, "encode the already-staged inline finding")
+					body = string(raw)
+				}
+				if r.Method != http.MethodGet {
+					route := r.Method + " " + r.URL.Path
+					attempts = append(attempts, route)
+					if len(attempts) == len(tt.attempts) && !tt.outbound429 {
+						return nil, deferral
+					}
+					outbound = append(outbound, route)
+					if tt.outbound429 {
+						return nil, &ratelimit.ControlledError{
+							Err: &ghservice.GitHubAPIError{StatusCode: http.StatusTooManyRequests}, Deferral: *deferral,
+						}
+					}
+					body = `{"id":10,"html_url":"https://github.test/review/10"}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			submitter := NewGitHubSubmitter(&tokenStub{token: "test"}, WithGitHubSubmitterHTTPClient(client))
+			_, err := submitter.SubmitReview(context.Background(), request)
+			require.Error(t, err, "deferral must propagate for retry")
+			require.Equal(t, tt.notStarted, errors.Is(err, ErrReviewPublicationNotStarted), "only local deferral before every outbound mutation can release the intent")
+			require.Equal(t, tt.attempts, attempts, "submission must stop at the deferred call")
+			require.Equal(t, tt.outbound, outbound, "a local deferral should never be counted as a provider write")
+			retry, ok := ratelimit.AsDeferral(err)
+			require.True(t, ok, "retry must retain controller rate-limit metadata")
+			require.Equal(t, retryAt, retry.RetryAt, "retry must preserve the shared cooldown deadline")
 		})
 	}
 }

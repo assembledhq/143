@@ -316,6 +316,9 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 				}
 			}
 			fresh, freshnessErr := captureFreshFullAssessment(lockCtx, services, job, current)
+			if freshnessErr == nil && job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride && !services.CodeReviewPRSizeLimitOverridesEnabled {
+				freshnessErr = errFullAssessmentInputsChanged
+			}
 			if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
 				freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
 			}

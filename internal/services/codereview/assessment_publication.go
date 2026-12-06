@@ -49,5 +49,16 @@ func (s *GitHubSubmitter) ReconcileAssessmentPublication(ctx context.Context, re
 			result.FormalApprovalURL = &approval.URL
 		}
 	}
+	if len(result.Comments) != 0 && len(req.Comments) != 0 {
+		keysByMarker := make(map[string]string, len(req.Comments))
+		for _, comment := range req.Comments {
+			for _, outputKey := range []string{req.OutputKey, req.PreviousOutputKey, ""} {
+				if markerKey := codeReviewFindingMarkerKey(outputKey, comment.DedupeKey); markerKey != "" {
+					keysByMarker[codeReviewMarkerDigest(markerKey)] = comment.DedupeKey
+				}
+			}
+		}
+		annotatePostedCommentsWithDedupeKeys(result.Comments, keysByMarker)
+	}
 	return result, true, nil
 }

@@ -571,6 +571,9 @@ func publishCodeReviewRecheck(ctx context.Context, stores *Stores, services *Ser
 				return captureErr
 			}
 			allowWrite = captureErr == nil && fresh.Manifest.InputDigest == a.InputDigest
+			if manifest.Request.PRSizeLimitOverride && !services.CodeReviewPRSizeLimitOverridesEnabled {
+				allowWrite = false
+			}
 			inputsChanged = captureErr == nil && !allowWrite || errors.Is(captureErr, codereviewsvc.ErrAssessmentReuseUnavailable)
 			if inputsChanged && current.PublicationState == models.CodeReviewPublicationReserved {
 				return errCodeReviewUnsentInputsChanged

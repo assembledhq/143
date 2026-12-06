@@ -30,6 +30,16 @@ func RevokeUnsentScheduledEvidence(ctx context.Context, tx pgx.Tx, orgID uuid.UU
 	if err != nil {
 		return err
 	}
+	if state.PendingInput != nil {
+		// The setting change already queued a replacement. Preserve deliveries
+		// that joined this unsent assessment for that replacement to fulfill.
+		if _, err := tx.Exec(ctx, `UPDATE code_review_requests
+ SET status='pending',session_id=NULL,assessment_id=NULL,target_generation=$4
+ WHERE org_id=$1 AND pull_request_id=$2 AND assessment_id=$3 AND status='joined'`,
+			orgID, state.PullRequestID, assessmentID, state.Generation); err != nil {
+			return err
+		}
+	}
 	return settleAssessmentLockedPR(ctx, tx, orgID, assessmentID, state.RepositoryID, state.PullRequestID, state)
 }
 

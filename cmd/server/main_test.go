@@ -911,3 +911,13 @@ type mainAdmissionSnapshotStub struct{}
 func (*mainAdmissionSnapshotStub) PrepareCodeReviewPullRequestSnapshot(context.Context, uuid.UUID, uuid.UUID) (ghservice.CodeReviewPullRequestSnapshotReader, error) {
 	return nil, nil
 }
+
+func TestBuildServicesWiresSavedPROverrideActivation(t *testing.T) {
+	t.Parallel()
+
+	source, err := os.ReadFile("main.go")
+	require.NoError(t, err, "worker graph source should be readable")
+	require.Contains(t, string(source), "PRSizeLimitOverridesEnabled: cfg.CodeReviewPRSizeLimitOverridesEnabled", "worker scheduling should use fleet activation configuration")
+	require.Contains(t, string(source), "CodeReviewPRSizeLimitOverridesEnabled: cfg.CodeReviewPRSizeLimitOverridesEnabled", "worker publication should use fleet activation configuration")
+	require.Contains(t, string(source), "if cfg.CodeReviewPRSizeLimitOverridesEnabled {\n\t\tcodeReviewInputCapture.SetPRSizeLimitOverrideReader", "worker assessment capture should use the saved grant reader only after activation")
+}

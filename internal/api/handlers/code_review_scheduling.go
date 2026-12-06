@@ -227,6 +227,8 @@ func writeScheduleError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, 409, "CODE_REVIEW_PR_INELIGIBLE", "Review requires an open pull request and an enabled policy.")
 	case errors.Is(err, db.ErrCodeReviewPublicationLockBusy):
 		writeError(w, r, 409, "CODE_REVIEW_PUBLICATION_BUSY", "A review is publishing. Try again shortly.")
+	case errors.Is(err, codereviewsvc.ErrPRSizeLimitOverrideUnavailable):
+		writeError(w, r, 409, "CODE_REVIEW_OVERRIDE_UNAVAILABLE", "Pull request size limit overrides are unavailable during rollout.")
 	case errors.Is(err, codereviewsvc.ErrSizeLimitOverrideDisabled):
 		writeError(w, r, 409, "CODE_REVIEW_OVERRIDE_DISABLED", "The current review policy does not allow size limit overrides.")
 	case errors.Is(err, codereviewsvc.ErrStaleSizeLimitOverride):

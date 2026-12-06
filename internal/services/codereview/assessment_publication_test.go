@@ -55,16 +55,25 @@ func TestReconcileAssessmentPublication(t *testing.T) {
 					raw, err := json.Marshal(reviews)
 					require.NoError(t, err, "fixture reviews must encode")
 					body = string(raw)
+				} else if strings.HasSuffix(r.URL.Path, "/reviews/10/comments") {
+					comments, err := json.Marshal([]githubReviewCommentItem{{ID: 155, Path: "file.go", Line: 1, Body: withCodeReviewFindingMarker("Check the boundary", "finding-key")}})
+					require.NoError(t, err, "encode a previously sent inline finding marker")
+					body = string(comments)
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
 			s := NewGitHubSubmitter(&tokenStub{token: "test"}, WithGitHubSubmitterHTTPClient(client))
-			result, found, err := s.ReconcileAssessmentPublication(context.Background(), SubmitReviewRequest{InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head", OutputKey: key, ExistingReviewID: 10, Decision: tt.decision, Body: rawBody})
+			result, found, err := s.ReconcileAssessmentPublication(context.Background(), SubmitReviewRequest{
+				InstallationID: 1, Repository: "acme/repo", PullNumber: 2, HeadSHA: "head", OutputKey: key, ExistingReviewID: 10, Decision: tt.decision, Body: rawBody,
+				Comments: []SubmitReviewComment{{DedupeKey: "finding-key"}},
+			})
 			require.NoError(t, err, "reconciliation should read both publication identities")
 			require.Equal(t, tt.expected, found, "approval must require the exact commit and confirmed formal marker")
 			if found {
 				require.Equal(t, int64(10), result.ID, "persistent summary ID should remain distinct from formal approval")
 				require.Equal(t, publishedBody, result.Body, "settlement must reuse the verified GitHub body with the previously rendered history")
+				require.Len(t, result.Comments, 1, "return the accepted inline comment with the review")
+				require.Equal(t, "finding-key", result.Comments[0].DedupeKey, "recover the exact intended finding from its provider marker")
 				if tt.decision == SubmitReviewDecisionApproved {
 					require.Equal(t, int64(11), *result.FormalApprovalID, "receipt must preserve separate formal approval ID")
 				}

@@ -74,12 +74,22 @@ func (a *uncapturedPublicationAttempt) prepare(ctx context.Context, intentStore 
 		return result, false, errCodeReviewPublicationSuperseded
 	}
 	if job.RequestContext != nil && job.RequestContext.PRSizeLimitOverride {
+		if !services.CodeReviewPRSizeLimitOverridesEnabled {
+			return result, false, errUncapturedPROverridePublicationChanged
+		}
 		if err := validateUncapturedPROverride(ctx, lockDB, reviews, job); err != nil {
 			return result, false, err
 		}
 	}
-	if err := routeReviewSummaryPublication(ctx, reviews, intentStore, job.OrgID, job.PullRequestID, job.SessionID, current.CreatedAt, true, true, request); err != nil {
-		return result, false, err
+	if a != nil {
+		// Keep the publication independent of the prior summary, whose ID
+		// legacy workers may still select while this receipt is unresolved.
+		// This also publishes approval prose and formal approval together.
+		separateCodeReviewPublication(request)
+	} else {
+		if err := routeReviewSummaryPublication(ctx, reviews, intentStore, job.OrgID, job.PullRequestID, job.SessionID, current.CreatedAt, true, true, request); err != nil {
+			return result, false, err
+		}
 	}
 	if a == nil {
 		return result, false, nil
@@ -195,7 +205,17 @@ func recoverUncapturedPublication(ctx context.Context, stores *Stores, services 
 			return retryUncapturedPublication()
 		}
 		attempt.intent = *intent
-		return attempt.recordReceipt(lockCtx, reviews, job, receipt)
+		if err := attempt.recordReceipt(lockCtx, reviews, job, receipt); err != nil {
+			return err
+		}
+		if len(receipt.Comments) != 0 {
+			findings, err := reviews.ListFindings(lockCtx, job.OrgID, job.SessionID, true)
+			if err != nil {
+				return fmt.Errorf("load inline findings for recovered review: %w", err)
+			}
+			markPostedCodeReviewFindings(lockCtx, reviews, job.OrgID, findings, nil, receipt.Comments)
+		}
+		return nil
 	})
 	if err == nil && attempt.completed != nil {
 		stores.CodeReviews.PublishUncapturedCompletion(ctx, attempt.completed)
@@ -244,10 +264,16 @@ func routeReviewSummaryPublication(ctx context.Context, reviews, durable *db.Cod
 			return fmt.Errorf("record separate review publication target: %w", err)
 		}
 	}
-	request.ExistingReviewID = 0
-	request.ExistingReviewURL = ""
-	request.IncludePreviousReviewHistory = true
+	separateCodeReviewPublication(request)
 	return nil
+}
+
+func separateCodeReviewPublication(request *codereviewsvc.SubmitReviewRequest) {
+	if request.ExistingReviewID > 0 {
+		request.ExistingReviewID = 0
+		request.ExistingReviewURL = ""
+		request.IncludePreviousReviewHistory = true
+	}
 }
 
 func (a *uncapturedPublicationAttempt) recordReceipt(ctx context.Context, reviews *db.CodeReviewStore, job runCodeReviewPayload, result codereviewsvc.SubmitReviewResult) error {

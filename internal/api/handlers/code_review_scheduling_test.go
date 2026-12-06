@@ -106,6 +106,7 @@ func TestCodeReviewSchedulingRequestHandler(t *testing.T) {
 		{name: "requests a durable PR override", mode: "review_now", overridePRSizeLimits: true, hasSource: true, status: 202},
 		{name: "requires a source for the durable override", mode: "review_now", overridePRSizeLimits: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "rejects simultaneous one-time and durable overrides", mode: "review_now", overrideSizeLimits: true, overridePRSizeLimits: true, hasSource: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
+		{name: "rejects durable override before fleet activation", mode: "review_now", overridePRSizeLimits: true, hasSource: true, err: codereviewsvc.ErrPRSizeLimitOverrideUnavailable, status: 409, code: "CODE_REVIEW_OVERRIDE_UNAVAILABLE"},
 		{name: "rejects durable override with policy disabled", mode: "review_now", overridePRSizeLimits: true, hasSource: true, err: codereviewsvc.ErrSizeLimitOverrideDisabled, status: 409, code: "CODE_REVIEW_OVERRIDE_DISABLED"},
 		{name: "rejects override without its source", mode: "review_now", overrideSizeLimits: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},
 		{name: "rejects override with a zero source", mode: "review_now", overrideSizeLimits: true, hasSource: true, zeroSource: true, status: 400, code: "CODE_REVIEW_REQUEST_INVALID"},

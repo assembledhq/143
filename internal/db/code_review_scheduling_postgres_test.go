@@ -433,10 +433,12 @@ func TestRevokeUnsentScheduledEvidencePostgres(t *testing.T) {
 		publication string
 		wantStatus  string
 		wantRequest string
+		pending     bool
 	}{
 		{name: "running analysis", status: "running", publication: "not_started", wantStatus: "superseded", wantRequest: "failed"},
 		{name: "reserved publication", status: "publishing", publication: "reserved", wantStatus: "superseded", wantRequest: "failed"},
 		{name: "uncertain publication", status: "publishing", publication: "uncertain", wantStatus: "publishing", wantRequest: "joined"},
+		{name: "override replacement carries joined recheck", status: "running", publication: "not_started", wantStatus: "superseded", wantRequest: "pending", pending: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -467,6 +469,11 @@ func TestRevokeUnsentScheduledEvidencePostgres(t *testing.T) {
 			})
 			require.NoError(t, err, "attach the active assessment and its joined request")
 			err = schedules.WithLockedPRPublication(ctx, orgID, repoID, prID, func(tx pgx.Tx, state *models.CodeReviewPRState) error {
+				if tt.pending {
+					state.Generation = 2
+					state.State = models.CodeReviewScheduleWaiting
+					state.PendingInput = json.RawMessage(`{"replacement":true}`)
+				}
 				for _, prefix := range []string{"code_review_pr:", "code_review_status_comment:"} {
 					var acquired bool
 					err := pool.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, prefix+orgID.String()+":"+prID.String()).Scan(&acquired)
@@ -481,11 +488,23 @@ func TestRevokeUnsentScheduledEvidencePostgres(t *testing.T) {
 			require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, foreignOrg, foreignID).Scan(&foreignStatus), "read the foreign assessment")
 			require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM code_review_requests WHERE org_id=$1 AND id=$2`, orgID, requestID).Scan(&requestStatus), "read the joined request")
 			require.Equal(t, []string{tt.wantStatus, tt.status, tt.wantRequest}, []string{status, foreignStatus, requestStatus}, "resolution must preserve foreign and uncertain publication state")
+			if tt.pending {
+				var joinedSession, joinedAssessment *uuid.UUID
+				var generation int64
+				require.NoError(t, pool.QueryRow(ctx, `SELECT session_id,assessment_id,target_generation FROM code_review_requests WHERE org_id=$1 AND id=$2`, orgID, requestID).Scan(&joinedSession, &joinedAssessment, &generation), "load the delivery's replacement binding")
+				require.Nil(t, joinedSession, "replacement delivery must detach from the retired session")
+				require.Nil(t, joinedAssessment, "replacement delivery must detach from the retired assessment")
+				require.Equal(t, int64(2), generation, "replacement delivery follows the newly queued generation")
+			}
 			state, err := schedules.Get(ctx, orgID, prID)
 			require.NoError(t, err, "read the settled scheduling state")
 			if tt.wantStatus == "superseded" {
 				require.Nil(t, state.ActiveAssessmentID, "superseded evidence releases its scheduler ownership")
-				require.Equal(t, models.CodeReviewScheduleIdle, state.State, "a superseded assessment with no pending review leaves the schedule idle")
+				if tt.pending {
+					require.Equal(t, models.CodeReviewScheduleWaiting, state.State, "replacement intent keeps the scheduler waiting for dispatch")
+				} else {
+					require.Equal(t, models.CodeReviewScheduleIdle, state.State, "a superseded assessment with no pending review leaves the schedule idle")
+				}
 			} else {
 				require.Equal(t, &assessmentID, state.ActiveAssessmentID, "uncertain publication must retain ownership for recovery")
 			}

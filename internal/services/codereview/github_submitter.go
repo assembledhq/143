@@ -358,6 +358,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 		"event":     githubReviewEvent(req.Decision),
 	}
 	knownPostedComments := make([]SubmitReviewPostedComment, 0)
+	priorMutation := false
 	dedupeKeysByMarker := make(map[string]string, len(req.Comments))
 	if len(req.Comments) > 0 {
 		existingByMarker := make(map[string]githubReviewCommentItem)
@@ -384,8 +385,9 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 				if existing, ok := existingByMarker[markerDigest]; ok {
 					if strings.TrimSpace(existing.Body) != strings.TrimSpace(body) {
 						if err := s.updateReviewComment(ctx, token, owner, repo, existing.ID, body); err != nil {
-							return SubmitReviewResult{}, err
+							return SubmitReviewResult{}, reviewPublicationMutationDeferral(err, priorMutation)
 						}
+						priorMutation = true
 						existing.Body = body
 					}
 					knownPostedComments = append(knownPostedComments, SubmitReviewPostedComment{
@@ -424,7 +426,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("submit GitHub review: %w", ghservice.NewGitHubRequestError(ctx, err))
+		return SubmitReviewResult{}, reviewPublicationMutationDeferral(fmt.Errorf("submit GitHub review: %w", ghservice.NewGitHubRequestError(ctx, err)), priorMutation)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -464,6 +466,7 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 	}
 	existingByMarker := codeReviewCommentsByMarker(comments)
 	posted := make([]SubmitReviewPostedComment, 0, len(req.Comments))
+	priorMutation := false
 	for _, comment := range req.Comments {
 		if strings.TrimSpace(comment.Path) == "" || comment.Line <= 0 || strings.TrimSpace(comment.Body) == "" {
 			continue
@@ -491,8 +494,9 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 		if found {
 			if strings.TrimSpace(existing.Body) != strings.TrimSpace(body) {
 				if err := s.updateReviewComment(ctx, token, owner, repo, existing.ID, body); err != nil {
-					return SubmitReviewResult{}, reviewPublicationRejection(err)
+					return SubmitReviewResult{}, reviewPublicationMutationDeferral(reviewPublicationRejection(err), priorMutation)
 				}
+				priorMutation = true
 			}
 			posted = append(posted, SubmitReviewPostedComment{
 				ID: existing.ID, Path: existing.Path, Line: existing.Line, Body: body, DedupeKey: comment.DedupeKey,
@@ -501,14 +505,15 @@ func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner
 		}
 		created, err := s.createReviewComment(ctx, token, owner, repo, req.PullNumber, req.HeadSHA, comment, body)
 		if err != nil {
-			return SubmitReviewResult{}, reviewPublicationRejection(err)
+			return SubmitReviewResult{}, reviewPublicationMutationDeferral(reviewPublicationRejection(err), priorMutation)
 		}
+		priorMutation = true
 		posted = append(posted, created)
 	}
 
 	result, err := s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ExistingReviewID, reviewBody)
 	if err != nil {
-		return SubmitReviewResult{}, reviewPublicationRejection(err)
+		return SubmitReviewResult{}, reviewPublicationMutationDeferral(reviewPublicationRejection(err), priorMutation)
 	}
 	if req.Decision == SubmitReviewDecisionApproved {
 		approval, approvalErr := s.ensureFormalApprovalReceipt(ctx, token, owner, repo, req)

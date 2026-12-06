@@ -284,6 +284,8 @@ func TestNewRouter_WiresCodeReviewTriggerConfig(t *testing.T) {
 	appReviewerConfig := strings.Index(string(source), `AppReviewerLogins: cfg.CodeReviewAppReviewerLogins`)
 	aliasConfig := strings.Index(string(source), `AliasLogins:       cfg.CodeReviewAliasLogins`)
 	teamConfig := strings.Index(string(source), `TeamSlugs:         cfg.CodeReviewTeamSlugs`)
+	overrideConfig := strings.Index(string(source), `PRSizeLimitOverridesEnabled: cfg.CodeReviewPRSizeLimitOverridesEnabled`)
+	overrideCapture := strings.Index(string(source), "if cfg.CodeReviewPRSizeLimitOverridesEnabled {\n\t\t\tinputCapture.SetPRSizeLimitOverrideReader(codeReviewScheduleStore)")
 	setService := strings.Index(string(source), `webhookHandler.SetCodeReviewService(codeReviewSvc, pullRequestStore)`)
 	threadServiceConstruction := strings.Index(string(source), `threadSvc := threadservice.NewService`)
 	setThreadCanceller := strings.Index(string(source), `codeReviewSvc.SetThreadCanceller(threadSvc)`)
@@ -297,6 +299,8 @@ func TestNewRouter_WiresCodeReviewTriggerConfig(t *testing.T) {
 	require.Greater(t, appReviewerConfig, serviceConstruction, "code review app reviewer config should be part of service construction")
 	require.Greater(t, aliasConfig, serviceConstruction, "code review alias config should be part of service construction")
 	require.Greater(t, teamConfig, serviceConstruction, "code review team config should be part of service construction")
+	require.Greater(t, overrideConfig, serviceConstruction, "scheduled review grants should use the fleet activation configuration")
+	require.NotEqual(t, -1, overrideCapture, "API assessment capture should use the saved grant reader only after activation")
 	require.Greater(t, setService, teamConfig, "webhook handler should receive the configured service")
 	require.Greater(t, setThreadCanceller, threadServiceConstruction, "code review cancellation should use the configured thread service")
 }

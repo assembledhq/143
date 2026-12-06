@@ -97,10 +97,11 @@ type Service struct {
 }
 
 type Config struct {
-	AppReviewerLogins    []string
-	AliasLogins          []string
-	TeamSlugs            []string
-	ReassessmentDebounce time.Duration
+	AppReviewerLogins           []string
+	AliasLogins                 []string
+	TeamSlugs                   []string
+	ReassessmentDebounce        time.Duration
+	PRSizeLimitOverridesEnabled bool
 }
 
 type ReviewRequestedInput struct {

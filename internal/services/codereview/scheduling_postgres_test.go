@@ -371,6 +371,7 @@ func TestCodeReviewSchedulingLifecyclePostgres(t *testing.T) {
 			testSchedulingSizeLimitOverrideBinding(t, p, org, repo, pr, snapshot, func(s *ghservice.CodeReviewPullRequestSnapshot) { s.BaseRef = "release" })
 		}},
 		{"durable PR size limit override survives retarget and restore fences reuse", testSchedulingDurableSizeLimitOverride},
+		{"durable PR size limit override is suspended before activation", testSchedulingSuspendsPRSizeLimitOverride},
 		{"restore size limit override preserves compatible active review", testRestoreSizeLimitsPreservesOrdinaryActiveReview},
 		{"restore size limit override preserves pending review without active work", testRestoreSizeLimitsPreservesPendingReview},
 		{"restore size limit override preserves legacy authorization and retargets joined requests", testRestoreSizeLimitsPreservesLegacyAuthorization},
@@ -1126,6 +1127,7 @@ func testSchedulingSingleConnection(t *testing.T, adminPool *pgxpool.Pool, org, 
 func testSchedulingDurableSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
 	ctx := context.Background()
 	service, claim, initialSession := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	service.cfg.PRSizeLimitOverridesEnabled = true
 	store := db.NewCodeReviewStore(pool)
 	state, err := service.GetSchedule(ctx, org, pr)
 	require.NoError(t, err, "load new schedule")
@@ -1140,6 +1142,13 @@ func testSchedulingDurableSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, or
 	resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
 	_, err = store.SavePolicy(ctx, org, resolved.Config, nil)
 	require.NoError(t, err, "permit PR size limit overrides")
+	service.cfg.PRSizeLimitOverridesEnabled = false
+	_, err = service.RequestScheduledReview(ctx, request)
+	require.ErrorIs(t, err, ErrPRSizeLimitOverrideUnavailable, "runtime activation is required even when organization policy permits the override")
+	state, err = service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read the preference after a disabled grant request")
+	require.False(t, state.SizeLimitsOverridden, "the rejected request must leave the preference unchanged")
+	service.cfg.PRSizeLimitOverridesEnabled = true
 	granted, err := service.RequestScheduledReview(ctx, request)
 	require.NoError(t, err, "grant the override and queue its same-comparison review atomically")
 	require.True(t, granted.Schedule.SizeLimitsOverridden, "the grant should be stored on the schedule")
@@ -1233,9 +1242,44 @@ func testSchedulingDurableSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, or
 	requireScheduledSizeLimitOverrideContext(t, pool, org, latest.SessionID, nil)
 }
 
+func testSchedulingSuspendsPRSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
+	ctx := context.Background()
+	service, claim, initialSession := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	store := db.NewCodeReviewStore(pool)
+	resolved, err := store.ResolvePolicy(ctx, org)
+	require.NoError(t, err, "load organization policy")
+	resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
+	_, err = store.SavePolicy(ctx, org, resolved.Config, nil)
+	require.NoError(t, err, "allow overrides in organization policy")
+
+	service.cfg.PRSizeLimitOverridesEnabled = true
+	_, err = service.RequestScheduledReview(ctx, ScheduleRequestInput{
+		OrgID: org, PullRequestID: pr, RequestID: uuid.New(), Mode: models.CodeReviewReviewNow,
+		OverridePRSizeLimits: true, OverrideReviewSessionID: &initialSession,
+	})
+	require.NoError(t, err, "persist the grant and queue the review while enabled")
+	service.cfg.PRSizeLimitOverridesEnabled = false
+	_, err = pool.Exec(ctx, `UPDATE jobs SET status='succeeded' WHERE org_id=$1 AND job_type=$2`, org, models.JobTypeRunCodeReview)
+	require.NoError(t, err, "release the superseded review")
+	require.NoError(t, service.ReconcileSchedule(claim(), models.CodeReviewScheduleWake{OrgID: org, PullRequestID: pr}), "dispatch pending work while the grant capability is suspended")
+	latest, err := store.GetLatestByPullRequest(ctx, org, pr)
+	require.NoError(t, err, "read the new review")
+	require.NotEqual(t, initialSession, latest.SessionID, "suspending grants should allow the queued review to dispatch")
+	requireScheduledSizeLimitOverrideContext(t, pool, org, latest.SessionID, nil)
+
+	state, err := service.GetSchedule(ctx, org, pr)
+	require.NoError(t, err, "read the preference while activation is suspended")
+	require.True(t, state.SizeLimitsOverridden, "the saved preference should remain visible")
+	state, changed, err := service.RestoreSizeLimits(ctx, org, pr)
+	require.NoError(t, err, "restore limits while activation is suspended")
+	require.True(t, changed, "restore must clear a saved preference while suspended")
+	require.False(t, state.SizeLimitsOverridden, "restored limits should be reflected in the schedule")
+}
+
 func testRestoreSizeLimitsPreservesPendingReview(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
 	ctx := context.Background()
 	service, claim, initialSessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	service.cfg.PRSizeLimitOverridesEnabled = true
 	store := db.NewCodeReviewStore(pool)
 	resolved, err := store.ResolvePolicy(ctx, org)
 	require.NoError(t, err, "load organization review policy")
@@ -1298,6 +1342,7 @@ func testRestoreSizeLimitsPreservesOrdinaryActiveReview(t *testing.T, pool *pgxp
 func testRestoreSizeLimitsPreservesLegacyAuthorization(t *testing.T, pool *pgxpool.Pool, org, repo, pr uuid.UUID, snapshot *schedulingSnapshotFixture) {
 	ctx := context.Background()
 	service, claim, sessionID := schedulingLifecycleService(t, pool, org, repo, pr, snapshot)
+	service.cfg.PRSizeLimitOverridesEnabled = true
 	store := db.NewCodeReviewStore(pool)
 	resolved, err := store.ResolvePolicy(ctx, org)
 	require.NoError(t, err, "load current org policy")

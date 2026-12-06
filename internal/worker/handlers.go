@@ -949,6 +949,8 @@ type codeReviewVisualEvidenceProvider interface {
 
 // Services holds the service dependencies needed by job handlers.
 type Services struct {
+	CodeReviewPRSizeLimitOverridesEnabled bool
+
 	CodeReviewInputCapture       codereviewsvc.AssessmentInputCapturer
 	CodeReviewRepositoryGuidance codereviewsvc.RepositoryGuidanceCapturer
 	CodeReviewAssessmentsEnabled bool

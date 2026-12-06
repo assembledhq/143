@@ -981,3 +981,23 @@ func TestValidateSecretsWorkerSandboxIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadPRSizeLimitOverrideActivation(t *testing.T) {
+	// Environment variables are process-wide, so these cases run sequentially.
+	tests := []struct {
+		name    string
+		value   string
+		enabled bool
+	}{
+		{name: "unset during rolling deploy"},
+		{name: "explicitly suspended", value: "false"},
+		{name: "enabled after fleet verification", value: "true", enabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CODE_REVIEW_PR_SIZE_LIMIT_OVERRIDES_ENABLED", tt.value)
+			cfg := Load()
+			require.Equal(t, tt.enabled, cfg.CodeReviewPRSizeLimitOverridesEnabled, "saved PR size limit overrides must require explicit activation")
+		})
+	}
+}

@@ -170,7 +170,7 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 					OutputKey:             lockedLatest.ReviewOutputKey,
 					Body:                  body,
 					RemoveProgressComment: true,
-					PreserveReviewBody:    lockedLatest.Status == models.CodeReviewSessionStatusStale || protected != nil,
+					PreserveReviewBody:    lockedLatest.Status != models.CodeReviewSessionStatusCompleted || protected != nil,
 				}); err != nil {
 					return fmt.Errorf("finalize code review summary: %w", err)
 				}

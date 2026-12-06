@@ -135,6 +135,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if job.OrgID == uuid.Nil || job.SessionID == uuid.Nil {
 			return fmt.Errorf("org_id and session_id are required")
 		}
+		if job.RequestContext != nil && (services == nil || !services.CodeReviewPRSizeLimitOverridesEnabled) {
+			job.RequestContext.PRSizeLimitOverride = false
+		}
 		if job.RequestContext != nil && (job.RequestContext.OverrideSizeLimits || job.RequestContext.PRSizeLimitOverride) && !codeReviewCanValidateOverrideScope(services) {
 			job.RequestContext.OverrideSizeLimits = false
 			job.RequestContext.PRSizeLimitOverride = false
@@ -182,6 +185,7 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		registerCodeReviewRetryScheduledWait(ctx, stores.CodeReviews, logger, job)
 		if completed, err := recoverUncapturedPublication(ctx, stores, services, job); completed || err != nil {
 			if err == nil {
+				removeCodeReviewRequestedReviewerForTarget(ctx, stores, services, logger, job)
 				reconcileCodeReviewSessionSuccess(ctx, stores, logger, job)
 				enqueueCodeReviewStatusCommentSync(ctx, stores, services, logger, job, "terminal")
 			}
@@ -930,7 +934,7 @@ func registerCodeReviewDeadLetterReconciliation(ctx context.Context, stores *Sto
 				Str("session_id", job.SessionID.String()).
 				Msg("failed to reconcile dead-lettered code review session")
 		}
-		removeCodeReviewRequestedReviewerAfterDeadLetter(hookCtx, stores, services, logger, job)
+		removeCodeReviewRequestedReviewerForTarget(hookCtx, stores, services, logger, job)
 		enqueueCodeReviewStatusCommentSync(hookCtx, stores, services, logger, job, "terminal")
 	})
 }
@@ -997,7 +1001,7 @@ func codeReviewTerminalFailureStatus(err error) (models.CodeReviewStatusCode, st
 		"The review stopped because of a non-retryable error. Check the failure details before trying again.", false
 }
 
-func removeCodeReviewRequestedReviewerAfterDeadLetter(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) {
+func removeCodeReviewRequestedReviewerForTarget(ctx context.Context, stores *Stores, services *Services, logger zerolog.Logger, job runCodeReviewPayload) {
 	if strings.TrimSpace(job.RequestedReviewerLogin) == "" && strings.TrimSpace(job.RequestedTeamSlug) == "" {
 		return
 	}
@@ -1008,7 +1012,7 @@ func removeCodeReviewRequestedReviewerAfterDeadLetter(ctx context.Context, store
 		return
 	}
 	if stores == nil || stores.PullRequests == nil {
-		logger.Warn().Str("session_id", job.SessionID.String()).Msg("skipping dead-lettered requested reviewer cleanup: pull request store unavailable")
+		logger.Warn().Str("session_id", job.SessionID.String()).Msg("skipping requested reviewer cleanup: pull request store unavailable")
 		return
 	}
 	pr, err := stores.PullRequests.GetByID(ctx, job.OrgID, job.PullRequestID)
@@ -1016,7 +1020,7 @@ func removeCodeReviewRequestedReviewerAfterDeadLetter(ctx context.Context, store
 		logger.Warn().Err(err).
 			Str("session_id", job.SessionID.String()).
 			Str("pull_request_id", job.PullRequestID.String()).
-			Msg("failed to load pull request for dead-lettered requested reviewer cleanup")
+			Msg("failed to load pull request for requested reviewer cleanup")
 		return
 	}
 	removeCodeReviewRequestedReviewer(ctx, stores, services, logger, job, pr)

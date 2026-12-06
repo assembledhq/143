@@ -205,6 +205,7 @@ type Config struct {
 	CodeReviewAssessmentsEnabled            bool     `env:"CODE_REVIEW_ASSESSMENTS_ENABLED" envDefault:"false"`
 	CodeReviewRechecksEnabled               bool     `env:"CODE_REVIEW_RECHECKS_ENABLED" envDefault:"false"`
 	CodeReviewHistoryEnabled                bool     `env:"CODE_REVIEW_HISTORY_ENABLED" envDefault:"false"`
+	CodeReviewPRSizeLimitOverridesEnabled   bool     `env:"CODE_REVIEW_PR_SIZE_LIMIT_OVERRIDES_ENABLED" envDefault:"false"`
 	CodeReviewDisputeReassessmentsEnabled   bool     `env:"CODE_REVIEW_DISPUTE_REASSESSMENTS_ENABLED" envDefault:"true"`
 	CodeReviewDisputeMaxActiveReassessments int      `env:"CODE_REVIEW_DISPUTE_MAX_ACTIVE_REASSESSMENTS" envDefault:"1000"`
 	// CodeReviewCodexReviewsPerCredential caps an org's in-flight reviews at

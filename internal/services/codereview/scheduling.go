@@ -224,6 +224,7 @@ type ScheduleRequestResult struct {
 
 var ErrReviewIneligible = errors.New("pull request is not eligible for review")
 var ErrStaleSizeLimitOverride = errors.New("linked review does not match the current pull request comparison")
+var ErrPRSizeLimitOverrideUnavailable = errors.New("pull request size limit overrides are unavailable during rollout")
 var ErrSizeLimitOverrideDisabled = errors.New("review policy does not allow a size limit override")
 var errScheduleSnapshotUnavailable = errors.New("review scheduling snapshot unavailable")
 
@@ -520,6 +521,9 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			request := *input.RequestContext
 			request.OverrideReviewSessionID = nil
 			if grantRequested {
+				if !s.cfg.PRSizeLimitOverridesEnabled {
+					return ErrPRSizeLimitOverrideUnavailable
+				}
 				if !policy.Config.Enabled {
 					return ErrReviewIneligible
 				}
@@ -650,7 +654,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			latestErr == nil && latest.Status == models.CodeReviewSessionStatusCompleted)
 		if latestErr == nil && latest.HeadSHA == snapshot.HeadSHA && !input.ExplicitRequest {
 			before := previousRequest != nil && previousRequest.PRSizeLimitOverride
-			force = force || before != (state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride)
+			force = force || before != (s.cfg.PRSizeLimitOverridesEnabled && state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride)
 		}
 		if input.ExplicitRequest && latestErr == nil && latest.HeadSHA == snapshot.HeadSHA {
 			var hasResults bool
@@ -670,7 +674,7 @@ func (s *Service) refreshSchedule(ctx context.Context, input ReviewChangedInput,
 			if err != nil {
 				return err
 			}
-			after, err := json.Marshal(resolvePRSizeLimitOverride(input.RequestContext, state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot))
+			after, err := json.Marshal(resolvePRSizeLimitOverride(input.RequestContext, s.cfg.PRSizeLimitOverridesEnabled && state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot))
 			if err != nil {
 				return err
 			}
@@ -1087,7 +1091,7 @@ func (s *Service) ReconcileSchedule(ctx context.Context, wake models.CodeReviewS
 			return wait(at)
 		}
 		in := intent.Input
-		requestContext := resolvePRSizeLimitOverride(in.RequestContext, current.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride,
+		requestContext := resolvePRSizeLimitOverride(in.RequestContext, s.cfg.PRSizeLimitOverridesEnabled && current.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride,
 			ghservice.CodeReviewPullRequestSnapshot{HeadSHA: in.HeadSHA, BaseSHA: in.BaseSHA, BaseRef: current.BaseRef})
 		requested := ReviewRequestedInput{OrgID: in.OrgID, RepositoryID: in.RepositoryID, PullRequestID: in.PullRequestID, GitHubRepo: in.GitHubRepo, GitHubPRNumber: in.GitHubPRNumber, GitHubPRURL: in.GitHubPRURL, PullRequestTitle: in.PullRequestTitle, PullRequestAuthor: in.PullRequestAuthor, BaseSHA: in.BaseSHA, BaseRef: current.BaseRef, HeadSHA: in.HeadSHA, FromFork: in.FromFork, RequestedLogin: in.RequestedReviewerLogin, RequestedTeam: in.RequestedTeamSlug, RequestContext: requestContext, DeliveryID: in.GitHubDeliveryID}
 		source := in.TriggerSource
@@ -1402,7 +1406,7 @@ func (s *Service) retryScheduledReview(ctx context.Context, input RetryReviewInp
 		if snapshot.HeadSHA != source.HeadSHA {
 			return &RetryReviewConflictError{Code: RetryReviewConflictHeadChanged, Message: "Pull request head changed. Request a review of the latest revision."}
 		}
-		result, err = scoped.retryReview(ctx, input, &snapshot, state.SizeLimitsOverridden)
+		result, err = scoped.retryReview(ctx, input, &snapshot, s.cfg.PRSizeLimitOverridesEnabled && state.SizeLimitsOverridden)
 		if err != nil {
 			return err
 		}
@@ -1462,7 +1466,7 @@ func (s *Service) handleSerializedReviewChanged(ctx context.Context, input Revie
 		if err != nil {
 			return err
 		}
-		input.RequestContext = resolvePRSizeLimitOverride(input.RequestContext, state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot)
+		input.RequestContext = resolvePRSizeLimitOverride(input.RequestContext, s.cfg.PRSizeLimitOverridesEnabled && state.SizeLimitsOverridden && policy.Config.RiskPolicy.AllowSizeLimitOverride, snapshot)
 		result, err = scoped.HandleReviewChanged(ctx, input)
 		if err != nil {
 			return err
