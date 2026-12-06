@@ -48,6 +48,8 @@ readonly BINARY_ROLLBACK_SCHEMA_VERSION="${BINARY_ROLLBACK_SCHEMA_VERSION:-}"
 source "$SCRIPT_DIR/worker_buckets.sh"
 # shellcheck source=deploy/scripts/worker-disk-capacity.sh
 source "$SCRIPT_DIR/worker-disk-capacity.sh"
+# shellcheck source=deploy/scripts/worker-host-collector.sh
+source "$SCRIPT_DIR/worker-host-collector.sh"
 
 case "$ROLE" in
   app)
@@ -246,7 +248,9 @@ worker_rollout_guard() {
   trap 'exit 143' TERM
   sync -f "$root"
   if [ "${DEPLOY_MODE:-routine}" = routine ]; then
-    if ! WORKER_ROLLOUT_ATTEMPT="$attempt" IMAGE_TAG="$build_sha" \
+    # No collection here: the launcher waits only 30s for ready, and fleet
+    # admission has already collected under this lock when the host was short.
+    if ! WORKER_DISK_RECLAIM=0 WORKER_ROLLOUT_ATTEMPT="$attempt" IMAGE_TAG="$build_sha" \
       worker_host_disk_capacity_preflight pre-pull "$root/.worker-rollout"; then
       # This invocation has not emitted ready or allowed any configuration,
       # pull, candidate, or retirement operation. Only this known rejection
@@ -311,6 +315,9 @@ worker_host_disk_capacity_preflight() {
     return 1
   fi
   if worker_disk_capacity_observe "$phase"; then return 0; fi
+  # The attempt holds the host rollout lock, so one bounded collection of old
+  # generations and unreferenced images cannot race another rollout.
+  if [ "${WORKER_DISK_RECLAIM:-1}" = 1 ] && worker_disk_capacity_reclaim "$phase" "${directory%/*}"; then return 0; fi
   WORKER_ROLLOUT_PHASE=host_disk_capacity_failed
   # Write the complete observation before the failure marker. Callers may only
   # archive an initial rejection if both records are durably bound to this attempt.
@@ -1138,7 +1145,7 @@ fi
 
 worker_disk_preflight_function=""
 if [ "$ROLE" = worker ]; then
-  worker_disk_preflight_function="$(declare -f worker_disk_capacity_observe worker_disk_capacity_json worker_host_disk_capacity_preflight)"
+  worker_disk_preflight_function="$(declare -f worker_disk_capacity_observe worker_disk_capacity_json worker_host_disk_capacity_preflight)"$'\n'"$(worker_host_collector_definitions)"
 fi
 
 run_registry_ssh \
@@ -1155,6 +1162,10 @@ run_registry_ssh \
   "$(remote_env_assignment WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB "${WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB:-8192}")" \
   "$(remote_env_assignment WORKER_BLUE_GREEN_PULL_INODE_BUDGET "${WORKER_BLUE_GREEN_PULL_INODE_BUDGET:-100000}")" \
   "$(remote_env_assignment WORKER_DISK_PREFLIGHT_FUNCTION "$worker_disk_preflight_function")" \
+  "$(remote_env_assignment WORKER_COLLECTOR_KEEP_GENERATIONS "${WORKER_COLLECTOR_KEEP_GENERATIONS:-}")" \
+  "$(remote_env_assignment WORKER_COLLECTOR_GENERATION_MAX_AGE_HOURS "${WORKER_COLLECTOR_GENERATION_MAX_AGE_HOURS:-}")" \
+  "$(remote_env_assignment WORKER_COLLECTOR_KEEP_RECEIPT_BUILDS "${WORKER_COLLECTOR_KEEP_RECEIPT_BUILDS:-}")" \
+  "$(remote_env_assignment WORKER_COLLECTOR_DEADLINE_SECONDS "${WORKER_COLLECTOR_DEADLINE_SECONDS:-}")" \
   "$(remote_env_assignment WORKER_DEPLOY_DRAIN_TIMEOUT_SECONDS "${WORKER_DEPLOY_DRAIN_TIMEOUT_SECONDS:-}")" \
   "$(remote_env_assignment WORKER_BLUE_GREEN_PORT_START "${WORKER_BLUE_GREEN_PORT_START:-}")" \
   "$(remote_env_assignment WORKER_BLUE_GREEN_PORT_END "${WORKER_BLUE_GREEN_PORT_END:-}")" \
@@ -2659,18 +2670,29 @@ SELECT COUNT(*) FROM endpoint_blockers;"
     # The preview reconciler owns these containers and their anonymous data.
     # Preserve ownership metadata until it has checked persisted liveness;
     # generic container prune would strand the volumes without that metadata.
-    if [ "$preserve_worker_images" = 1 ] && { [ "$role" = app ] || [ "${DEPLOY_MODE:-routine}" = routine ]; }; then
-      # Stopped generations and their logs are part of the rollout receipt.
-      echo "Preserving stopped worker containers during routine deployment."
+    if [ "$role" = worker ] && [ "${DEPLOY_MODE:-routine}" = routine ]; then
+      # Routine deploys keep recent stopped generations and remove only old
+      # ones by exact ID. The durable rollout receipt is the completion record
+      # under .worker-rollout-receipts plus worker_deploy_events; container
+      # logs are already shipped. Collection is best effort: it never fails a
+      # healthy rollout.
+      worker_collect_stopped_generations || echo "WARNING: stopped worker generation collection was incomplete; continuing."
+    elif [ "$preserve_worker_images" = 1 ] && [ "$role" = app ]; then
+      echo "Preserving stopped worker containers on a shared worker Docker host."
     else
       docker container prune -f --filter "until=$prune_until" --filter "label!=com.143.preview.infrastructure" || echo "WARNING: docker container prune failed; continuing."
     fi
-    if [ "$preserve_worker_images" = 1 ]; then
-      # Terminal executor GC can remove the last container reference to an
-      # image. Generic prune does not honor worker_image_retention or rollback
-      # policy, including digest-only images, so preserve worker images until
-      # an image collector checks those protected references explicitly.
-      echo "Preserving worker images; generic prune cannot enforce image retention."
+    if [ "$role" = worker ]; then
+      # Generic prune cannot honor worker_image_retention, live sandbox
+      # images, or rollback builds, so only the protection-aware collector
+      # removes worker images, by ID and without force.
+      if [ -n "${IMAGE_TAG:-}" ]; then
+        worker_collect_images /opt/143 || echo "WARNING: worker image collection was incomplete; continuing."
+      fi
+      # A disk gate later in this deploy must not repeat the collection.
+      WORKER_HOST_COLLECTION_DONE=1
+    elif [ "$preserve_worker_images" = 1 ]; then
+      echo "Preserving worker images on a shared worker Docker host."
     else
       docker image prune -af --filter "until=$prune_until" || echo "WARNING: docker image prune failed; continuing."
     fi

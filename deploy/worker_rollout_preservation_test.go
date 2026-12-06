@@ -25,13 +25,22 @@ func workerRolloutScript(t *testing.T) string {
 	return string(data)
 }
 
+// workerHostHelpers returns the shared host helpers that deploy.sh and the
+// admission probe inject into remote shells.
+func workerHostHelpers(t *testing.T) string {
+	t.Helper()
+	capacity, err := os.ReadFile("scripts/worker-disk-capacity.sh")
+	require.NoError(t, err, "should load the shared capacity observation helper")
+	collector, err := os.ReadFile("scripts/worker-host-collector.sh")
+	require.NoError(t, err, "should load the shared worker host collector")
+	return string(capacity) + "\n" + string(collector)
+}
+
 func runWorkerShell(t *testing.T, source, body string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	capacity, readErr := os.ReadFile("scripts/worker-disk-capacity.sh")
-	require.NoError(t, readErr, "should load the shared capacity observation helper")
-	cmd := exec.CommandContext(ctx, "bash", "-c", "set -euo pipefail\n"+string(capacity)+"\n"+source+"\n"+body)
+	cmd := exec.CommandContext(ctx, "bash", "-c", "set -euo pipefail\n"+workerHostHelpers(t)+"\n"+source+"\n"+body)
 	cmd.Dir = t.TempDir()
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, ctx.Err(), "the preservation scenario should finish within its bound")
@@ -582,9 +591,7 @@ func runWorkerShellWithClosedErrorPipe(t *testing.T, source, body string) (strin
 			t.Logf("error pipe cleanup: %v", err)
 		}
 	})
-	capacity, readErr := os.ReadFile("scripts/worker-disk-capacity.sh")
-	require.NoError(t, readErr, "should load the shared capacity observation helper")
-	cmd := exec.CommandContext(ctx, "bash", "-c", "set -euo pipefail\n"+string(capacity)+"\n"+source+"\n"+body)
+	cmd := exec.CommandContext(ctx, "bash", "-c", "set -euo pipefail\n"+workerHostHelpers(t)+"\n"+source+"\n"+body)
 	cmd.Dir = t.TempDir()
 	cmd.Stderr = writer
 	var output bytes.Buffer

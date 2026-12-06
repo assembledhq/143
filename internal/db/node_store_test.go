@@ -326,6 +326,56 @@ func TestNodeStore_WorkerDeployImpactListsRuntimeIdentities(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
 }
 
+func TestNodeStore_ListRetainedImages(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		rows      []string
+		queryErr  error
+		expected  []string
+		expectErr bool
+	}{
+		{
+			name:     "returns unexpired active images",
+			rows:     []string{"ghcr.io/assembledhq/143-server:aaaa", "ghcr.io/assembledhq/143-server@sha256:bbbb"},
+			expected: []string{"ghcr.io/assembledhq/143-server:aaaa", "ghcr.io/assembledhq/143-server@sha256:bbbb"},
+		},
+		{name: "returns empty list without retention", rows: []string{}, expected: []string{}},
+		{name: "propagates query failure", queryErr: errors.New("connection reset"), expectErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock, err := pgxmock.NewPool()
+			require.NoError(t, err, "pgxmock pool should be created")
+			defer mock.Close()
+
+			expectation := mock.ExpectQuery(`SELECT DISTINCT image\s+FROM worker_image_retention\s+WHERE active = true\s+AND expires_at > now\(\)\s+AND image <> ''`)
+			if tt.queryErr != nil {
+				expectation.WillReturnError(tt.queryErr)
+			} else {
+				rows := pgxmock.NewRows([]string{"image"})
+				for _, image := range tt.rows {
+					rows.AddRow(image)
+				}
+				expectation.WillReturnRows(rows)
+			}
+
+			images, err := NewNodeStore(mock).ListRetainedImages(context.Background())
+			if tt.expectErr {
+				require.Error(t, err, "query failure must not be reported as an empty retention set")
+				require.Nil(t, images, "failed retention reads must not return a partial list")
+			} else {
+				require.NoError(t, err, "retained image listing should succeed")
+				require.Equal(t, tt.expected, images, "should return exactly the protected image references")
+			}
+			require.NoError(t, mock.ExpectationsWereMet(), "all database expectations should be met")
+		})
+	}
+}
+
 func TestNodeStore_RetainActiveExecutorImagesCastsExpiry(t *testing.T) {
 	t.Parallel()
 
