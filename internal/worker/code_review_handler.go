@@ -135,8 +135,9 @@ func newRunCodeReviewHandler(stores *Stores, services *Services, logger zerolog.
 		if job.OrgID == uuid.Nil || job.SessionID == uuid.Nil {
 			return fmt.Errorf("org_id and session_id are required")
 		}
-		if job.RequestContext != nil && job.RequestContext.OverrideSizeLimits && !codeReviewCanValidateOverrideScope(services) {
+		if job.RequestContext != nil && (job.RequestContext.OverrideSizeLimits || job.RequestContext.PRSizeLimitOverride) && !codeReviewCanValidateOverrideScope(services) {
 			job.RequestContext.OverrideSizeLimits = false
+			job.RequestContext.PRSizeLimitOverride = false
 		}
 		reviewLog := codeReviewTimingLogger(ctx, logger, job)
 		defer func() {

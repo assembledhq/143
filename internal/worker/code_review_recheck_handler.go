@@ -32,7 +32,6 @@ func codeReviewRecheckRequestContext(capture codereviewsvc.AssessmentInputCaptur
 	}
 	if capture.Manifest.Request.PRSizeLimitOverride {
 		request.PRSizeLimitOverride = true
-		request.OverrideSizeLimits = true
 		request.OverrideSizeLimitsHeadSHA = capture.Snapshot.HeadSHA
 		request.OverrideSizeLimitsBaseSHA = capture.Snapshot.BaseSHA
 		request.OverrideSizeLimitsBaseRef = capture.Snapshot.BaseRef

@@ -156,6 +156,15 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 			expectErr:       true,
 		},
 		{
+			name:            "stale recovered receipt preserves the accepted review body",
+			initialStatus:   models.CodeReviewSessionStatusStale,
+			lockedStatus:    models.CodeReviewSessionStatusStale,
+			lockedReviewID:  statusCommentInt64Ptr(143),
+			lockedFinalBody: statusCommentStringPtr("Accepted original review."),
+			expectedBody:    "A fresh assessment of the latest commit is queued automatically and can still approve the PR.",
+			expectedCalls:   []string{"finalize"},
+		},
+		{
 			name:          "explains that a changed commit receives a fresh approvable assessment",
 			initialStatus: models.CodeReviewSessionStatusStale,
 			lockedStatus:  models.CodeReviewSessionStatusStale,
@@ -302,6 +311,7 @@ func TestSyncCodeReviewStatusCommentHandlerRendersCurrentDurableState(t *testing
 					InstallationID: 99, Repository: "acme/repo", PullNumber: 42,
 					ReviewID: *tt.lockedReviewID, OutputKey: "output-key", Body: publishedBody,
 					RemoveProgressComment: true,
+					PreserveReviewBody:    tt.lockedStatus == models.CodeReviewSessionStatusStale,
 				}, submitter.finalRequest, "terminal result should finalize the existing formal review")
 				require.Equal(t, codereviewsvc.UpsertReviewStatusCommentRequest{}, submitter.request, "published terminal result must not create or refresh a duplicate issue comment")
 			} else {

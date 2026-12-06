@@ -140,6 +140,7 @@ type SyncReviewSummaryRequest struct {
 	OutputKey             string
 	Body                  string
 	RemoveProgressComment bool
+	PreserveReviewBody    bool
 }
 
 type PullRequestFilesRequest struct {
@@ -255,7 +256,7 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 		return fmt.Errorf("GitHub app identity is required to finalize the review summary")
 	}
 	body := strings.TrimSpace(req.Body)
-	if body == "" {
+	if body == "" && !req.PreserveReviewBody {
 		return fmt.Errorf("review body is required")
 	}
 	ctx = withGitHubInstallationTelemetry(ctx, req.InstallationID)
@@ -276,17 +277,11 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 			return nil
 		}
 	}
-	_, err = s.updateReviewSummary(
-		ctx,
-		token,
-		owner,
-		repo,
-		req.PullNumber,
-		req.ReviewID,
-		withCodeReviewOutputMarker(body, req.OutputKey),
-	)
-	if err != nil {
-		return fmt.Errorf("finalize GitHub review summary: %w", err)
+	if !req.PreserveReviewBody {
+		_, err = s.updateReviewSummary(ctx, token, owner, repo, req.PullNumber, req.ReviewID, withCodeReviewOutputMarker(body, req.OutputKey))
+		if err != nil {
+			return fmt.Errorf("finalize GitHub review summary: %w", err)
+		}
 	}
 	if !req.RemoveProgressComment {
 		return nil
@@ -303,31 +298,31 @@ func (s *GitHubSubmitter) SyncReviewSummary(ctx context.Context, req SyncReviewS
 
 func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequest) (SubmitReviewResult, error) {
 	if s == nil || s.tokens == nil {
-		return SubmitReviewResult{}, fmt.Errorf("github submitter is not configured")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("github submitter is not configured"))
 	}
 	owner, repo, ok := strings.Cut(req.Repository, "/")
 	if !ok || owner == "" || repo == "" {
-		return SubmitReviewResult{}, fmt.Errorf("repository must be owner/name")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("repository must be owner/name"))
 	}
 	if req.PullNumber <= 0 {
-		return SubmitReviewResult{}, fmt.Errorf("pull number is required")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("pull number is required"))
 	}
 	if req.InstallationID <= 0 {
-		return SubmitReviewResult{}, fmt.Errorf("installation id is required")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("installation id is required"))
 	}
 	if strings.TrimSpace(req.HeadSHA) == "" {
-		return SubmitReviewResult{}, fmt.Errorf("head SHA is required")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("head SHA is required"))
 	}
 	if strings.TrimSpace(req.OutputKey) == "" {
-		return SubmitReviewResult{}, fmt.Errorf("output key is required")
+		return SubmitReviewResult{}, reviewPublicationNotStarted(errors.New("output key is required"))
 	}
 	if err := req.Decision.validate(); err != nil {
-		return SubmitReviewResult{}, err
+		return SubmitReviewResult{}, reviewPublicationNotStarted(err)
 	}
 	ctx = withGitHubInstallationTelemetry(ctx, req.InstallationID)
 	token, err := s.tokens.GetInstallationToken(ctx, req.InstallationID)
 	if err != nil {
-		return SubmitReviewResult{}, fmt.Errorf("get installation token: %w", err)
+		return SubmitReviewResult{}, reviewPublicationNotStarted(fmt.Errorf("get installation token: %w", err))
 	}
 	visibleReviewBody := strings.TrimSpace(req.Body)
 	if req.ExistingReviewID > 0 {
@@ -342,7 +337,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 	reviewBody := withCodeReviewOutputMarker(visibleReviewBody, req.OutputKey)
 	existing, found, err := s.findExistingReview(ctx, token, owner, repo, req.PullNumber, req.OutputKey)
 	if err != nil {
-		return SubmitReviewResult{}, err
+		return SubmitReviewResult{}, reviewPublicationNotStarted(err)
 	}
 	if found {
 		if req.RequirePublicationReceipt && (existing.ID == 0 || !strings.EqualFold(existing.SubmittedCommitSHA, req.HeadSHA) || (req.Decision == SubmitReviewDecisionApproved && !strings.EqualFold(existing.ReviewState, "APPROVED"))) {
@@ -366,7 +361,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 		if submitReviewHasCommentDedupeKeys(req.Comments) {
 			existingComments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
 			if err != nil {
-				return SubmitReviewResult{}, err
+				return SubmitReviewResult{}, reviewPublicationNotStarted(err)
 			}
 			existingByMarker = codeReviewCommentsByMarker(existingComments)
 		}
@@ -462,7 +457,7 @@ func (s *GitHubSubmitter) SubmitReview(ctx context.Context, req SubmitReviewRequ
 func (s *GitHubSubmitter) updateExistingReview(ctx context.Context, token, owner, repo string, req SubmitReviewRequest, reviewBody string) (SubmitReviewResult, error) {
 	comments, err := s.listPullRequestReviewComments(ctx, token, owner, repo, req.PullNumber)
 	if err != nil {
-		return SubmitReviewResult{}, reviewPublicationRejection(err)
+		return SubmitReviewResult{}, reviewPublicationNotStarted(err)
 	}
 	existingByMarker := codeReviewCommentsByMarker(comments)
 	posted := make([]SubmitReviewPostedComment, 0, len(req.Comments))

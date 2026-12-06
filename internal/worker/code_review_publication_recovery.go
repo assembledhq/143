@@ -125,14 +125,18 @@ func confirmedFullAssessmentReceiptMatches(a models.CodeReviewAssessment, metada
 		(metadata.GitHubReviewID == nil || *metadata.GitHubReviewID == *a.GitHubReviewID)
 }
 
-// Called while holding the publication lock and job lease. Persist the known
-// rejection outside the lock transaction, which rolls back when we return the
-// original error. Terminal reconciliation can then retire this failed review.
+func codeReviewPublicationDefinitelyUnsent(err error) bool {
+	return errors.Is(err, codereviewsvc.ErrReviewPublicationRejected) || errors.Is(err, codereviewsvc.ErrReviewPublicationNotStarted)
+}
+
+// Called while holding the publication lock and job lease. Persist the proof
+// that the new attempt did not publish outside the lock transaction, which
+// rolls back when we return the original error.
 func reconcileRejectedCodeReviewPublication(ctx context.Context, stores *Stores, assessment models.CodeReviewAssessment, attemptStartedReserved bool, submitErr error) error {
-	if !attemptStartedReserved || !errors.Is(submitErr, codereviewsvc.ErrReviewPublicationRejected) {
+	if !attemptStartedReserved || !codeReviewPublicationDefinitelyUnsent(submitErr) {
 		return submitErr
 	}
-	// Once GitHub has rejected the send, preserve that fact even if shutdown or
+	// Preserve the unsent outcome even if shutdown or
 	// the publication deadline cancels the caller. Keep the independent write
 	// bounded while the publication callback still owns its lock and job lease.
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

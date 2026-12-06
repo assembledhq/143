@@ -522,9 +522,12 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	for i, tt := range []struct {
 		name             string
 		priorUncertainty bool
+		submitError      error
 	}{
-		{name: "first evidence publication rejection"},
-		{name: "rejection following an uncertain evidence send", priorUncertainty: true},
+		{name: "first evidence publication rejection", submitError: codereviewsvc.ErrReviewPublicationRejected},
+		{name: "rejection following an uncertain evidence send", priorUncertainty: true, submitError: codereviewsvc.ErrReviewPublicationRejected},
+		{name: "first evidence publication comment list failure", submitError: codereviewsvc.ErrReviewPublicationNotStarted},
+		{name: "comment list failure following an uncertain evidence send", priorUncertainty: true, submitError: codereviewsvc.ErrReviewPublicationNotStarted},
 	} {
 		// This scenario shares the supervisor fixture and runs serially because
 		// only one active assessment per PR is allowed.
@@ -546,10 +549,10 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 			payload, err := json.Marshal(codeReviewRecheckJob{OrgID: org, AssessmentID: rejectedID})
 			require.NoError(t, err, "encode evidence supervisor payload")
 			capture.changedManifest = nil
-			publisher.submitErr = fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationRejected, &ghservice.GitHubAPIError{StatusCode: 422})
+			publisher.submitErr = fmt.Errorf("%w: %w", tt.submitError, &ghservice.GitHubAPIError{StatusCode: 422})
 			hookCtx := jobctx.WithDeadLetterHooks(jobctx.WithJobID(jobctx.WithLockToken(ctx, rejectedLease), rejectedJobID))
 			err = handler(hookCtx, "run_code_review_recheck", payload)
-			require.ErrorIs(t, err, codereviewsvc.ErrReviewPublicationRejected, "rejection should reach the supervisor")
+			require.ErrorIs(t, err, tt.submitError, "the original publication classification should reach the supervisor")
 			var fatal *FatalError
 			require.ErrorAs(t, err, &fatal, "definitive rejection must dead-letter on the first attempt instead of retrying eight times")
 			jobctx.RunDeadLetterHooks(hookCtx, err)
@@ -592,6 +595,7 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	require.NoError(t, err, "encode uncertain assessment job")
 	capture.changedManifest = &changedManifest
 	capture.flipOnCall = capture.calls + 1
+	sendsBeforeReconciliation := len(publisher.requests)
 	err = handler(jobctx.WithJobID(jobctx.WithLockToken(ctx, uncertainLease), uncertainJobID), "run_code_review_recheck", uncertainJob)
 	require.Error(t, err, "unresolved uncertain publication should request another reconciliation")
 	var publicationWait *RetryableError
@@ -603,7 +607,7 @@ func TestCodeReviewRecheckSupervisorPostgres(t *testing.T) {
 	require.Equal(t, models.CodeReviewPublicationUncertain, uncertainOutcome.PublicationState, "uncertain receipt must remain unresolved")
 	require.Equal(t, "review marker not found after input change; pending reconciliation", *uncertainOutcome.FailureDetail, "persist actionable no-marker detail for operators")
 	require.Equal(t, 1, len(publisher.reconciliations), "changed input should only read the GitHub review marker")
-	require.Equal(t, 4, len(publisher.requests), "changed input must not retry an uncertain write")
+	require.Len(t, publisher.requests, sendsBeforeReconciliation, "changed input must not retry an uncertain write")
 	_, err = pool.Exec(ctx, `UPDATE code_review_revision_assessments SET created_at=now()-interval '3 hours' WHERE org_id=$1 AND id=$2`, org, uncertainAssessment)
 	require.NoError(t, err, "age unresolved send past bounded reconciliation window")
 	otherOrgPaused, err := stores.CodeReviewAssessments.PauseExpiredPublication(ctx, uuid.New(), uncertainAssessment, 9, manifest.InputDigest)

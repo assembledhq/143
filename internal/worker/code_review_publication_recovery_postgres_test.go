@@ -72,6 +72,8 @@ func TestStagedFullPublicationRecoveryPreservesInlineCommentsPostgres(t *testing
 		{name: "definitive first rejection releases admission", publicationState: models.CodeReviewPublicationReserved, submitErr: fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationRejected, &ghservice.GitHubAPIError{StatusCode: 422}), retired: true},
 		{name: "cancellation after rejection still releases admission", publicationState: models.CodeReviewPublicationReserved, submitErr: fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationRejected, &ghservice.GitHubAPIError{StatusCode: 422}), retired: true, cancelOnReject: true},
 		{name: "later rejection cannot erase earlier uncertainty", publicationState: models.CodeReviewPublicationUncertain, submitErr: fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationRejected, &ghservice.GitHubAPIError{StatusCode: 422})},
+		{name: "first comment list failure releases admission", publicationState: models.CodeReviewPublicationReserved, submitErr: fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationNotStarted, &ghservice.GitHubAPIError{StatusCode: 422}), retired: true},
+		{name: "later comment list failure cannot erase earlier uncertainty", publicationState: models.CodeReviewPublicationUncertain, submitErr: fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationNotStarted, &ghservice.GitHubAPIError{StatusCode: 422})},
 		{name: "first ambiguous send remains blocked", publicationState: models.CodeReviewPublicationReserved, submitErr: errors.New("connection lost after send")},
 		{name: "unclassified rejection remains blocked", publicationState: models.CodeReviewPublicationReserved, submitErr: &ghservice.GitHubAPIError{StatusCode: 422}},
 	}

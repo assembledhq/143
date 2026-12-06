@@ -158,10 +158,17 @@ func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 		deleteStatus  int
 		repeat        bool
 		keepProgress  bool
+		preserveBody  bool
 		newerReview   bool
 		expectedCalls []string
 		expectedError string
 	}{
+		{
+			name:          "cleans up stale progress without rewriting the recovered review",
+			preserveBody:  true,
+			comments:      `[{"id":7331,"body":"<!-- 143-code-review-status -->","performed_via_github_app":{"id":143}}]`,
+			expectedCalls: []string{"GET /repos/acme/repo/issues/42/comments?per_page=100", "DELETE /repos/acme/repo/issues/comments/7331"},
+		},
 		{
 			name:          "retains the complete approval before removing progress",
 			body:          "✅ **143 Code Reviewer approved this PR**\n\n**Why:** Tests and policy passed.\n\n[View full review](https://143.test/sessions/review)",
@@ -289,6 +296,7 @@ func TestGitHubSubmitter_SyncReviewSummary(t *testing.T) {
 				InstallationID: 99, Repository: "acme/repo", PullNumber: 42,
 				ReviewID: 143, OutputKey: "review-output", Body: tt.body,
 				RemoveProgressComment: !tt.keepProgress,
+				PreserveReviewBody:    tt.preserveBody,
 			}
 			err := submitter.SyncReviewSummary(context.Background(), request)
 			if tt.expectedError != "" {

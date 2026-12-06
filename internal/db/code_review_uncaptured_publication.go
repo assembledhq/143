@@ -65,12 +65,15 @@ func (s *CodeReviewStore) PublishUncapturedCompletion(ctx context.Context, metad
 
 // HasUnreconciledReviewSummaryEdit protects the sole provider marker for an
 // uncertain update from being overwritten by a different review attempt.
+// Older workers can record the receipt without clearing the companion intent;
+// a recorded receipt must not leave subsequent summary edits blocked.
 func (s *CodeReviewStore) HasUnreconciledReviewSummaryEdit(ctx context.Context, orgID, prID, exceptSessionID uuid.UUID, githubReviewID int64) (bool, error) {
 	var pending bool
 	err := s.db.QueryRow(ctx, `SELECT EXISTS(
  SELECT 1 FROM code_review_uncaptured_publications p
  JOIN code_review_session_metadata m ON m.org_id=p.org_id AND m.session_id=p.session_id
  WHERE p.org_id=$1 AND m.pull_request_id=$2 AND p.session_id<>$3
+ AND m.github_review_id IS NULL
  AND p.request->'Request'->>'ExistingReviewID'=$4::bigint::text)`, orgID, prID, exceptSessionID, githubReviewID).Scan(&pending)
 	return pending, err
 }

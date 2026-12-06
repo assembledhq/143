@@ -244,7 +244,7 @@ func (a *uncapturedPublicationAttempt) recordReceipt(ctx context.Context, review
 }
 
 func (a *uncapturedPublicationAttempt) reject(ctx context.Context, reviews *db.CodeReviewStore, job runCodeReviewPayload, submitErr error) error {
-	if !a.firstSend || !errors.Is(submitErr, codereviewsvc.ErrReviewPublicationRejected) {
+	if !a.firstSend || !codeReviewPublicationDefinitelyUnsent(submitErr) {
 		return submitErr
 	}
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

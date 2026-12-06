@@ -166,6 +166,7 @@ func newSyncCodeReviewStatusCommentHandler(stores *Stores, services *Services, l
 					OutputKey:             lockedLatest.ReviewOutputKey,
 					Body:                  body,
 					RemoveProgressComment: true,
+					PreserveReviewBody:    lockedLatest.Status == models.CodeReviewSessionStatusStale,
 				}); err != nil {
 					return fmt.Errorf("finalize code review summary: %w", err)
 				}
@@ -312,7 +313,7 @@ func codeReviewAvailableReviewNowURL(services *Services, sessionID uuid.UUID) st
 
 func codeReviewOverrideSizeLimits(job runCodeReviewPayload, pr models.PullRequest, health *models.PullRequestHealthResponse) bool {
 	requestContext := job.RequestContext
-	if requestContext == nil || !requestContext.OverrideSizeLimits ||
+	if requestContext == nil || (!requestContext.OverrideSizeLimits && !requestContext.PRSizeLimitOverride) ||
 		requestContext.OverrideSizeLimitsHeadSHA == "" || requestContext.OverrideSizeLimitsBaseSHA == "" ||
 		requestContext.OverrideSizeLimitsBaseRef == "" ||
 		!strings.EqualFold(requestContext.OverrideSizeLimitsHeadSHA, strings.TrimSpace(job.HeadSHA)) {

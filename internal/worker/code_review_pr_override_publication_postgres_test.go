@@ -91,7 +91,7 @@ func TestUncapturedPROverridePublicationPostgres(t *testing.T) {
 func seedUncapturedPublicationReview(t *testing.T, pool *pgxpool.Pool, policyAllows, granted bool) strandedReviewFixture {
 	t.Helper()
 	f := seedStrandedReview(t, pool, "running")
-	f.job.RequestContext = &codereviewsvc.ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true}
+	f.job.RequestContext = &codereviewsvc.ReviewRequestContext{PRSizeLimitOverride: true}
 	ctx := f.ctx()
 	_, err := pool.Exec(ctx, `DELETE FROM code_review_revision_assessments WHERE org_id=$1 AND id=$2`, f.job.OrgID, f.assessment)
 	require.NoError(t, err, "exercise full publication without assessment capture")
@@ -166,11 +166,15 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 	}
 	pool := fullRecoveryPostgresPool(t, context.Background())
 	tests := []struct {
-		name     string
-		rejected bool
+		name          string
+		rejected      bool
+		notStarted    bool
+		legacyReceipt bool
 	}{
 		{name: "ambiguous send recovers original completion"},
 		{name: "definitive first rejection releases intent", rejected: true},
+		{name: "pre-write failure releases intent for a new send", notStarted: true},
+		{name: "legacy worker receipt releases the marker guard", legacyReceipt: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,6 +188,9 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 			if tt.rejected {
 				submitErr = codereviewsvc.ErrReviewPublicationRejected
 			}
+			if tt.notStarted {
+				submitErr = codereviewsvc.ErrReviewPublicationNotStarted
+			}
 			publisher := &uncapturedPublicationTestPublisher{submit: func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
 				return codereviewsvc.SubmitReviewResult{}, submitErr
 			}}
@@ -192,13 +199,30 @@ func TestUncapturedPublicationCompletesExactOutcomePostgres(t *testing.T) {
 			_, _, err = submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "original approved body", nil, completion)
 			require.ErrorIs(t, err, submitErr, "preserve the provider error")
 			err = guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39)
-			if tt.rejected {
-				require.NoError(t, err, "a definitive initial rejection leaves the summary available")
+			if tt.rejected || tt.notStarted {
+				require.NoError(t, err, "a definitive initial failure leaves the summary available")
 				_, err = f.stores.CodeReviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
-				require.ErrorIs(t, err, pgx.ErrNoRows, "release only the definitively rejected intent")
+				require.ErrorIs(t, err, pgx.ErrNoRows, "release the intent only when the send could not publish")
+				if tt.notStarted {
+					publisher.submit = func(context.Context, codereviewsvc.SubmitReviewRequest) (codereviewsvc.SubmitReviewResult, error) {
+						return codereviewsvc.SubmitReviewResult{ID: 39, URL: "https://example.invalid/review/39"}, nil
+					}
+					submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "retry after preflight restored", nil, completion)
+					require.NoError(t, err, "retry crosses the network once preflight succeeds")
+					require.True(t, sent && submission.Completed, "retry records a complete review")
+					require.Empty(t, publisher.lookups, "definite pre-write failure needs no receipt lookup")
+				}
 				return
 			}
 			require.ErrorIs(t, err, errUncapturedPublicationPending, "prevent a different review from erasing the unresolved provider marker")
+			if tt.legacyReceipt {
+				_, err := f.stores.CodeReviews.RecordGitHubReview(ctx, f.job.OrgID, f.job.SessionID, 39, "https://example.invalid/review/39", "original approved body")
+				require.NoError(t, err, "simulate a worker that stores the receipt without removing the intent")
+				require.NoError(t, guardReviewSummaryEdit(ctx, f.stores.CodeReviews, f.job.OrgID, f.job.PullRequestID, uuid.Nil, 39), "the durable receipt releases the guard despite the legacy intent row")
+				_, err = f.stores.CodeReviews.GetUncapturedPublicationIntent(ctx, f.job.OrgID, f.job.SessionID)
+				require.NoError(t, err, "the guard does not mutate the pending intent row")
+				return
+			}
 			publisher.receipt = codereviewsvc.SubmitReviewResult{ID: 39, URL: "https://example.invalid/review/39", FormalApprovalID: new(int64(40))}
 			completion.Decision, completion.Acceptable, completion.SizeLimitOverrideApplied = models.CodeReviewDecisionBlocked, false, false
 			submission, sent, err := submitFullReviewWithAssessment(ctx, f.stores, services, f.job, metadata, nil, completion.Decision, "recomputed blocked body", nil, completion)

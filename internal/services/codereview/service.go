@@ -125,13 +125,15 @@ type ReviewRequestedInput struct {
 // ReviewRequestContext carries the reason and options for an explicit review.
 // Only the orchestrator synthesis prompt receives the request text.
 type ReviewRequestContext struct {
-	Source                    string     `json:"source"`
-	AuthorLogin               string     `json:"author_login,omitempty"`
-	Body                      string     `json:"body"`
-	URL                       string     `json:"url,omitempty"`
-	UseReviewHistory          bool       `json:"use_review_history,omitempty"`
-	OneTimeSizeLimitOverride  bool       `json:"one_time_size_limit_override,omitempty"`
-	PRSizeLimitOverride       bool       `json:"pr_size_limit_override,omitempty"`
+	Source                   string `json:"source"`
+	AuthorLogin              string `json:"author_login,omitempty"`
+	Body                     string `json:"body"`
+	URL                      string `json:"url,omitempty"`
+	UseReviewHistory         bool   `json:"use_review_history,omitempty"`
+	OneTimeSizeLimitOverride bool   `json:"one_time_size_limit_override,omitempty"`
+	PRSizeLimitOverride      bool   `json:"pr_size_limit_override,omitempty"`
+	// OverrideSizeLimits carries only an independent one-time authorization.
+	// Older workers understand this field and ignore PRSizeLimitOverride.
 	OverrideSizeLimits        bool       `json:"override_size_limits,omitempty"`
 	OverrideReviewSessionID   *uuid.UUID `json:"override_review_session_id,omitempty"`
 	OverrideSizeLimitsHeadSHA string     `json:"override_size_limits_head_sha,omitempty"`
@@ -1498,7 +1500,7 @@ func resolvePRSizeLimitOverride(input *ReviewRequestContext, prGrant bool, snaps
 		request.OneTimeSizeLimitOverride = false
 	}
 	request.PRSizeLimitOverride = prGrant
-	request.OverrideSizeLimits = prGrant || request.OneTimeSizeLimitOverride
+	request.OverrideSizeLimits = request.OneTimeSizeLimitOverride
 	request.OneTimeSizeLimitOverride = prGrant && request.OneTimeSizeLimitOverride
 	request.OverrideSizeLimitsHeadSHA = ""
 	request.OverrideSizeLimitsBaseSHA = ""
@@ -1509,7 +1511,7 @@ func resolvePRSizeLimitOverride(input *ReviewRequestContext, prGrant bool, snaps
 // bindSizeLimitOverrideToComparison records the original comparison once.
 // Previously bound requests, including head-only legacy requests, keep their scope.
 func bindSizeLimitOverrideToComparison(input *ReviewRequestContext, snapshot ghservice.CodeReviewPullRequestSnapshot) *ReviewRequestContext {
-	if input == nil || !input.OverrideSizeLimits || input.OverrideSizeLimitsHeadSHA != "" ||
+	if input == nil || !(input.OverrideSizeLimits || input.PRSizeLimitOverride) || input.OverrideSizeLimitsHeadSHA != "" ||
 		input.OverrideSizeLimitsBaseSHA != "" || input.OverrideSizeLimitsBaseRef != "" {
 		return input
 	}
@@ -1524,7 +1526,7 @@ func bindSizeLimitOverrideToComparison(input *ReviewRequestContext, snapshot ghs
 // no longer applies or the dispatch path cannot verify the complete comparison.
 func reviewRequestContextForComparison(input *ReviewRequestContext, headSHA, baseSHA, baseRef string) *ReviewRequestContext {
 	context := normalizeReviewRequestContext(input)
-	if context == nil || !context.OverrideSizeLimits {
+	if context == nil || !(context.OverrideSizeLimits || context.PRSizeLimitOverride) {
 		return context
 	}
 	if context.OverrideSizeLimitsHeadSHA != "" && strings.EqualFold(context.OverrideSizeLimitsHeadSHA, strings.TrimSpace(headSHA)) &&

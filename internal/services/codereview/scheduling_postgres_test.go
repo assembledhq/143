@@ -1186,7 +1186,7 @@ func testSchedulingDurableSizeLimitOverride(t *testing.T, pool *pgxpool.Pool, or
 	overrideReview, err := store.GetLatestByPullRequest(ctx, org, pr)
 	require.NoError(t, err, "load the review of the reopened comparison")
 	require.NotEqual(t, initialSession, overrideReview.SessionID, "the new comparison requires a replacement review")
-	requireScheduledSizeLimitOverrideContext(t, pool, org, overrideReview.SessionID, &ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true, OverrideSizeLimitsHeadSHA: strings.Repeat("c", 40), OverrideSizeLimitsBaseSHA: strings.Repeat("d", 40), OverrideSizeLimitsBaseRef: "release"})
+	requireScheduledSizeLimitOverrideContext(t, pool, org, overrideReview.SessionID, &ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimitsHeadSHA: strings.Repeat("c", 40), OverrideSizeLimitsBaseSHA: strings.Repeat("d", 40), OverrideSizeLimitsBaseRef: "release"})
 
 	restored, changed, err := service.RestoreSizeLimits(ctx, org, pr)
 	require.NoError(t, err, "restore limits while an override review is active")

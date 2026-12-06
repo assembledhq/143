@@ -35,10 +35,13 @@ func TestReconcileRejectedCodeReviewPublication(t *testing.T) {
 		expired    bool
 		priorSend  bool
 		ambiguous  bool
+		notStarted bool
 		fenceFails bool
 		dbFails    bool
 	}{
 		{name: "normal rejection"},
+		{name: "pre-write failure clears a fresh send intent", notStarted: true},
+		{name: "pre-write failure cannot clear earlier uncertainty", notStarted: true, priorSend: true},
 		{name: "caller cancelled after rejection", cancelled: true},
 		{name: "publication deadline expired after rejection", expired: true},
 		{name: "earlier uncertain send is preserved", priorSend: true},
@@ -65,6 +68,9 @@ func TestReconcileRejectedCodeReviewPublication(t *testing.T) {
 			}
 			apiErr := &ghservice.GitHubAPIError{StatusCode: http.StatusUnprocessableEntity}
 			submitErr := fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationRejected, apiErr)
+			if tt.notStarted {
+				submitErr = fmt.Errorf("%w: %w", codereviewsvc.ErrReviewPublicationNotStarted, apiErr)
+			}
 			if tt.ambiguous {
 				submitErr = errors.New("response lost")
 			}

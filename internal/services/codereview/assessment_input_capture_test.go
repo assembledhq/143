@@ -249,7 +249,7 @@ func TestAssessmentInputCaptureBracketsMutableSources(t *testing.T) {
 				require.Equal(t, []uuid.UUID{orgID, prID}, []uuid.UUID{actualOrgID, actualPRID}, "lookup must scope the saved override to its tenant and PR")
 				return schedule, nil
 			}))
-			in.RequestContext = &ReviewRequestContext{PRSizeLimitOverride: true, OverrideSizeLimits: true}
+			in.RequestContext = &ReviewRequestContext{PRSizeLimitOverride: true}
 			policies.resolved.Config.RiskPolicy.AllowSizeLimitOverride = true
 			schedule = models.CodeReviewPRState{SizeLimitsOverridden: true, SizeLimitOverrideVersion: 1}
 			firstGrant, err := s.CaptureAssessmentInputs(ctx, in)

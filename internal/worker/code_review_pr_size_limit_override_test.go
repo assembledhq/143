@@ -27,16 +27,16 @@ func TestCodeReviewRecheckPRSizeLimitOverride(t *testing.T) {
 		},
 		{
 			name: "PR preference applies to the current retargeted comparison", enabled: true, allowed: true, jobHead: "new-head",
-			expected:   &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimits: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
+			expected:   &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
 			overridden: []models.CodeReviewRiskReason{{Code: models.CodeReviewRiskReasonAdditionsLimitExceeded, Actual: 101, Limit: 100}},
 		},
 		{
 			name: "organization policy still denies the override", enabled: true, jobHead: "new-head",
-			expected: &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimits: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
+			expected: &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
 		},
 		{
 			name: "persistent preference does not authorize a stale attempt", enabled: true, allowed: true, jobHead: "old-head",
-			expected: &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimits: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
+			expected: &codereviewsvc.ReviewRequestContext{Body: "Updated evidence", UseReviewHistory: true, PRSizeLimitOverride: true, OverrideSizeLimitsHeadSHA: "new-head", OverrideSizeLimitsBaseSHA: "new-base", OverrideSizeLimitsBaseRef: "release"},
 		},
 	}
 	for _, tt := range tests {
