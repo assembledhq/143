@@ -305,14 +305,17 @@ fi
 
 # Reject predictable worker blockers before the app migration/deployment barrier.
 # This is advisory admission, not a capacity reservation; locked per-host gates
-# remain authoritative immediately before host mutation and image pulls.
+# remain authoritative immediately before host mutation and image pulls. A host
+# that is only short of disk collects old worker generations and unreferenced
+# images once under its rollout lock before it can block the fleet; what was
+# reclaimed is written to the private admission log.
 if [ "${DEPLOY_MODE:-routine}" = routine ]; then
   for group_file in "${POST_APP_GROUP_FILES[@]}"; do
     while IFS= read -r target; do
       [ "${target%%:*}" = worker ] || continue
       worker_host="${target#*:}"
       admission_log="$LOG_DIR/worker-${worker_host//[^A-Za-z0-9_.-]/_}-admission.log"
-      if ! bash "$SCRIPT_DIR/deploy-worker-admission.sh" "$worker_host" "$SSH_KEY" >"$admission_log" 2>&1; then
+      if ! WORKER_ADMISSION_RECLAIM=1 bash "$SCRIPT_DIR/deploy-worker-admission.sh" "$worker_host" "$SSH_KEY" "$TAG" >"$admission_log" 2>&1; then
         echo "ERROR: worker admission failed; no fleet deployment was started. Inspect private admission logs." >&2
         if [ "${DEPLOY_GHCR_REQUIRED:-}" = 1 ]; then exit 44; fi
         exit 1

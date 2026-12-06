@@ -601,6 +601,29 @@ func (s *NodeStore) RetainActiveExecutorImages(ctx context.Context, params Retai
 	return tag.RowsAffected(), nil
 }
 
+// ListRetainedImages returns the distinct image references that worker image
+// collection must keep. It reads expiry against the database clock, so rows
+// past expires_at stop protecting images even before
+// ReleaseExpiredImageRetention marks them inactive.
+// lint:allow-no-orgid reason="worker image retention is cluster-scoped infrastructure state"
+func (s *NodeStore) ListRetainedImages(ctx context.Context) ([]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT image
+		FROM worker_image_retention
+		WHERE active = true
+		  AND expires_at > now()
+		  AND image <> ''
+		ORDER BY image`)
+	if err != nil {
+		return nil, fmt.Errorf("list retained worker images: %w", err)
+	}
+	images, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("scan retained worker images: %w", err)
+	}
+	return images, nil
+}
+
 // ReleaseExpiredImageRetention marks expired image retention rows inactive.
 // lint:allow-no-orgid reason="worker image retention is cluster-scoped infrastructure state"
 func (s *NodeStore) ReleaseExpiredImageRetention(ctx context.Context, now time.Time) (int64, error) {

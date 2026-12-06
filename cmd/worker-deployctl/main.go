@@ -81,6 +81,12 @@ func main() {
 		runRetainImages(ctx, store, os.Args[2:])
 	case "release-retained-images":
 		runReleaseRetainedImages(ctx, store, os.Args[2:])
+	case "retained-images":
+		output, jsonOut, err := retainedImages(ctx, store, os.Args[2:])
+		if err != nil {
+			exitErr("%v", err)
+		}
+		writeOutput(output, jsonOut)
 	case "wave":
 		runWave(ctx, db.NewWorkerDeployWaveStore(pool), os.Args[2:])
 	default:
@@ -790,7 +796,7 @@ func writeOutput(v any, jsonOut bool) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: worker-deployctl preflight|preview-auth-check|mark-draining|resume|status|impact|retire-ready|seal-retirement|expire-budget|extend-drain|retain-images|release-retained-images|force-maintenance|wave [flags]")
+	fmt.Fprintln(os.Stderr, "usage: worker-deployctl preflight|preview-auth-check|mark-draining|resume|status|impact|retire-ready|seal-retirement|expire-budget|extend-drain|retain-images|release-retained-images|retained-images|force-maintenance|wave [flags]")
 }
 
 func exitErr(format string, args ...any) {
