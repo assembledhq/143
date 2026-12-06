@@ -546,7 +546,7 @@ if [ "$ROLE" = "app" ]; then
   scp "${SCP_OPTS[@]}" "$PROJECT_DIR/Dockerfile.caddy" root@"$HOST":/opt/143/
 fi
 scp "${SCP_OPTS[@]}" -r "$PROJECT_DIR/deploy" root@"$HOST":/opt/143/
-ssh "${SSH_OPTS[@]}" root@"$HOST" "chown -R deploy:deploy /opt/143 && chmod +x /opt/143/deploy/scripts/configure-docker-daemon.sh /opt/143/deploy/scripts/install-log-rotation.sh /opt/143/deploy/scripts/install-docker-dns.sh /opt/143/deploy/scripts/install-tailscale.sh /opt/143/deploy/scripts/reconcile-worker-host.sh /opt/143/deploy/scripts/sandbox-firewall.sh /opt/143/deploy/scripts/sandbox-netpolicy.sh"
+ssh "${SSH_OPTS[@]}" root@"$HOST" "chown -R deploy:deploy /opt/143 && chmod +x /opt/143/deploy/scripts/configure-docker-daemon.sh /opt/143/deploy/scripts/install-log-rotation.sh /opt/143/deploy/scripts/install-syslog-limits.sh /opt/143/deploy/scripts/install-docker-dns.sh /opt/143/deploy/scripts/install-tailscale.sh /opt/143/deploy/scripts/reconcile-worker-host.sh /opt/143/deploy/scripts/sandbox-firewall.sh /opt/143/deploy/scripts/sandbox-netpolicy.sh"
 
 # Step 2a: Configure Docker daemon hardening in one pass BEFORE step 5
 # starts services. This pins bounded json-file logs and multi-provider DNS
@@ -564,6 +564,16 @@ case "$ROLE" in
 esac
 ssh "${SSH_OPTS[@]}" root@"$HOST" "/opt/143/deploy/scripts/configure-docker-daemon.sh --log-max-size $LOG_MAX_SIZE --log-max-file 5 --dns 1.1.1.1 8.8.8.8 9.9.9.9"
 wait_for_docker_daemon
+
+# Step 2a (workers): Bound the host's /var/log/syslog (logrotate size cap, hourly
+# logrotate timer, rsyslog per-process rate limit) so a dockerd warning flood
+# cannot fill the disk. It never restarts Docker. Routine deploys keep it in
+# place through install-log-rotation.sh --host-syslog.
+if [ "$ROLE" = "worker" ]; then
+  if ! ssh "${SSH_OPTS[@]}" root@"$HOST" "/opt/143/deploy/scripts/install-syslog-limits.sh"; then
+    echo "WARNING: host syslog limits were not fully applied on $HOST; the next worker deploy retries them."
+  fi
+fi
 
 # Optional Tailscale enrollment. This runs before worker identity resolution
 # so a new west-region worker can use WORKER_PRIVATE_IP_SOURCE=tailscale and
