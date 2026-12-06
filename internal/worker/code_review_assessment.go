@@ -292,6 +292,17 @@ func submitFullReviewWithAssessment(ctx context.Context, stores *Stores, service
 			if freshnessErr == nil && decision == models.CodeReviewDecisionApproved {
 				freshnessErr = verifyFullAssessmentApproval(lockCtx, lockedReviews, stores, services, job, fresh)
 			}
+			if freshnessErr == nil {
+				// Check after the GitHub reads and before send intent commits. A
+				// withdrawn waiver takes the changed-inputs path: an unsent
+				// attempt is superseded and requeued, an uncertain one reconciles.
+				if err := confirmCodeReviewSizeLimitOverride(lockCtx, lockDB, job.OrgID, codeReviewApprovalNeedsOverrideRecheck(decision, job)); err != nil {
+					if !errors.Is(err, errCodeReviewSizeLimitOverrideWithdrawn) {
+						return codereviewsvc.SubmitReviewResult{}, false, err
+					}
+					freshnessErr = fmt.Errorf("%w: %w", errFullAssessmentInputsChanged, err)
+				}
+			}
 			if err := freshnessErr; err != nil {
 				if !errors.Is(err, errFullAssessmentInputsChanged) && !errors.Is(err, codereviewsvc.ErrAssessmentReuseUnavailable) && !errors.Is(err, errFullAssessmentFreshnessInconclusive) {
 					return codereviewsvc.SubmitReviewResult{}, false, err

@@ -1163,12 +1163,14 @@ func codeReviewApprovalNeedsOverrideRecheck(decision models.CodeReviewDecision, 
 }
 
 // confirmCodeReviewSizeLimitOverride fails closed when overrides were turned off
-// while a review that relies on a pull request waiver was running.
-func confirmCodeReviewSizeLimitOverride(ctx context.Context, stores *Stores, decision models.CodeReviewDecision, job runCodeReviewPayload) error {
-	if !codeReviewApprovalNeedsOverrideRecheck(decision, job) {
+// while a review that relies on a pull request waiver was running. It must run
+// on the publication transaction: the shared policy lock it takes holds off
+// policy saves until the send finishes.
+func confirmCodeReviewSizeLimitOverride(ctx context.Context, tx db.DBTX, orgID uuid.UUID, usesWaiver bool) error {
+	if !usesWaiver {
 		return nil
 	}
-	allowed, err := codeReviewSizeLimitOverrideAllowedNow(ctx, stores, job.OrgID)
+	allowed, err := db.NewCodeReviewStore(tx).SizeLimitOverrideAllowedForPublication(ctx, orgID)
 	if err != nil {
 		return err
 	}
@@ -5349,6 +5351,13 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 	var result codereviewsvc.SubmitReviewResult
 	var reconciled bool
 	err = stores.CodeReviews.RunWithGitHubPublicationLock(ctx, job.OrgID, job.PullRequestID, func(lockCtx context.Context, tx db.DBTX) error {
+		// Assessment publications check the waiver themselves, before they
+		// commit send intent, so a denied first attempt stays unsent.
+		if preSubmit == nil {
+			if err := confirmCodeReviewSizeLimitOverride(lockCtx, tx, job.OrgID, codeReviewApprovalNeedsOverrideRecheck(decision, job)); err != nil {
+				return err
+			}
+		}
 		if preSubmit != nil {
 			var preSubmitErr error
 			result, reconciled, preSubmitErr = preSubmit(lockCtx, tx, submitRequest)
@@ -5358,9 +5367,6 @@ func submitCodeReviewToGitHubWithOptions(ctx context.Context, stores *Stores, se
 			if reconciled {
 				return nil
 			}
-		}
-		if err := confirmCodeReviewSizeLimitOverride(lockCtx, stores, decision, job); err != nil {
-			return err
 		}
 		var submitErr error
 		result, submitErr = services.CodeReviews.SubmitReview(lockCtx, submitRequest)
