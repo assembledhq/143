@@ -658,10 +658,25 @@ type PRAuthInterceptDetails = {
 // create-PR-only fields. Create/push prompts may come from backend auth
 // interception or be synthesized from the current GitHub status before the
 // backend has rejected the action.
+// The changeset a pull request action was submitted against. The auth prompt
+// keeps it so its app-mode fallback acts on the same pull request even if the
+// user selected another one while the first request was in flight.
+type PRActionTarget = { changesetID?: string };
+
+type CreatePRActionOptions = {
+  draft?: boolean;
+  authorMode?: PRAuthorMode;
+  resumeToken?: string;
+  mergeWhenReady?: boolean;
+  target?: PRActionTarget;
+};
+
+type PushChangesActionOptions = { authorMode?: PRAuthorMode; resumeToken?: string; target?: PRActionTarget };
+
 type PRAuthPromptState =
-  | ({ purpose: "create_pr"; mergeWhenReady?: boolean } & PRAuthInterceptDetails)
+  | ({ purpose: "create_pr"; mergeWhenReady?: boolean; target: PRActionTarget } & PRAuthInterceptDetails)
   | ({ purpose: "create_branch" } & PRAuthInterceptDetails)
-  | ({ purpose: "push_changes" } & PRAuthInterceptDetails)
+  | ({ purpose: "push_changes"; target: PRActionTarget } & PRAuthInterceptDetails)
   | { purpose: "merge_pr" };
 
 type PRActionErrorState = {
@@ -4081,6 +4096,7 @@ export function SessionDetailContent({ id }: { id: string }) {
   const primaryChangeset = changesets.find((changeset) => changeset.is_primary) ?? changesets[0];
   const [selectedChangesetID, setSelectedChangesetID] = useState<string | null>(changesetParam);
   const selectedChangeset = changesets.find((changeset) => changeset.id === selectedChangesetID) ?? primaryChangeset;
+  const selectedPRActionTarget = useMemo<PRActionTarget>(() => ({ changesetID: selectedChangeset?.id }), [selectedChangeset?.id]);
   const selectedLocalPRActionError = localPRActionError &&
     (!localPRActionError.changesetID || localPRActionError.changesetID === selectedChangeset?.id) &&
     (!localPRActionError.changesetUpdatedAt ||
@@ -4161,6 +4177,9 @@ export function SessionDetailContent({ id }: { id: string }) {
     onError: (error) => toast.error(error instanceof Error ? error.message : "Preview could not be started"),
   });
   const selectedIsPrimary = selectedChangeset?.is_primary !== false;
+  // Accepting a split abandons the original changeset but leaves its pull
+  // request open on GitHub with the unsplit diff, so it offers no PR actions.
+  const selectedIsAbandoned = selectedChangeset?.status === "abandoned";
   selectedIsPrimaryRef.current = selectedIsPrimary;
   // The primary changeset keeps the legacy null-tolerant PR lookup: sending a
   // changeset_id would route the backend to GetByChangesetID, which cannot
@@ -5108,14 +5127,18 @@ export function SessionDetailContent({ id }: { id: string }) {
   }, [githubPRParam, setGithubPRParam, setResumePRParam, setResumeActionParam]);
 
   const createPRMutation = useMutation({
-    mutationFn: (options?: { draft?: boolean; authorMode?: PRAuthorMode; resumeToken?: string; mergeWhenReady?: boolean }) =>
-      api.sessions.createPR(id, selectedChangeset ? { ...options, changesetId: selectedChangeset.id } : options),
-    onMutate: () => {
+    mutationFn: (options?: CreatePRActionOptions) => {
+      const { changesetID } = options?.target ?? selectedPRActionTarget;
+      return api.sessions.createPR(id, changesetID ? { ...options, changesetId: changesetID } : options);
+    },
+    onMutate: (options) => {
       setLocalPRActionError(null);
       setLocalPRState("submitting");
+      const target = options?.target ?? selectedPRActionTarget;
       return {
-        changesetID: selectedChangeset?.id,
-        changesetUpdatedAt: selectedChangeset?.updated_at,
+        target,
+        changesetID: target.changesetID,
+        changesetUpdatedAt: changesets.find((changeset) => changeset.id === target.changesetID)?.updated_at,
       };
     },
     onSuccess: (data, options) => {
@@ -5134,7 +5157,12 @@ export function SessionDetailContent({ id }: { id: string }) {
         isPRAuthInterceptDetails(err.details)) {
         setLocalPRState("idle");
         setLocalPRActionError(null);
-        setPRAuthPrompt({ ...err.details, purpose: "create_pr", mergeWhenReady: options?.mergeWhenReady || err.details.merge_when_ready === true });
+        setPRAuthPrompt({
+          ...err.details,
+          purpose: "create_pr",
+          mergeWhenReady: options?.mergeWhenReady || err.details.merge_when_ready === true,
+          target: context?.target ?? selectedPRActionTarget,
+        });
         clearPRResumeParams();
         return;
       }
@@ -5197,7 +5225,7 @@ export function SessionDetailContent({ id }: { id: string }) {
     },
   });
 
-  const submitCreatePR = useCallback((options?: { draft?: boolean; authorMode?: PRAuthorMode; resumeToken?: string; mergeWhenReady?: boolean }) => {
+  const submitCreatePR = useCallback((options?: CreatePRActionOptions) => {
     createPRMutation.mutate(options);
   }, [createPRMutation]);
 
@@ -5244,28 +5272,41 @@ export function SessionDetailContent({ id }: { id: string }) {
     : reviewUnavailableReason;
 
   const pushChangesMutation = useMutation({
-    mutationFn: (options?: { authorMode?: PRAuthorMode; resumeToken?: string }) =>
-      api.sessions.pushChangesToPR(id, { ...options, changesetId: selectedChangeset?.id }),
-    onMutate: () => {
+    mutationFn: (options?: PushChangesActionOptions) =>
+      api.sessions.pushChangesToPR(id, { ...options, changesetId: (options?.target ?? selectedPRActionTarget).changesetID }),
+    onMutate: (options) => {
       setLocalPushActionError(null);
       setLocalPushState("submitting");
+      const target = options?.target ?? selectedPRActionTarget;
+      return {
+        target,
+        targetsSplit: changesets.find((changeset) => changeset.id === target.changesetID)?.is_primary === false,
+      };
     },
-    onSuccess: (_data, options) => {
+    onSuccess: (_data, options, context) => {
       setLocalPushActionError(null);
-      setLocalPushState("queued");
-      markSessionActionInFlight("pr_push_state");
+      if (context?.targetsSplit) {
+        // Only primary pushes move the session's pr_push_state, so waiting on
+        // it would leave a split push spinning after it lands. The split's own
+        // has_unpushed_changes refreshes with the session.
+        setLocalPushState("idle");
+        toast.success("Push queued");
+      } else {
+        setLocalPushState("queued");
+        markSessionActionInFlight("pr_push_state");
+      }
       if (options?.resumeToken) {
         clearPRResumeParams();
       }
       queryClient.invalidateQueries({ queryKey: ["session", id] });
     },
-    onError: (err, options) => {
+    onError: (err, options, context) => {
       if (err instanceof ApiError &&
         (err.code === "GITHUB_PR_AUTHORSHIP_REQUIRED" || err.code === "GITHUB_PR_AUTHORSHIP_REAUTH_REQUIRED") &&
         isPRAuthInterceptDetails(err.details)) {
         setLocalPushState("idle");
         setLocalPushActionError(null);
-        setPRAuthPrompt({ ...err.details, purpose: "push_changes" });
+        setPRAuthPrompt({ ...err.details, purpose: "push_changes", target: context?.target ?? selectedPRActionTarget });
         clearPRResumeParams();
         return;
       }
@@ -5274,6 +5315,7 @@ export function SessionDetailContent({ id }: { id: string }) {
       setLocalPushActionError({
         code: err instanceof ApiError ? err.code : undefined,
         message: msg,
+        changesetID: context?.target.changesetID,
       });
       if (options?.resumeToken) {
         clearPRResumeParams();
@@ -5309,9 +5351,24 @@ export function SessionDetailContent({ id }: { id: string }) {
     },
   });
 
+  // A split pull request pushes from its own worktree, so its unpushed state
+  // and push source live on the changeset; the primary's live on the session.
+  // The source a split acceptance abandoned, or a split never materialized,
+  // has neither and nothing to push.
+  const selectedCanPush = !selectedChangeset ||
+    (selectedChangeset.status !== "abandoned" && (selectedChangeset.is_primary || !!selectedChangeset.worktree_path));
+  const selectedHasUnpushedChanges = selectedCanPush && (selectedChangeset?.worktree_path
+    ? !!selectedChangeset.has_unpushed_changes
+    : !!session?.has_unpushed_changes);
+  const selectedHasPushSource = selectedChangeset?.worktree_path ? true : hasSnapshot;
+
   useEffect(() => {
     if (!resumePRParam) return;
     if (resumeAttemptRef.current === resumePRParam) return;
+    // A resume bound to a split pull request comes back with it in the
+    // changeset param. Wait until it is selected: the backend rejects a
+    // replay that resolves to any other pull request.
+    if (changesetParam && selectedChangeset?.id !== changesetParam) return;
     // Prefer the action recorded in the resume_action URL param: it was
     // signed into the resume token at the originating endpoint and forwarded
     // by the OAuth callback, so the replay is deterministic regardless of
@@ -5325,7 +5382,7 @@ export function SessionDetailContent({ id }: { id: string }) {
           ? "create_branch"
         : resumeActionParam === "create_pr"
           ? "create_pr"
-          : hasPR && prStatus === "open" && !!session?.has_unpushed_changes
+          : hasPR && prStatus === "open" && selectedHasUnpushedChanges
             ? "push_changes"
             : "create_pr";
     if (action === "push_changes") {
@@ -5335,8 +5392,8 @@ export function SessionDetailContent({ id }: { id: string }) {
       // running would land an immediate 409 (or stale-snapshot error). The
       // effect re-runs when these dependencies flip, so the replay still
       // happens — just on the next tick when the session is actually ready.
-      const pushAvailable = hasPR && prStatus === "open" && !!session?.has_unpushed_changes;
-      if (!pushAvailable || !hasSnapshot || isRunning || !builderReviewAllowsPR) return;
+      const pushAvailable = hasPR && prStatus === "open" && selectedHasUnpushedChanges;
+      if (!pushAvailable || !selectedHasPushSource || isRunning || !builderReviewAllowsPR) return;
       resumeAttemptRef.current = resumePRParam;
       pushChangesMutation.mutate({ authorMode: "user", resumeToken: resumePRParam });
       return;
@@ -5350,7 +5407,7 @@ export function SessionDetailContent({ id }: { id: string }) {
     if (!canCreatePR) return;
     resumeAttemptRef.current = resumePRParam;
     createPRMutation.mutate({ authorMode: "user", resumeToken: resumePRParam });
-  }, [builderReviewAllowsPR, canCreateBranch, canCreatePR, createBranchMutation, createPRMutation, hasPR, hasSnapshot, isRunning, prStatus, pushChangesMutation, resumeActionParam, resumePRParam, session?.has_unpushed_changes]);
+  }, [builderReviewAllowsPR, canCreateBranch, canCreatePR, changesetParam, createBranchMutation, createPRMutation, hasPR, isRunning, prStatus, pushChangesMutation, resumeActionParam, resumePRParam, selectedChangeset?.id, selectedHasPushSource, selectedHasUnpushedChanges]);
 
   const diffStats = useMemo(() => {
     const stats = session?.diff_stats ?? sessionDiffPayload?.diff_stats;
@@ -6283,20 +6340,31 @@ export function SessionDetailContent({ id }: { id: string }) {
   }, []);
 
   const ghBlocked = ghStatus?.pr_authorship_mode === "user_required" && !ghStatus?.connected;
+  // The session's push state and error describe the primary's pull request;
+  // split pushes never write them. A split's action bar must not show the
+  // primary's push progress or offer its branch recovery, which would run in
+  // the primary workspace.
+  const selectedPushState = selectedIsPrimary ? session?.pr_push_state : undefined;
+  const selectedPushError = selectedIsPrimary ? session?.pr_push_error : undefined;
+  const selectedPushErrorCode = selectedIsPrimary ? session?.pr_push_error_code : undefined;
+  const selectedLocalPushActionError = localPushActionError &&
+    (!localPushActionError.changesetID || localPushActionError.changesetID === selectedChangeset?.id)
+    ? localPushActionError
+    : null;
   const pushBranchDiverged =
-    session?.pr_push_error_code === "branch_diverged" ||
-    localPushActionError?.code === "PR_BRANCH_DIVERGED";
+    selectedPushErrorCode === "branch_diverged" ||
+    selectedLocalPushActionError?.code === "PR_BRANCH_DIVERGED";
 
   const createPRFromKeyboard = useCallback(() => {
     if (localPRState !== "idle" || createPRMutation.isPending) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "create_pr" });
+      setPRAuthPrompt({ purpose: "create_pr", target: selectedPRActionTarget });
       return;
     }
     submitCreatePR(undefined);
-  }, [createPRMutation.isPending, ghBlocked, localPRState, submitCreatePR]);
+  }, [createPRMutation.isPending, ghBlocked, localPRState, selectedPRActionTarget, submitCreatePR]);
 
   const createBranch = useCallback(() => {
     if (localBranchState !== "idle" || createBranchMutation.isPending || !canCreateBranch) {
@@ -6314,11 +6382,11 @@ export function SessionDetailContent({ id }: { id: string }) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "create_pr", mergeWhenReady: true });
+      setPRAuthPrompt({ purpose: "create_pr", mergeWhenReady: true, target: selectedPRActionTarget });
       return;
     }
     submitCreatePR({ mergeWhenReady: true });
-  }, [canCreatePR, createPRMutation.isPending, ghBlocked, localPRState, submitCreatePR]);
+  }, [canCreatePR, createPRMutation.isPending, ghBlocked, localPRState, selectedPRActionTarget, submitCreatePR]);
 
   const pushChangesFromKeyboard = useCallback(() => {
     if (localPushState !== "idle" || pushChangesMutation.isPending || continueFromPRBranchMutation.isPending) {
@@ -6329,11 +6397,11 @@ export function SessionDetailContent({ id }: { id: string }) {
       return;
     }
     if (ghBlocked) {
-      setPRAuthPrompt({ purpose: "push_changes" });
+      setPRAuthPrompt({ purpose: "push_changes", target: selectedPRActionTarget });
       return;
     }
     pushChangesMutation.mutate(undefined);
-  }, [continueFromPRBranchMutation, ghBlocked, localPushState, pushBranchDiverged, pushChangesMutation]);
+  }, [continueFromPRBranchMutation, ghBlocked, localPushState, pushBranchDiverged, pushChangesMutation, selectedPRActionTarget]);
 
   const viewPRFromKeyboard = useCallback(() => {
     if (!selectedPR?.github_pr_url) {
@@ -6383,9 +6451,9 @@ export function SessionDetailContent({ id }: { id: string }) {
       canCreate: canCreatePR && localPRState === "idle" && !createPRMutation.isPending,
       canView: !!selectedPR?.github_pr_url,
       canPush: selectedIsPrimary && !prHealthActionsBlocked && canShipPR && builderReviewAllowsPR && !builderTargetUnreviewable && hasPR && prStatus === "open" && !!session?.has_unpushed_changes && hasSnapshot && !isRunning && localPushState === "idle" && !pushChangesMutation.isPending && !continueFromPRBranchMutation.isPending,
-      canFixTests: !prHealthActionsBlocked && canManagePR && hasRepairableFailedChecks(prHealth) && pendingPRAction === null,
-      canResolveConflicts: !prHealthActionsBlocked && canManagePR && !!prHealth?.can_resolve_conflicts && pendingPRAction === null,
-      canMerge: !prHealthActionsBlocked && canManagePR && prHealthAllowsMerge(prHealth) && pendingPRAction === null,
+      canFixTests: selectedIsPrimary && !prHealthActionsBlocked && canManagePR && hasRepairableFailedChecks(prHealth) && pendingPRAction === null,
+      canResolveConflicts: selectedIsPrimary && !prHealthActionsBlocked && canManagePR && !!prHealth?.can_resolve_conflicts && pendingPRAction === null,
+      canMerge: !selectedIsAbandoned && !prHealthActionsBlocked && canManagePR && prHealthAllowsMerge(prHealth) && pendingPRAction === null,
       onCreate: createPRFromKeyboard,
       onView: viewPRFromKeyboard,
       onPush: pushChangesFromKeyboard,
@@ -6465,7 +6533,10 @@ export function SessionDetailContent({ id }: { id: string }) {
     : null;
   const requestSelectedChangesetRecovery = () => {
     if (!selectedChangeset || !selectedChangesetRecoveryMessage) return;
-    setComposerChangesetID(selectedChangeset.id);
+    // Only split pull requests have their own worktree; the agent edits the
+    // primary in the session workspace, and the message API rejects a target
+    // changeset that has no worktree.
+    setComposerChangesetID(selectedBranchChangesetID ?? null);
     setComposerMessage(selectedChangesetRecoveryMessage);
     focusComposerFromKeyboard();
   };
@@ -6528,7 +6599,7 @@ export function SessionDetailContent({ id }: { id: string }) {
   // alongside Resolve conflicts / Fix tests / Merge so all PR-level
   // actions live in one place, while still hiding Push changes when the
   // latest session head already matches the remote PR branch.
-  const pushState = session.pr_push_state;
+  const pushState = selectedPushState;
   const queueingPush = localPushState === "submitting";
   const pushingChanges =
     (localPushState === "queued" && pushState !== "failed" && pushState !== "succeeded") ||
@@ -6537,8 +6608,8 @@ export function SessionDetailContent({ id }: { id: string }) {
   const pushAction = derivePushChangesActionState({
     canShipPR,
     hasOpenPR: hasPR && prStatus === "open",
-    hasUnpushedChanges: selectedChangeset?.worktree_path ? !!selectedChangeset.has_unpushed_changes : !!session.has_unpushed_changes,
-    hasSnapshot: selectedChangeset?.worktree_path ? true : hasSnapshot,
+    hasUnpushedChanges: selectedHasUnpushedChanges,
+    hasSnapshot: selectedHasPushSource,
     isRunning,
     builderReviewAllowsPR,
     builderTargetUnreviewable,
@@ -6549,10 +6620,10 @@ export function SessionDetailContent({ id }: { id: string }) {
     queueingPush,
     pushingChanges,
     pushState,
-    pushError: session.pr_push_error,
-    pushErrorCode: session.pr_push_error_code,
-    localError: localPushActionError?.message,
-    localErrorCode: localPushActionError?.code,
+    pushError: selectedPushError,
+    pushErrorCode: selectedPushErrorCode,
+    localError: selectedLocalPushActionError?.message,
+    localErrorCode: selectedLocalPushActionError?.code,
   });
   const showPushAction = pushAction.visible;
   const pushActionLabel = pushAction.label;
@@ -6625,7 +6696,19 @@ export function SessionDetailContent({ id }: { id: string }) {
   const detailActionIconSize = isMobileReviewViewport ? "icon-xs" : "icon-sm";
   // The PR summary leads the Overview column so actionable publication state
   // stays ahead of the agent's result summary.
-  const prOverviewSection = !pullRequestId ? null : prStatus === "open" ? (
+  const prOverviewSection = !pullRequestId ? null : prStatus === "open" && selectedIsAbandoned ? (
+    <section className="space-y-1.5" data-slot="pr-abandoned-section">
+      <SectionHeading
+        iconSlot="pr-abandoned-icon"
+        icon={<AlertTriangle className="h-4 w-4" />}
+        iconClassName="text-muted-foreground"
+        title={prNumber ? `PR #${prNumber} replaced by the split` : "PR replaced by the split"}
+      />
+      <p className="text-xs text-muted-foreground">
+        The accepted split replaced this pull request, which still contains the unsplit changes. Close it on GitHub; 143 will not push to or merge it.
+      </p>
+    </section>
+  ) : prStatus === "open" ? (
     prHealth ? (
       <PRHealthBanner
         health={prHealth}
@@ -6635,6 +6718,7 @@ export function SessionDetailContent({ id }: { id: string }) {
         repairError={repairActionError}
         mergeAuthRequired={ghBlocked}
         mergeWhenReadyPending={pendingMergeWhenReady}
+        canRepair={selectedIsPrimary}
         onFixTests={() => startRepairMutation.mutate({ action: "fix_tests", pushChanges: true })}
         onFixTestsWithoutPushing={() => startRepairMutation.mutate({ action: "fix_tests", pushChanges: false })}
         onResolveConflicts={() => startRepairMutation.mutate({ action: "resolve_conflicts", pushChanges: true })}
@@ -6661,7 +6745,7 @@ export function SessionDetailContent({ id }: { id: string }) {
           label: pushActionLabel,
           disabled: pushActionDisabled,
           spinning: pushActionSpinning || (pushActionRequiresBranchSync && continueFromPRBranchMutation.isPending),
-          showError: pushState === "failed" || !!localPushActionError,
+          showError: pushState === "failed" || !!selectedLocalPushActionError,
           title: pushActionTitle,
           onClick: () => {
             if (pushActionRequiresBranchSync) {
@@ -7867,7 +7951,7 @@ export function SessionDetailContent({ id }: { id: string }) {
                 onClick={(event) => {
                   event.preventDefault();
                   setPRAuthPrompt(null);
-                  createPRMutation.mutate({ authorMode: "app", mergeWhenReady: prAuthPrompt.mergeWhenReady });
+                  createPRMutation.mutate({ authorMode: "app", mergeWhenReady: prAuthPrompt.mergeWhenReady, target: prAuthPrompt.target });
                 }}
               >
                 Create as 143
@@ -7878,7 +7962,7 @@ export function SessionDetailContent({ id }: { id: string }) {
                 onClick={(event) => {
                   event.preventDefault();
                   setPRAuthPrompt(null);
-                  pushChangesMutation.mutate({ authorMode: "app" });
+                  pushChangesMutation.mutate({ authorMode: "app", target: prAuthPrompt.target });
                 }}
               >
                 Push as 143

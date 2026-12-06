@@ -1431,14 +1431,36 @@ func (h *SessionHandler) PublishChangesetStack(w http.ResponseWriter, r *http.Re
 		return
 	}
 	active := 0
+	unmaterialized := false
 	for _, changeset := range changesets {
 		if changeset.Status == models.ChangesetStatusAbandoned || changeset.Status == models.ChangesetStatusMerged {
 			continue
 		}
 		active++
+		if !changeset.IsPrimary && changeset.WorktreePath == nil {
+			unmaterialized = true
+		}
 	}
 	if active == 0 {
 		writeError(w, r, http.StatusConflict, "EMPTY_STACK", "the session has no publishable pull requests")
+		return
+	}
+	// Until a split is accepted, and every other changeset has its own
+	// worktree, the primary still holds the whole unsplit diff. Publishing now
+	// could open a pull request for files meant for another changeset or for
+	// omission, so refuse before recording any intent. A planned child exists
+	// before its split plan does, so the draft check alone does not cover it.
+	if unmaterialized {
+		writeError(w, r, http.StatusConflict, "CHANGESET_NOT_MATERIALIZED", "materialize every pull request in the stack before publishing it")
+		return
+	}
+	draftSplit, err := h.changesetStore.HasDraftSplit(r.Context(), orgID, sessionID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "SPLIT_STATUS_FAILED", "failed to load split status", err)
+		return
+	}
+	if draftSplit {
+		writeError(w, r, http.StatusConflict, "SPLIT_NOT_ACCEPTED", "accept the split before publishing the stack")
 		return
 	}
 	var req struct {
@@ -2817,24 +2839,33 @@ func (h *SessionHandler) streamLogsViaRedis(ctx context.Context, sw *sse.Writer,
 	}
 }
 
-func (h *SessionHandler) sessionStatusPayload(ctx context.Context, orgID uuid.UUID, session models.Session) models.SessionDetail {
-	detail := models.SessionDetail{
+// sessionStatusEvent is the payload of the session stream's status and done
+// events. The session detail page spreads it over its cached SessionDetail, so
+// it must not carry detail fields this payload does not load (changesets,
+// publications and so on): an empty value would wipe what GET returned.
+type sessionStatusEvent struct {
+	models.Session
+	Threads []models.SessionThread `json:"threads"`
+}
+
+func (h *SessionHandler) sessionStatusPayload(ctx context.Context, orgID uuid.UUID, session models.Session) sessionStatusEvent {
+	payload := sessionStatusEvent{
 		Session: session,
 		Threads: []models.SessionThread{},
 	}
 	if h.threadStore == nil {
-		return detail
+		return payload
 	}
 	threads, err := h.threadStore.ListBySession(ctx, orgID, session.ID)
 	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Str("session_id", session.ID.String()).Msg("failed to load threads for session SSE status")
-		return detail
+		return payload
 	}
 	if threads == nil {
-		return detail
+		return payload
 	}
-	detail.Threads = threads
-	return detail
+	payload.Threads = threads
+	return payload
 }
 
 func (h *SessionHandler) catchUpLogs(ctx context.Context, orgID, runID uuid.UUID, lastEventID string) ([]models.SessionLog, error) {
@@ -3300,6 +3331,7 @@ func (h *SessionHandler) CreatePR(w http.ResponseWriter, r *http.Request) {
 		ResumeExpiredMessage: "GitHub authorization completed, but the PR resume request expired. Please click Create PR again.",
 		Draft:                req.Draft,
 		MergeWhenReady:       req.MergeWhenReady,
+		Changeset:            &targetChangeset,
 	}) {
 		return
 	}
@@ -3583,6 +3615,14 @@ func (h *SessionHandler) PushChangesToPR(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusConflict, "RESTACK_CONFIRMATION_REQUIRED", "review and confirm the restack delta before pushing this pull request")
 		return
 	}
+	// Only the primary pushes from the session workspace; any other target
+	// pushes from its own worktree. The source a split acceptance abandoned,
+	// or a split never materialized, has none, and dispatching it without its
+	// ID would push to the current primary's pull request instead.
+	if targetChangeset.Status == models.ChangesetStatusAbandoned || (!targetChangeset.IsPrimary && targetChangeset.WorktreePath == nil) {
+		writeError(w, r, http.StatusConflict, "CHANGESET_NOT_PUSHABLE", "this pull request has no branch to push from; select an active pull request")
+		return
+	}
 
 	if targetChangeset.IsPrimary && session.PRPushState == models.PRPushStateFailed &&
 		session.PRPushErrorCode == models.PRPushErrorCodeBranchDiverged {
@@ -3672,6 +3712,7 @@ func (h *SessionHandler) PushChangesToPR(w http.ResponseWriter, r *http.Request)
 		// exists. Leaving it nil keeps the resume claim minimal.
 		ActionDescription:    "push these changes",
 		ResumeExpiredMessage: "GitHub authorization completed, but the resume request expired. Please click Push changes again.",
+		Changeset:            &targetChangeset,
 	}) {
 		return
 	}

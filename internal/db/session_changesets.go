@@ -876,6 +876,19 @@ func (s *SessionChangesetStore) replaceSplitPaths(ctx context.Context, orgID, se
 	return nil
 }
 
+// HasDraftSplit reports whether the session has a split plan that has not been
+// accepted. Until it is, the primary still holds the whole unsplit diff.
+func (s *SessionChangesetStore) HasDraftSplit(ctx context.Context, orgID, sessionID uuid.UUID) (bool, error) {
+	var draft bool
+	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM session_changeset_split_plans
+		WHERE org_id = @org_id AND session_id = @session_id AND status = 'draft')`, pgx.NamedArgs{
+		"org_id": orgID, "session_id": sessionID,
+	}).Scan(&draft); err != nil {
+		return false, fmt.Errorf("check draft changeset split: %w", err)
+	}
+	return draft, nil
+}
+
 func (s *SessionChangesetStore) GetSplitStatus(ctx context.Context, orgID, sessionID uuid.UUID) (models.ChangesetSplitStatus, error) {
 	status := models.ChangesetSplitStatus{
 		SourcePaths:     []string{},

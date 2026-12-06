@@ -863,15 +863,15 @@
     {
       "operation": "SessionHandler.CreatePR: M0 syntax-observation boundary/caller",
       "owner": "SessionHandler in internal/api/handlers",
-      "predicate": "AST-observed guards: !errors.Is(prErr, pgx.ErrNoRows) | !h.requirePRAuthOrIntercept(w, r, prAuthInterceptParams{SessionID: sessionID, OrgID: orgID, Session: &session, OrgSettings: orgSettings, AuthorMode: authorMode, ResumeToken: req.ResumeToken, Action: prAuthActionCreatePR, ActionDescription: \"create this pull request\", ResumeExpiredMessage: \"GitHub authorization completed, but the PR resume request expired. Please click Create PR again.\", Draft: req.Draft, MergeWhenReady: req.MergeWhenReady}) | rejectCodeReviewOwnedSession(w, r, h.automationOwners, orgID, sessionID) | switch <conditionless>; case(errors.Is(err, errInvalidChangesetID)); case(errors.Is(err, pgx.ErrNoRows)); default",
+      "predicate": "AST-observed guards: !errors.Is(prErr, pgx.ErrNoRows) | !h.requirePRAuthOrIntercept(w, r, prAuthInterceptParams{SessionID: sessionID, OrgID: orgID, Session: &session, OrgSettings: orgSettings, AuthorMode: authorMode, ResumeToken: req.ResumeToken, Action: prAuthActionCreatePR, ActionDescription: \"create this pull request\", ResumeExpiredMessage: \"GitHub authorization completed, but the PR resume request expired. Please click Create PR again.\", Draft: req.Draft, MergeWhenReady: req.MergeWhenReady, Changeset: &targetChangeset}) | rejectCodeReviewOwnedSession(w, r, h.automationOwners, orgID, sessionID) | switch <conditionless>; case(errors.Is(err, errInvalidChangesetID)); case(errors.Is(err, pgx.ErrNoRows)); default",
       "lock": "No local transaction/lock syntax; trace listed boundary/callee contract, not a resource-only authority.",
       "stale_result": "Syntax-observation wrapper only; no separately proven rejection/settlement result. Trace exact operation contract at its listed root; no generic current-status or stale-settlement authority inferred.",
       "classification": "unfenced-needs-conversion",
       "migration": "M0 observation row, not reviewed mutation authority. Follow exact listed root contract before adapting this wrapper; retain caller transaction/effects and operation-specific policy. No independent writer is implied.",
       "id": "internal/api/handlers/sessions.go:SessionHandler.CreatePR",
-      "source_sha256": "30910d3efefa27159ce33d22fc30e8ec8a7773cb6b0fc76ed9b9b2cc80201229",
+      "source_sha256": "659becb4ee99db813a2ba1681df66fbcb10775ff4c15186538fcb8e38df10dc6",
       "evidence": [
-        "internal/api/handlers/sessions.go:3109",
+        "internal/api/handlers/sessions.go:3118",
         "Discovered: boundary-caller",
         "Boundary/call candidate: db.OpenPRDedupeKey"
       ]

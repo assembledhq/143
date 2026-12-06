@@ -35,6 +35,11 @@ var ErrPullRequestHeadChanged = errors.New("pull request head changed")
 // branch, which would not land the child on the stack's ultimate target.
 var ErrStackParentUnmerged = errors.New("stacked pull request parent is not merged")
 
+// ErrChangesetAbandoned refuses a pull request whose changeset an accepted
+// split replaced: it still carries the unsplit diff, including files the split
+// omitted.
+var ErrChangesetAbandoned = errors.New("pull request was replaced by an accepted split")
+
 // ErrNoMergeMethodAllowed is returned when the repository has all merge
 // methods disabled — a misconfiguration the user must fix on GitHub.
 var ErrNoMergeMethodAllowed = errors.New("no merge method is allowed on this repository")
@@ -91,7 +96,7 @@ func (s *PRService) mergePullRequest(ctx context.Context, orgID, pullRequestID, 
 	if pr.Status != models.PullRequestStatusOpen {
 		return nil, fmt.Errorf("%w: pull request status is %q", ErrPullRequestNotMergeable, pr.Status)
 	}
-	if err := s.ensureStackParentMerged(ctx, pr); err != nil {
+	if err := s.ensureChangesetMergeable(ctx, pr); err != nil {
 		return nil, err
 	}
 
@@ -245,13 +250,18 @@ func (s *PRService) mergePullRequest(ctx context.Context, orgID, pullRequestID, 
 	}, nil
 }
 
-func (s *PRService) ensureStackParentMerged(ctx context.Context, pr models.PullRequest) error {
+// ensureChangesetMergeable refuses a pull request whose changeset an accepted
+// split abandoned, and a stacked child whose parent has not merged yet.
+func (s *PRService) ensureChangesetMergeable(ctx context.Context, pr models.PullRequest) error {
 	if s.changesets == nil || pr.ChangesetID == nil || pr.SessionID == nil {
 		return nil
 	}
 	changeset, err := s.changesets.GetByID(ctx, pr.OrgID, *pr.SessionID, *pr.ChangesetID)
 	if err != nil {
 		return fmt.Errorf("load pull request changeset: %w", err)
+	}
+	if changeset.Status == models.ChangesetStatusAbandoned {
+		return ErrChangesetAbandoned
 	}
 	if changeset.StackedOnChangesetID == nil {
 		return nil
