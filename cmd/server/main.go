@@ -1391,6 +1391,7 @@ func configureExecutorContainerGC(svc *worker.Services, cfg *config.Config, pool
 		BatchSize:   cfg.SessionExecutorGCBatchSize,
 		Timeout:     cfg.SessionExecutorGCTimeout,
 		ListTimeout: cfg.SessionExecutorGCListTimeout,
+		NodeID:      cfg.NodeID,
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("configure executor container retention: %w", err)

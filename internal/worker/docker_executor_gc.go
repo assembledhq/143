@@ -38,6 +38,24 @@ type ExecutorContainerGCConfig struct {
 	// grows with the stopped-container backlog, so it must not consume the
 	// pass deadline: once it did, a large backlog failed every pass and grew.
 	ListTimeout time.Duration
+	// NodeID labels pass summaries so stall alerts group by worker host rather
+	// than by whichever worker generations happen to be running there.
+	NodeID string
+}
+
+// Messages for the per-pass summary. Production alerts match them exactly.
+const (
+	executorGCPassCompletedMsg = "executor container retention pass completed"
+	executorGCPassFailedMsg    = "executor container retention pass failed; later passes will retry"
+)
+
+// executorGCPass counts one pass's progress so a growing backlog, or a pass
+// that removes nothing, is visible in logs whether or not the pass failed.
+type executorGCPass struct {
+	exitedExecutors int
+	examined        int
+	candidates      int
+	removed         int
 }
 
 // ExecutorContainerGC removes only old, stopped executor containers with
@@ -73,9 +91,7 @@ func (g *ExecutorContainerGC) run(ctx context.Context, ticks <-chan time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := g.Reap(ctx, time.Now()); err != nil {
-			g.logger.Warn().Err(err).Msg("executor container retention pass failed; later passes will retry")
-		}
+		g.reapAndLog(ctx, time.Now())
 		select {
 		case <-ctx.Done():
 			return
@@ -84,14 +100,50 @@ func (g *ExecutorContainerGC) run(ctx context.Context, ticks <-chan time.Time) {
 	}
 }
 
+// reapAndLog runs one pass and logs exactly one summary line for it, so an
+// alert can compare failed passes with all passes on a worker host. A pass
+// skipped because another is still running logs nothing.
+func (g *ExecutorContainerGC) reapAndLog(ctx context.Context, now time.Time) {
+	started := time.Now()
+	pass, ran, err := g.reap(ctx, now)
+	if !ran {
+		return
+	}
+	event := g.logger.Info()
+	msg := executorGCPassCompletedMsg
+	if err != nil {
+		event = g.logger.Warn().Err(err)
+		msg = executorGCPassFailedMsg
+	}
+	event.Str("worker_node_id", g.cfg.NodeID).
+		Int("exited_executors", pass.exitedExecutors).
+		Int("examined", pass.examined).
+		Int("candidates", pass.candidates).
+		Int("removed", pass.removed).
+		Int64("duration_ms", time.Since(started).Milliseconds()).
+		Msg(msg)
+}
+
 // Reap makes bounded progress through local Docker inventory, including old
 // worker generations. A rotating immutable-ID cursor prevents ambiguous rows
 // from starving eligible containers on subsequent passes.
 func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
+	_, _, err := g.reap(ctx, now)
+	return err
+}
+
+// reap reports ran=false only when another pass holds the collector.
+func (g *ExecutorContainerGC) reap(ctx context.Context, now time.Time) (executorGCPass, bool, error) {
 	if !g.mu.TryLock() {
-		return nil
+		return executorGCPass{}, false, nil
 	}
 	defer g.mu.Unlock()
+	var pass executorGCPass
+	err := g.reapLocked(ctx, now, &pass)
+	return pass, true, err
+}
+
+func (g *ExecutorContainerGC) reapLocked(ctx context.Context, now time.Time, pass *executorGCPass) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -99,6 +151,7 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	pass.exitedExecutors = len(listed)
 	ctx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
 	defer cancel()
 	// Leave time for ownership checks and removals even when inspection of one
@@ -122,6 +175,7 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 		}
 		item := listed[(start+i)%len(listed)]
 		g.cursor = item.ID
+		pass.examined++
 		if item.State != "exited" || !fullContainerID(item.ID) || item.Labels["com.143.role"] != "session-executor" {
 			continue
 		}
@@ -146,6 +200,7 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 		identities = append(identities, identity)
 	}
 	inventoryCancel()
+	pass.candidates = len(identities)
 	if len(identities) == 0 {
 		return errors.Join(failures...)
 	}
@@ -200,6 +255,7 @@ func (g *ExecutorContainerGC) Reap(ctx context.Context, now time.Time) error {
 			}
 			continue
 		}
+		pass.removed++
 		g.logger.Info().Str("org_id", row.OrgID.String()).Str("executor_id", row.ID.String()).Str("container_id", candidate.ID).
 			Msg("removed retained terminal executor container")
 	}

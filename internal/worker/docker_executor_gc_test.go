@@ -532,3 +532,116 @@ func TestExecutorContainerGC_RunRetriesAndStops(t *testing.T) {
 	}
 	require.Empty(t, client.removals, "failed periodic passes must never remove containers")
 }
+
+// Production alerts compare failed passes with all passes per worker host, so
+// every pass that runs must log exactly one summary with its progress counts.
+func TestExecutorContainerGC_LogsOnePassSummary(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 8, 12, 0, 0, 0, time.UTC)
+	first, firstInspect, firstRow := executorGCFixture(now, "a")
+	second, secondInspect, _ := executorGCFixture(now, "b")
+	tests := []struct {
+		name   string
+		client func() *fakeExecutorGCClient
+		level  string
+		msg    string
+		err    string
+		counts map[string]float64
+	}{
+		{
+			name: "removes verified executor and counts the backlog",
+			client: func() *fakeExecutorGCClient {
+				return &fakeExecutorGCClient{listed: []container.Summary{first, second}, inspections: map[string][]container.InspectResponse{first.ID: {firstInspect, firstInspect}, second.ID: {secondInspect}}}
+			},
+			level:  "info",
+			msg:    executorGCPassCompletedMsg,
+			counts: map[string]float64{"exited_executors": 2, "examined": 2, "candidates": 2, "removed": 1},
+		},
+		{
+			name:   "empty inventory still reports a completed pass",
+			client: func() *fakeExecutorGCClient { return &fakeExecutorGCClient{} },
+			level:  "info",
+			msg:    executorGCPassCompletedMsg,
+			counts: map[string]float64{"exited_executors": 0, "examined": 0, "candidates": 0, "removed": 0},
+		},
+		{
+			name: "missing worker protection removes nothing",
+			client: func() *fakeExecutorGCClient {
+				return &fakeExecutorGCClient{noWorker: true, listed: []container.Summary{first}, inspections: map[string][]container.InspectResponse{first.ID: {firstInspect}}}
+			},
+			level:  "info",
+			msg:    executorGCPassCompletedMsg,
+			counts: map[string]float64{"exited_executors": 1, "examined": 1, "candidates": 1, "removed": 0},
+		},
+		{
+			name:   "listing failure reports no progress",
+			client: func() *fakeExecutorGCClient { return &fakeExecutorGCClient{listErr: errors.New("list timed out")} },
+			level:  "warn",
+			msg:    executorGCPassFailedMsg,
+			err:    "list exited executor containers: list timed out",
+			counts: map[string]float64{"exited_executors": 0, "examined": 0, "candidates": 0, "removed": 0},
+		},
+		{
+			name: "partial failure keeps removal counts",
+			client: func() *fakeExecutorGCClient {
+				return &fakeExecutorGCClient{
+					listed:      []container.Summary{first, second},
+					inspections: map[string][]container.InspectResponse{first.ID: {firstInspect, firstInspect}},
+					inspectHook: func(_ context.Context, id string) error {
+						if id == second.ID {
+							return errors.New("daemon busy")
+						}
+						return nil
+					},
+				}
+			},
+			level:  "warn",
+			msg:    executorGCPassFailedMsg,
+			err:    "inspect executor container " + second.ID + ": daemon busy",
+			counts: map[string]float64{"exited_executors": 2, "examined": 2, "candidates": 1, "removed": 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := &fakeExecutorRetentionStore{rows: []models.SessionExecutorContainerRetention{firstRow}}
+			g := newExecutorGCTest(t, tt.client(), store, 100)
+			g.cfg.NodeID = "worker-a"
+			logs := &syncBuffer{}
+			g.logger = zerolog.New(logs)
+			g.reapAndLog(context.Background(), now)
+
+			var summaries []map[string]any
+			for _, event := range parseJSONLogEvents(t, logs.Bytes()) {
+				if event["message"] == executorGCPassCompletedMsg || event["message"] == executorGCPassFailedMsg {
+					summaries = append(summaries, event)
+				}
+			}
+			require.Len(t, summaries, 1, "each pass should log exactly one summary line")
+			summary := summaries[0]
+			require.Equal(t, tt.msg, summary["message"], "summary should use the message the stall alert matches")
+			require.Equal(t, tt.level, summary["level"], "failed passes should warn and completed passes should be info")
+			require.Equal(t, "worker-a", summary["worker_node_id"], "summary should name the worker host for per-host alert grouping")
+			if tt.err == "" {
+				require.NotContains(t, summary, "error", "completed passes should not carry an error")
+			} else {
+				require.Equal(t, tt.err, summary["error"], "failed passes should report the failing step")
+			}
+			for field, want := range tt.counts {
+				require.Equal(t, want, summary[field], "summary field %s should report pass progress", field)
+			}
+			require.Contains(t, summary, "duration_ms", "summary should report how long the pass took")
+		})
+	}
+}
+
+func TestExecutorContainerGC_SkippedPassLogsNothing(t *testing.T) {
+	t.Parallel()
+	g := newExecutorGCTest(t, &fakeExecutorGCClient{}, &fakeExecutorRetentionStore{}, 100)
+	logs := &syncBuffer{}
+	g.logger = zerolog.New(logs)
+	g.mu.Lock()
+	g.reapAndLog(context.Background(), time.Now())
+	g.mu.Unlock()
+	require.Empty(t, logs.Bytes(), "a pass skipped behind a running pass should not count as a completed or failed pass")
+}

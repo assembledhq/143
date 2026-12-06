@@ -2305,6 +2305,107 @@ func TestProductionAlertsUseValidLogsQLRangeFilters(t *testing.T) {
 	}}, githubRules, "GitHub API alert should exclude attachment exchanges while retaining its canonical signal, window, threshold, and sustained-impact requirement")
 }
 
+// Worker capacity alerts depend on log lines and deploy settings that live
+// elsewhere. Pin all three sides so a renamed message, a dropped label, or a
+// changed admission budget breaks this test instead of silencing the alert.
+func TestWorkerCapacityAlertsTrackExecutorGCAndAdmissionDisk(t *testing.T) {
+	t.Parallel()
+
+	type rule struct {
+		Alert       string            `yaml:"alert"`
+		Expr        string            `yaml:"expr"`
+		Labels      map[string]string `yaml:"labels"`
+		Annotations map[string]string `yaml:"annotations"`
+	}
+	var alerts struct {
+		Groups []struct {
+			Name  string `yaml:"name"`
+			Type  string `yaml:"type"`
+			Rules []rule `yaml:"rules"`
+		} `yaml:"groups"`
+	}
+	raw, err := os.ReadFile("../deploy/vmalert/rules/production-alerts.yml")
+	require.NoError(t, err, "test should read production vmalert rules")
+	require.NoError(t, yaml.Unmarshal(raw, &alerts), "production alert rules should parse as YAML")
+	rules := map[string]rule{}
+	for _, group := range alerts.Groups {
+		for _, r := range group.Rules {
+			require.NotEmpty(t, strings.TrimSpace(r.Annotations["runbook"]), "alert %s should carry a runbook line", r.Alert)
+			if group.Name == "worker-host-capacity" {
+				require.Equal(t, "vlogs", group.Type, "worker capacity rules should evaluate against VictoriaLogs")
+				rules[r.Alert] = r
+			}
+		}
+	}
+
+	readSource := func(path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err, "test should read %s", path)
+		return string(data)
+	}
+	constant := func(source, name string) string {
+		t.Helper()
+		match := regexp.MustCompile(name + `\s*=\s*"([^"]+)"`).FindStringSubmatch(source)
+		require.Len(t, match, 2, "source should declare %s", name)
+		return match[1]
+	}
+
+	gcSource := readSource("../internal/worker/docker_executor_gc.go")
+	completed := constant(gcSource, "executorGCPassCompletedMsg")
+	failed := constant(gcSource, "executorGCPassFailedMsg")
+	require.Contains(t, gcSource, `Str("worker_node_id", g.cfg.NodeID)`, "executor GC summaries should carry the node label the stall alert groups by")
+	wiring := readSource("../cmd/server/main.go")
+	wiringStart := strings.Index(wiring, "func configureExecutorContainerGC(")
+	require.NotEqual(t, -1, wiringStart, "server should wire the executor GC")
+	wiringEnd := strings.Index(wiring[wiringStart:], "\n}\n")
+	require.NotEqual(t, -1, wiringEnd, "executor GC wiring should be a complete function")
+	require.Regexp(t, `NodeID:\s+cfg\.NodeID`, wiring[wiringStart:wiringStart+wiringEnd], "executor GC should be labeled with the worker node ID")
+
+	gc, ok := rules["WorkerExecutorGCStalled"]
+	require.True(t, ok, "worker capacity rules should alert on a stalled executor GC")
+	require.Contains(t, gc.Expr, "_time:30m service:worker", "GC stall should look at 30 minutes of worker logs")
+	require.Contains(t, gc.Expr, `_msg:"`+failed+`"`, "GC stall should match the exact failed-pass message")
+	require.Contains(t, gc.Expr, `_msg:"`+completed+`"`, "GC stall should count completed passes so overlapping worker generations do not change the threshold")
+	require.Contains(t, gc.Expr, "stats by (worker_node_id)", "GC stall should alert per worker host")
+	require.Contains(t, gc.Expr, "filter passes:>3 AND failed_share:>0.5", "GC stall should require most of several passes to fail")
+	require.Contains(t, gc.Expr, "| fields worker_node_id, failed_passes", "GC stall should return one value per host")
+
+	diskSource := readSource("../internal/worker/platform_health.go")
+	headroom := constant(diskSource, "workerDiskHeadroomSampleMsg")
+	require.Contains(t, diskSource, `Uint64("docker_root_available_bytes", sample.availableBytes)`, "disk headroom sample should log the field the alerts compare")
+	require.Contains(t, diskSource, `Str("worker_node_id", workerNodeID)`, "disk headroom sample should carry the node label the alerts group by")
+
+	workflow := readSource("../.github/workflows/deploy.yml")
+	pull := regexp.MustCompile(`WORKER_BLUE_GREEN_PULL_DISK_BUDGET_MB: "(\d+)"`).FindStringSubmatch(workflow)
+	require.Len(t, pull, 2, "CI deploys should set the worker pull disk budget")
+	require.NotContains(t, workflow, "WORKER_BLUE_GREEN_MIN_FREE_DISK_MB", "CI deploys should use the admission script's default reserve")
+	reserve := regexp.MustCompile(`WORKER_BLUE_GREEN_MIN_FREE_DISK_MB:-(\d+)`).FindStringSubmatch(readSource("scripts/worker-disk-capacity.sh"))
+	require.Len(t, reserve, 2, "worker admission should declare a default disk reserve")
+	var reserveMiB, pullMiB int64
+	_, err = fmt.Sscan(reserve[1], &reserveMiB)
+	require.NoError(t, err, "disk reserve should be numeric")
+	_, err = fmt.Sscan(pull[1], &pullMiB)
+	require.NoError(t, err, "pull budget should be numeric")
+	admissionBarBytes := (reserveMiB + pullMiB) << 20
+
+	for _, tt := range []struct {
+		alert, severity, window string
+		marginGiB               int64
+	}{
+		{alert: "WorkerDockerDiskHeadroomLow", severity: "warning", window: "_time:30m", marginGiB: 10},
+		{alert: "WorkerDockerDiskHeadroomCritical", severity: "critical", window: "_time:15m", marginGiB: 4},
+	} {
+		disk, ok := rules[tt.alert]
+		require.True(t, ok, "worker capacity rules should declare %s", tt.alert)
+		require.Equal(t, tt.severity, disk.Labels["severity"], "%s severity", tt.alert)
+		require.True(t, strings.HasPrefix(disk.Expr, tt.window+" service:worker AND _msg:\""+headroom+"\""), "%s should match the exact disk headroom sample over its window", tt.alert)
+		require.Contains(t, disk.Expr, "stats by (worker_node_id) max(docker_root_available_bytes) as available_bytes", "%s should require free space to stay low for the whole window on one host", tt.alert)
+		threshold := admissionBarBytes + tt.marginGiB<<30
+		require.Contains(t, disk.Expr, fmt.Sprintf("filter available_bytes:<%d |", threshold), "%s should fire %d GiB above the deploy admission bar", tt.alert, tt.marginGiB)
+	}
+}
+
 func TestActivityPhaseReconciliationAlertCoversEveryFailurePath(t *testing.T) {
 	t.Parallel()
 

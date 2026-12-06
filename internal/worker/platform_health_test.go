@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -386,13 +387,14 @@ func TestRunHostResourceSamplerEmitsStructuredSamples(t *testing.T) {
 		{cpu: hostCPUSample{idle: 80, total: 100}, memoryUtil: 0.25},
 		{cpu: hostCPUSample{idle: 90, total: 200}, memoryUtil: 0.50},
 	}}
+	disk := &stubDockerRootDiskReader{sample: dockerRootDiskSample{availableBytes: 40 << 30, totalBytes: 100 << 30, freeInodes: 2_000_000}}
 	logs := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	done := make(chan struct{})
 	go func() {
-		runHostResourceSampler(ctx, reader, zerolog.New(logs), "worker-1", 10*time.Millisecond)
+		runHostResourceSampler(ctx, reader, disk, zerolog.New(logs), "worker-1", 10*time.Millisecond)
 		close(done)
 	}()
 	require.Eventually(t, func() bool {
@@ -424,6 +426,63 @@ func TestRunHostResourceSamplerEmitsStructuredSamples(t *testing.T) {
 	require.Equal(t, "worker-1", event["worker_node_id"], "host resource sampler should include worker node id")
 	require.Equal(t, float64(0.9), event["host_cpu_util"], "host resource sampler should compute CPU utilization from consecutive samples")
 	require.Equal(t, float64(0.5), event["host_memory_util"], "host resource sampler should include memory utilization")
+
+	var headroom map[string]any
+	for _, candidate := range events {
+		if candidate["message"] == workerDiskHeadroomSampleMsg {
+			headroom = candidate
+			break
+		}
+	}
+	require.NotNil(t, headroom, "host resource sampler should also emit Docker data root disk headroom")
+	require.Equal(t, "info", headroom["level"], "a successful disk sample should be informational")
+	require.Equal(t, "worker-1", headroom["worker_node_id"], "disk headroom should name the worker host for per-host alerts")
+	require.Equal(t, float64(40<<30), headroom["docker_root_available_bytes"], "disk headroom should report bytes available to unprivileged writers")
+	require.Equal(t, float64(100<<30), headroom["docker_root_total_bytes"], "disk headroom should report filesystem size")
+	require.Equal(t, float64(2_000_000), headroom["docker_root_free_inodes"], "disk headroom should report free inodes")
+}
+
+func TestEmitDockerRootDiskSampleFailures(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		err      error
+		wantWarn bool
+	}{
+		{name: "read failure warns without a headroom sample", err: errors.New("statfs /etc/hostname: no such file or directory"), wantWarn: true},
+		{name: "unsupported platform stays silent", err: errDockerRootDiskUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &syncBuffer{}
+			emitDockerRootDiskSample(context.Background(), &stubDockerRootDiskReader{err: tt.err}, zerolog.New(logs), "worker-1")
+
+			events := parseJSONLogEvents(t, logs.Bytes())
+			for _, event := range events {
+				require.NotEqual(t, workerDiskHeadroomSampleMsg, event["message"], "a failed read must not emit a headroom value the alert could compare")
+			}
+			if !tt.wantWarn {
+				require.Empty(t, events, "platforms without a Docker data root should not log disk sampling noise")
+				return
+			}
+			require.Len(t, events, 1, "a failed read should log one warning")
+			require.Equal(t, "warn", events[0]["level"], "a failed read should warn")
+			require.Equal(t, "platform health: failed to sample worker disk headroom", events[0]["message"], "a failed read should use the canonical warning message")
+			require.Equal(t, "worker-1", events[0]["worker_node_id"], "the warning should name the worker host")
+			require.Equal(t, tt.err.Error(), events[0]["error"], "the warning should carry the read error")
+		})
+	}
+}
+
+type stubDockerRootDiskReader struct {
+	sample dockerRootDiskSample
+	err    error
+}
+
+func (s *stubDockerRootDiskReader) ReadDockerRootDisk(context.Context) (dockerRootDiskSample, error) {
+	return s.sample, s.err
 }
 
 // syncBuffer is a thread-safe bytes.Buffer wrapper for capturing zerolog output
