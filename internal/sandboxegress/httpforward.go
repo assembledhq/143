@@ -2,18 +2,63 @@ package sandboxegress
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/rs/zerolog"
+	"golang.org/x/net/http/httpguts"
 )
 
 var (
 	errRequestDenied   = errors.New("request denied by sandbox egress policy")
 	errRequestHeadSize = errors.New("HTTP request head too large")
+	errAmbiguousHead   = errors.New("HTTP request head could be read differently upstream")
 )
+
+// checkRawHead refuses request heads that Go parses one way and a more
+// lenient upstream frontend might parse another. The proxy checks Go's parse
+// but forwards the raw bytes, so such a head could carry a Host (or a second,
+// hidden request) the proxy never checked. head is the request line and
+// header lines, through the blank line that ends them. Refused: lines not
+// ended by CRLF, folded (continuation) lines, header names that aren't
+// tokens ("Host : x"), and Transfer-Encoding together with Content-Length or
+// on HTTP/1.0 (Go frames those by Content-Length; others may not).
+func checkRawHead(head []byte) error {
+	lines := bytes.Split(head, []byte("\n"))
+	// What follows the final LF must be empty, and the line before it blank.
+	if len(lines) < 3 || len(lines[len(lines)-1]) != 0 || string(lines[len(lines)-2]) != "\r" {
+		return errAmbiguousHead
+	}
+	var http11, te, cl bool
+	for i, line := range lines[:len(lines)-2] {
+		line, ok := bytes.CutSuffix(line, []byte("\r"))
+		if !ok || len(line) == 0 || bytes.IndexByte(line, '\r') >= 0 {
+			return errAmbiguousHead
+		}
+		if i == 0 {
+			http11 = bytes.HasSuffix(line, []byte(" HTTP/1.1"))
+			continue
+		}
+		name, _, found := bytes.Cut(line, []byte(":"))
+		if !found || !httpguts.ValidHeaderFieldName(string(name)) {
+			return errAmbiguousHead
+		}
+		switch strings.ToLower(string(name)) {
+		case "transfer-encoding":
+			te = true
+		case "content-length":
+			cl = true
+		}
+	}
+	if te && (cl || !http11) {
+		return errAmbiguousHead
+	}
+	return nil
+}
 
 // httpReadBuffer is the forwarder's read-ahead and body scratch size: small,
 // because plain HTTP connections can sit idle for a long time and each one
@@ -91,6 +136,11 @@ func forwardHTTPRequests(dst io.Writer, src io.Reader, check func(host string) s
 				ev.Warn().Str("decision", "blocked").Str("reason", "request_head_too_large").Msg("sandbox egress HTTP request blocked")
 			}
 			return err
+		}
+		// Not yet forwarded: exactly this request's head (the body is unread).
+		if err := checkRawHead(m.buf[m.sent : len(m.buf)-br.Buffered()]); err != nil {
+			ev.Warn().Str("decision", "blocked").Str("reason", "ambiguous_request").Msg("sandbox egress HTTP request blocked")
+			return errRequestDenied
 		}
 		if req.URL.Host != "" {
 			// See ReadHTTPHost: the Host header forwarded upstream could

@@ -130,6 +130,49 @@ func TestReadHTTPHostRefusesAbsoluteForm(t *testing.T) {
 	}
 }
 
+// Heads Go reads one way and a lenient upstream might read another are
+// refused, by the sniffer (first request) and the forwarder (later ones):
+// the proxy forwards raw bytes, so an upstream must see the request it
+// checked.
+func TestAmbiguousRequestHeadsAreRefused(t *testing.T) {
+	t.Parallel()
+	hidden := "0\r\n\r\nGET / HTTP/1.1\r\nHost: denied.example.com\r\n\r\n"
+	refused := map[string]string{
+		"TE on HTTP/1.0, framed by CL":  "POST / HTTP/1.0\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: " + fmt.Sprint(len(hidden)) + "\r\n\r\n" + hidden,
+		"TE and CL together":            "POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"TE on HTTP/1.0":                "POST / HTTP/1.0\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"space before the colon":        "GET / HTTP/1.1\r\nHost: a.example.com\r\nHost : denied.example.com\r\n\r\n",
+		"folded line":                   "GET / HTTP/1.1\r\nHost: a.example.com\r\nX-A: b\r\n Host: denied.example.com\r\n\r\n",
+		"bare LF line ending":           "GET / HTTP/1.1\nHost: a.example.com\r\n\r\n",
+		"bare CR inside a header value": "GET / HTTP/1.1\r\nHost: a.example.com\r\nX-A: b\rHost: denied.example.com\r\n\r\n",
+	}
+	for name, raw := range refused {
+		host, _, err := ReadHTTPHost(strings.NewReader(raw))
+		assert.Empty(t, host, name)
+		assert.Error(t, err, name)
+
+		var dst strings.Builder
+		first := "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n"
+		err = forwardHTTPRequests(&dst, strings.NewReader(first+raw), func(string) string { return "" }, zerolog.Nop())
+		assert.Error(t, err, name)
+		assert.Equal(t, first, dst.String(), "%s: only the unambiguous first request is forwarded", name)
+	}
+
+	allowed := []string{
+		"GET / HTTP/1.0\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a.example.com\r\nX-Empty:\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		"POST / HTTP/1.0\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nhello",
+	}
+	for _, raw := range allowed {
+		_, _, err := ReadHTTPHost(strings.NewReader(raw))
+		require.NoError(t, err, raw)
+		var dst strings.Builder
+		require.NoError(t, forwardHTTPRequests(&dst, strings.NewReader(raw+raw), func(string) string { return "" }, zerolog.Nop()), raw)
+		assert.Equal(t, raw+raw, dst.String(), "forwarded byte for byte")
+	}
+}
+
 // Request heads up to maxHTTPHeadBytes are read; larger ones are refused.
 func TestReadHTTPHostHeadLimit(t *testing.T) {
 	t.Parallel()

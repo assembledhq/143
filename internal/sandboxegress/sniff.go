@@ -94,12 +94,18 @@ func ReadTLSServerName(r io.Reader) (string, []byte, error) {
 // shared frontend may route by the header instead.
 func ReadHTTPHost(r io.Reader) (string, []byte, error) {
 	rec := &recordingReader{r: r, limit: maxHTTPHeadBytes}
-	req, err := http.ReadRequest(bufio.NewReaderSize(rec, 4096))
+	br := bufio.NewReaderSize(rec, 4096)
+	req, err := http.ReadRequest(br)
 	if err != nil {
 		return "", rec.buf.Bytes(), err
 	}
 	if req.URL.Host != "" {
 		return "", rec.buf.Bytes(), errAbsoluteForm
+	}
+	// The head is what the parser consumed: everything read but the
+	// read-ahead the bufio.Reader still holds.
+	if err := checkRawHead(rec.buf.Bytes()[:rec.buf.Len()-br.Buffered()]); err != nil {
+		return "", rec.buf.Bytes(), err
 	}
 	host := req.Host
 	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
